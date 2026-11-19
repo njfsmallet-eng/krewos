@@ -242,6 +242,7 @@ fn stream_renders_clean_three_button_approval_card_without_global_or_note_field(
         reversible: true,
         reverted: false,
         diff_preview: "@@ -1,3 +1,12 @@\n+# Governed Write Plan".into(),
+        structured_diff: None,
         created_at: "1790880853.100000000Z".into(),
     }];
 

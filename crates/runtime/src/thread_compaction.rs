@@ -4,6 +4,7 @@ use crate::agent_loop::{ByokCredentials, OneTurnLlmBackend, StubByokProvider};
 use crate::agent_memory::agent_memory_system_content;
 use crate::compile_turn_messages::{COMPILED_MESSAGES_MAX_CHARS, THREAD_HISTORY_MAX_MESSAGES};
 use crate::openai_compat::{ChatCompletionMessage, OpenAiCompatError};
+use crate::workspace_agents_md::workspace_agents_md_system_content;
 use std::collections::HashMap;
 use std::sync::Mutex;
 
@@ -21,6 +22,22 @@ pub const STUB_COMPACTION_SUMMARY_PREFIX: &str = "krewos-stub-thread-summary:";
 /// Whether the full store transcript (+ current user) would exceed soft caps.
 pub fn thread_would_exceed_soft_caps(
     skill_instructions: Option<&str>,
+    agent_memory: Option<&str>,
+    thread_history: &[Message],
+    current_user_text: &str,
+) -> bool {
+    thread_would_exceed_soft_caps_with_workspace_agents_md(
+        skill_instructions,
+        None,
+        agent_memory,
+        thread_history,
+        current_user_text,
+    )
+}
+
+pub(crate) fn thread_would_exceed_soft_caps_with_workspace_agents_md(
+    skill_instructions: Option<&str>,
+    workspace_agents_md: Option<&str>,
     agent_memory: Option<&str>,
     thread_history: &[Message],
     current_user_text: &str,
@@ -52,6 +69,10 @@ pub fn thread_would_exceed_soft_caps(
     }
     transcript.len() > THREAD_HISTORY_MAX_MESSAGES
         || skill_instructions.map(str::len).unwrap_or(0)
+            + workspace_agents_md
+                .filter(|m| !m.trim().is_empty())
+                .map(|m| workspace_agents_md_system_content(m).len())
+                .unwrap_or(0)
             + agent_memory
                 .filter(|m| !m.trim().is_empty())
                 .map(|m| agent_memory_system_content(m).len())
@@ -328,6 +349,24 @@ pub fn plan_thread_compaction_in_store(
     agent_memory: Option<&str>,
     current_user_text: &str,
 ) -> Option<CompactionPlan> {
+    plan_thread_compaction_in_store_with_workspace_agents_md(
+        store,
+        thread_id,
+        skill_instructions,
+        None,
+        agent_memory,
+        current_user_text,
+    )
+}
+
+pub(crate) fn plan_thread_compaction_in_store_with_workspace_agents_md(
+    store: &SqliteStore,
+    thread_id: &str,
+    skill_instructions: Option<&str>,
+    workspace_agents_md: Option<&str>,
+    agent_memory: Option<&str>,
+    current_user_text: &str,
+) -> Option<CompactionPlan> {
     let compaction = store.get_thread_compaction(thread_id).unwrap_or_default();
     let watermark = (!compaction.summary.trim().is_empty())
         .then_some(compaction.summary_through_id.as_deref())
@@ -337,8 +376,9 @@ pub fn plan_thread_compaction_in_store(
         .unwrap_or_default();
     let total_messages = store.count_messages_for_thread(thread_id).unwrap_or(0) as usize;
     let exceeds_caps = (watermark.is_some() && total_messages > THREAD_HISTORY_MAX_MESSAGES)
-        || thread_would_exceed_soft_caps(
+        || thread_would_exceed_soft_caps_with_workspace_agents_md(
             skill_instructions,
+            workspace_agents_md,
             agent_memory,
             &thread_history,
             current_user_text,
@@ -602,5 +642,21 @@ mod speaker_name_tests {
             &HashMap::new(),
         );
         assert_eq!(text, "user: hi\nassistant: hello\n");
+    }
+
+    #[test]
+    fn workspace_agents_md_counts_toward_thread_soft_cap() {
+        let history = vec![row(MessageRole::User, None, &"x".repeat(36_000))];
+        assert!(!thread_would_exceed_soft_caps_with_workspace_agents_md(
+            None, None, None, &history, "ping",
+        ));
+        let ws_md = "r".repeat(14_000);
+        assert!(thread_would_exceed_soft_caps_with_workspace_agents_md(
+            None,
+            Some(&ws_md),
+            None,
+            &history,
+            "ping",
+        ));
     }
 }

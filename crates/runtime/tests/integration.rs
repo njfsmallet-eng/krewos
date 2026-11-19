@@ -267,6 +267,8 @@ mod ui_forms_and_fragments;
 mod ui_without_js;
 #[path = "integration/vault_integration.rs"]
 mod vault_integration;
+#[path = "integration/workspace_agents_md_turn.rs"]
+mod workspace_agents_md_turn;
 #[path = "integration/workspace_explorer.rs"]
 mod workspace_explorer;
 #[path = "integration/workspace_tools_turn.rs"]

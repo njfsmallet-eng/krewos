@@ -1485,6 +1485,178 @@ pub async fn get_api_workspace_journal(
     (StatusCode::OK, Json(json!({ "entries": entries }))).into_response()
 }
 
+/// `GET /api/agents/:agent_id/workspace/journal/:entry_id`: fetch one `VaultRedactor`-scrubbed
+/// workspace edit entry with full structured hunks and expandable gaps.
+pub async fn get_api_workspace_journal_entry(
+    State(state): State<RuntimeApiState>,
+    ApiPath((agent_id, entry_id)): ApiPath<(String, String)>,
+) -> Response {
+    let aid = agent_id.trim().to_string();
+    let eid = entry_id.trim().to_string();
+    if crate::shell_exec::AgentWorkdir::parse(&aid).is_none() || eid.is_empty() {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "valid agent_id and entry_id are required",
+        );
+    }
+
+    let aid_lookup = aid.clone();
+    let eid_lookup = eid.clone();
+    let res = state
+        .call_store(move |store| {
+            let _ = store.get_agent(&aid_lookup)?;
+            let secrets =
+                store.resolve_vault_secrets_for_agent(&aid_lookup, &VaultKey::from_env())?;
+            let row = store.get_workspace_edit_journal_entry(&eid_lookup)?;
+            if row.agent_id != aid_lookup {
+                return Err(crate::store::StoreError::NotFound {
+                    entity: format!("workspace_edit:{eid_lookup}"),
+                });
+            }
+            Ok((row, secrets))
+        })
+        .await;
+
+    let (row, secrets) = match res {
+        Ok(pair) => pair,
+        Err(err) => return store_error_response(err),
+    };
+    let redactor = VaultRedactor::new(&secrets);
+    let (before_scrubbed, late_secret_in_before) = match row.before_content.as_deref() {
+        Some(b) if !redactor.is_empty() => {
+            let red = redactor.redact_text(b);
+            let changed = red != b;
+            (Some(red), changed)
+        }
+        Some(b) => (Some(b.to_string()), false),
+        None => (None, false),
+    };
+    let after_scrubbed = match row.after_content.as_deref() {
+        Some(a) if !redactor.is_empty() => Some(redactor.redact_text(a)),
+        Some(a) => Some(a.to_string()),
+        None => None,
+    };
+    let diff = krewos_web::diff::compute_full_diff(
+        before_scrubbed.as_deref(),
+        after_scrubbed.as_deref(),
+        row.existed_before,
+    );
+    let diff_preview = crate::workspace_tools::format_compact_diff_preview(
+        before_scrubbed.as_deref(),
+        after_scrubbed.as_deref(),
+        krewos_web::diff::INLINE_DIFF_MAX_LINES,
+    );
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "entry": {
+                "id": row.id,
+                "turn_id": row.turn_id,
+                "thread_id": row.thread_id,
+                "call_id": row.call_id,
+                "agent_id": row.agent_id,
+                "tool_name": row.tool_name,
+                "path": row.path,
+                "existed_before": row.existed_before,
+                "operation": if !row.existed_before { "created" } else { "modified" },
+                "added_lines": row.added_lines,
+                "removed_lines": row.removed_lines,
+                "after_rev": row.after_rev,
+                "reversible": row.reversible && !late_secret_in_before,
+                "reverted_at_ms": row.reverted_at_ms,
+                "created_at_ms": row.created_at_ms,
+                "diff_preview": diff_preview,
+                "diff": diff,
+            }
+        })),
+    )
+        .into_response()
+}
+
+/// Load a `VaultRedactor`-scrubbed [`krewos_web::diff::DiffModalModel`] for `GET /ui/diff`.
+pub async fn load_diff_modal_model(
+    state: &RuntimeApiState,
+    agent_id: &str,
+    entry_id: &str,
+) -> krewos_web::diff::DiffModalModel {
+    let aid = agent_id.trim().to_string();
+    let eid = entry_id.trim().to_string();
+    if crate::shell_exec::AgentWorkdir::parse(&aid).is_none() || eid.is_empty() {
+        return krewos_web::diff::DiffModalModel {
+            error: Some("Invalid diff request.".to_string()),
+            ..Default::default()
+        };
+    }
+
+    let aid_lookup = aid.clone();
+    let eid_lookup = eid.clone();
+    let res = state
+        .call_store(move |store| {
+            let _ = store.get_agent(&aid_lookup)?;
+            let secrets =
+                store.resolve_vault_secrets_for_agent(&aid_lookup, &VaultKey::from_env())?;
+            let row = store.get_workspace_edit_journal_entry(&eid_lookup)?;
+            if row.agent_id != aid_lookup {
+                return Err(crate::store::StoreError::NotFound {
+                    entity: format!("workspace_edit:{eid_lookup}"),
+                });
+            }
+            Ok((row, secrets))
+        })
+        .await;
+
+    let (row, secrets) = match res {
+        Ok(pair) => pair,
+        Err(_) => {
+            return krewos_web::diff::DiffModalModel {
+                error: Some("Diff entry not found or unavailable.".to_string()),
+                ..Default::default()
+            };
+        }
+    };
+
+    let redactor = VaultRedactor::new(&secrets);
+    let (before_scrubbed, late_secret_in_before) = match row.before_content.as_deref() {
+        Some(b) if !redactor.is_empty() => {
+            let red = redactor.redact_text(b);
+            let changed = red != b;
+            (Some(red), changed)
+        }
+        Some(b) => (Some(b.to_string()), false),
+        None => (None, false),
+    };
+    let after_scrubbed = match row.after_content.as_deref() {
+        Some(a) if !redactor.is_empty() => Some(redactor.redact_text(a)),
+        Some(a) => Some(a.to_string()),
+        None => None,
+    };
+    let diff = krewos_web::diff::compute_full_diff(
+        before_scrubbed.as_deref(),
+        after_scrubbed.as_deref(),
+        row.existed_before,
+    );
+
+    krewos_web::diff::DiffModalModel {
+        entry_id: row.id,
+        agent_id: row.agent_id,
+        path: row.path,
+        operation: if !row.existed_before {
+            "created".to_string()
+        } else {
+            "modified".to_string()
+        },
+        added_lines: row.added_lines,
+        removed_lines: row.removed_lines,
+        after_rev: row.after_rev,
+        reversible: row.reversible && !late_secret_in_before,
+        reverted: row.reverted_at_ms.is_some(),
+        diff: Some(diff),
+        error: None,
+    }
+}
+
 /// `POST /api/agents/:agent_id/workspace/revert/:entry_id`: atomically restore prior file content (or unlink newly created file) guarded by `after_rev`.
 pub async fn post_api_workspace_revert(
     State(state): State<RuntimeApiState>,

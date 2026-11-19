@@ -29,6 +29,7 @@ css_parts!(
     "76_routines.css",
     "77_browser.css",
     "78_vault.css",
+    "79_diff.css",
     "79_permissions.css",
     "79_terminal.css",
     "80_login.css",

@@ -466,8 +466,14 @@ fn load_from_store(
                 let diff_preview = crate::workspace_tools::format_compact_diff_preview(
                     before_scrubbed.as_deref(),
                     after_scrubbed.as_deref(),
-                    28,
+                    krewos_web::diff::INLINE_DIFF_MAX_LINES,
                 );
+                let structured_diff = Some(krewos_web::diff::compute_inline_diff(
+                    before_scrubbed.as_deref(),
+                    after_scrubbed.as_deref(),
+                    row.existed_before,
+                    krewos_web::diff::INLINE_DIFF_MAX_LINES,
+                ));
                 let operation = if !row.existed_before {
                     "created".to_string()
                 } else {
@@ -486,6 +492,7 @@ fn load_from_store(
                     reversible: row.reversible && !late_secret_in_before,
                     reverted: row.reverted_at_ms.is_some(),
                     diff_preview,
+                    structured_diff,
                     created_at,
                 })
             })

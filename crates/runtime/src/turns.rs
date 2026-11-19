@@ -51,7 +51,8 @@ use crate::ingress_mcp::{build_ingress_mcp_turn, ingress_mcp_matches_turn};
 use crate::memory_ledger::{MemoryContext, load_rendered_memory_in_store};
 use crate::openai_compat::OpenAiCompatProvider;
 use crate::peer_inbox_compaction::{
-    PeerInboxCompactionContext, apply_peer_inbox_compaction, plan_peer_inbox_compaction_in_store,
+    PeerInboxCompactionContext, apply_peer_inbox_compaction,
+    plan_peer_inbox_compaction_in_store_with_workspace_agents_md,
     summarize_peer_inbox_for_compaction,
 };
 use crate::run_one_turn;
@@ -76,8 +77,8 @@ use crate::store::{
 const MISSING_BYOK_HTTP_DETAIL: &str = "byok_required";
 use crate::thread_compaction::{
     TurnCompactionRequest, apply_thread_compaction, history_through_current_user_turn,
-    plan_thread_compaction_at_turn_in_store, plan_thread_compaction_in_store,
-    summarize_for_compaction,
+    plan_thread_compaction_at_turn_in_store,
+    plan_thread_compaction_in_store_with_workspace_agents_md, summarize_for_compaction,
 };
 use crate::turn_trace::{
     GroupCanalStopReason, HttpTurnOutcome, LlmWakePhase, TurnKind, TurnTrace,
@@ -2386,6 +2387,14 @@ async fn compact_thread_for_turn(
     let plan_skill = skill_instructions.map(str::to_owned);
     let plan_user_text = body.message.trim().to_owned();
     let plan_current_user_id = current_user_message_id.map(str::to_owned);
+    // Group canals are shared: one member's private AGENTS.md must not move the shared threshold.
+    let plan_workspace_agents_md = if plan_current_user_id.is_some() {
+        None
+    } else {
+        load_workspace_agents_md_for_turn(state, agent_id, &[])
+            .await
+            .map(|loaded| loaded.content)
+    };
     let now = state.clock().now();
     let plan = match state
         .call_store(move |store| {
@@ -2409,10 +2418,11 @@ async fn compact_thread_for_turn(
                     },
                 )
             } else {
-                plan_thread_compaction_in_store(
+                plan_thread_compaction_in_store_with_workspace_agents_md(
                     store,
                     &plan_thread_id,
                     plan_skill.as_deref(),
+                    plan_workspace_agents_md.as_deref(),
                     agent_memory,
                     &plan_user_text,
                 )
@@ -2468,6 +2478,9 @@ async fn compact_peer_inbox_for_member(
     let plan_member_id = member_id.to_owned();
     let plan_skill = skill_instructions.map(str::to_owned);
     let plan_user_text = body.message.trim().to_owned();
+    let plan_workspace_agents_md = load_workspace_agents_md_for_turn(state, member_id, &[])
+        .await
+        .map(|loaded| loaded.content);
     let now = state.clock().now();
     let (plan, from_agent_names) = match state
         .call_store(move |store| {
@@ -2479,16 +2492,19 @@ async fn compact_peer_inbox_for_member(
             );
             let agent_memory =
                 (!agent_memory_loaded.trim().is_empty()).then_some(agent_memory_loaded.as_str());
-            Ok(plan_peer_inbox_compaction_in_store(
-                store,
-                &plan_group_id,
-                &plan_member_id,
-                PeerInboxCompactionContext {
-                    skill_instructions: plan_skill.as_deref(),
-                    agent_memory,
-                    current_user_text: &plan_user_text,
-                },
-            ))
+            Ok(
+                plan_peer_inbox_compaction_in_store_with_workspace_agents_md(
+                    store,
+                    &plan_group_id,
+                    &plan_member_id,
+                    PeerInboxCompactionContext {
+                        skill_instructions: plan_skill.as_deref(),
+                        agent_memory,
+                        current_user_text: &plan_user_text,
+                    },
+                    plan_workspace_agents_md.as_deref(),
+                ),
+            )
         })
         .await
     {
@@ -2561,11 +2577,33 @@ struct ExecuteTurnLlmTrace<'a> {
     dm_preempt_watch: Option<crate::gateway::PreemptWatch>,
 }
 
+async fn load_workspace_agents_md_for_turn(
+    state: &RuntimeApiState,
+    agent_id: &str,
+    resolved_secrets: &[crate::vault::ResolvedVaultSecret],
+) -> Option<crate::workspace_agents_md::LoadedWorkspaceAgentsMd> {
+    let workspace_root = state.workspace_root().to_path_buf();
+    let agent_id = agent_id.to_owned();
+    let redactor =
+        (!resolved_secrets.is_empty()).then(|| crate::vault::VaultRedactor::new(resolved_secrets));
+    tokio::task::spawn_blocking(move || {
+        crate::workspace_agents_md::load_workspace_agents_md(
+            &workspace_root,
+            &agent_id,
+            redactor.as_ref(),
+        )
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
 #[derive(Clone)]
 struct IngressCompileContext {
     agent_id: AgentId,
     body: PostTurnBody,
     skill_instructions: Option<String>,
+    workspace_agents_md: Option<String>,
     user_text: String,
     group_addressing_hint: Option<GroupAddressingHint>,
     thread_members: Option<Vec<GroupThreadMember>>,
@@ -2743,6 +2781,7 @@ fn compile_ingress_context(
     };
     let compiled = compile_turn_with_report(&CompileTurnInput {
         skill_instructions: input.skill_instructions.as_deref(),
+        workspace_agents_md: input.workspace_agents_md.as_deref(),
         agent_memory: (!memory.trim().is_empty()).then_some(memory.as_str()),
         thread_history: &history,
         current_turn,
@@ -2885,10 +2924,39 @@ async fn execute_turn_llm(
         None if llm_trace.routine_context.is_none() => state.take_dm_turn_preempted(agent_id),
         None => false,
     };
+    let resolved_secrets = if state.has_sqlite_store() {
+        let vault_agent_id = agent_id.to_string();
+        match state
+            .call_store(move |store| {
+                store.resolve_vault_secrets_for_agent(
+                    &vault_agent_id,
+                    &crate::vault::VaultKey::from_env(),
+                )
+            })
+            .await
+        {
+            Ok(secrets) => secrets,
+            Err(error) => {
+                state.event_bus().publish(
+                    idle_agent_status()
+                        .with_agent_scope(agent_id, group_thread_id.or(body.thread_id.as_deref())),
+                );
+                return Err(error);
+            }
+        }
+    } else {
+        Vec::new()
+    };
+    let loaded_workspace_agents_md =
+        load_workspace_agents_md_for_turn(state, agent_id, &resolved_secrets).await;
+    if let Some(ref loaded) = loaded_workspace_agents_md {
+        trace.log_workspace_agents_md(agent_id, loaded.chars, loaded.truncated);
+    }
     let compile_input = IngressCompileContext {
         agent_id: compile_agent,
         body: body.clone(),
         skill_instructions: skill_instructions.clone(),
+        workspace_agents_md: loaded_workspace_agents_md.map(|loaded| loaded.content),
         user_text: user_text_for_llm.clone(),
         group_addressing_hint,
         thread_members: thread_members.map(<[GroupThreadMember]>::to_vec),
@@ -3061,15 +3129,6 @@ async fn execute_turn_llm(
             Some(trace.id().to_string()),
             audit_thread_id.clone(),
         ));
-        let vault_agent_id = agent_id.to_string();
-        let resolved_secrets = state
-            .call_store(move |store| {
-                store.resolve_vault_secrets_for_agent(
-                    &vault_agent_id,
-                    &crate::vault::VaultKey::from_env(),
-                )
-            })
-            .await?;
         if !resolved_secrets.is_empty() {
             gateway = gateway.with_vault_secrets(resolved_secrets);
         }

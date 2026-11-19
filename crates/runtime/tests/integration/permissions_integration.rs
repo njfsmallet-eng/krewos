@@ -4054,3 +4054,151 @@ async fn batch_permission_rules_supports_120_rule_upsert_declarative_replace_and
     );
     assert_eq!(cleared_rules[0]["matcher"], "docker ps *");
 }
+
+#[tokio::test]
+async fn workspace_journal_entry_api_and_ui_diff_fragment_return_scrubbed_full_diff() {
+    let (base_state, _clock, dir) = test_state_with_workspace();
+    let helios_id = create_agent_in_store(&base_state, "Helios").await;
+    let forge_id = create_agent_in_store(&base_state, "Forge").await;
+    let agent_ws = dir.path().join("workspace").join(&helios_id);
+    std::fs::create_dir_all(&agent_ws).expect("agent ws");
+
+    // Seed a 30-line file with two distant edits so the diff engine must produce 2 hunks + a gap.
+    let mut initial_lines: Vec<String> = (1..=30).map(|i| format!("line {i} steady")).collect();
+    initial_lines[1] = "line 2 before alpha".into();
+    initial_lines[27] = "line 28 before omega".into();
+    let initial_content = format!("{}\n", initial_lines.join("\n"));
+    std::fs::write(agent_ws.join("AGENTS.md"), &initial_content).expect("seed AGENTS.md");
+
+    let mut updated_lines: Vec<String> = (1..=30).map(|i| format!("line {i} steady")).collect();
+    updated_lines[1] = "line 2 after alpha".into();
+    updated_lines[27] = "line 28 after omega".into();
+    let updated_content = format!("{}\n", updated_lines.join("\n"));
+
+    let state = base_state.with_ingress_stub_sequential_replies_and_tools(
+        vec![String::new(), "Updated AGENTS.md.".into()],
+        vec![
+            Some(ToolCallRequest {
+                call_id: "call_edit_agents".into(),
+                tool_name: "write_file".into(),
+                arguments: json!({
+                    "path": "AGENTS.md",
+                    "content": updated_content,
+                    "overwrite": true
+                }),
+            }),
+            None,
+        ],
+    );
+    let leptos_opts = leptos::config::LeptosOptions::builder()
+        .output_name("krewos")
+        .build();
+    let app = app_router(leptos_opts, state.clone());
+
+    let turn_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/turns")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({ "agent_id": helios_id, "message": "Trim AGENTS.md" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(turn_resp.status(), StatusCode::OK);
+
+    let list_json = response_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/agents/{helios_id}/workspace/journal"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    let entry_id = list_json["entries"][0]["id"].as_str().unwrap().to_string();
+
+    // Single-entry JSON API returns full structured hunks & expandable gaps.
+    let detail_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!(
+                    "/api/agents/{helios_id}/workspace/journal/{entry_id}"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(detail_resp.status(), StatusCode::OK);
+    let detail_json = response_json(detail_resp).await;
+    assert_eq!(detail_json["entry"]["path"], "AGENTS.md");
+    assert_eq!(detail_json["entry"]["operation"], "modified");
+    assert_eq!(detail_json["entry"]["diff"]["status"], "diff");
+    assert_eq!(detail_json["entry"]["diff"]["truncated_lines"], 0);
+    let sections = detail_json["entry"]["diff"]["sections"].as_array().unwrap();
+    let hunk_count = sections.iter().filter(|s| s["type"] == "hunk").count();
+    let gap_count = sections.iter().filter(|s| s["type"] == "gap").count();
+    assert_eq!(hunk_count, 2, "two distant edits must produce two hunks");
+    assert!(
+        gap_count >= 1,
+        "unchanged middle must be collapsed into a gap"
+    );
+
+    // Cross-agent access must fail closed with 404.
+    let cross_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!(
+                    "/api/agents/{forge_id}/workspace/journal/{entry_id}"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cross_resp.status(), StatusCode::NOT_FOUND);
+
+    // SSR modal fragment `GET /ui/diff` renders unified + split tables, intraline marks & gaps.
+    let ui_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/ui/diff?agent={helios_id}&entry={entry_id}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ui_resp.status(), StatusCode::OK);
+    let ui_html = String::from_utf8(
+        ui_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(ui_html.contains("data-diff-console"));
+    assert!(ui_html.contains("AGENTS.md"));
+    assert!(ui_html.contains("diff-table--unified"));
+    assert!(ui_html.contains("diff-table--split"));
+    assert!(ui_html.contains("diff-hl--del"));
+    assert!(ui_html.contains("diff-hl--add"));
+    assert!(ui_html.contains("unchanged lines"));
+}

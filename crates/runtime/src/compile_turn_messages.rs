@@ -21,6 +21,7 @@ use crate::store::{
     ThreadCompactionState,
 };
 use crate::thread_compaction::{THREAD_COMPACTION_TAIL_MESSAGES, messages_after_watermark};
+use crate::workspace_agents_md::workspace_agents_md_system_content;
 
 /// Recipient-scoped peer inbox lane for group canal compile.
 #[derive(Debug, Clone)]
@@ -97,6 +98,7 @@ impl TurnSystemHints {
 #[derive(Debug, Clone, Copy)]
 pub struct CompileTurnInput<'a> {
     pub skill_instructions: Option<&'a str>,
+    pub workspace_agents_md: Option<&'a str>,
     pub agent_memory: Option<&'a str>,
     /// Store order (`created_at ASC, id ASC`).
     pub thread_history: &'a [Message],
@@ -122,6 +124,7 @@ impl<'a> CompileTurnInput<'a> {
     pub fn new(thread_history: &'a [Message], current_turn: CurrentTurnInput<'a>) -> Self {
         Self {
             skill_instructions: None,
+            workspace_agents_md: None,
             agent_memory: None,
             thread_history,
             current_turn,
@@ -344,6 +347,7 @@ pub fn compile_turn_messages_with_compaction(
 ) -> Vec<ChatCompletionMessage> {
     compile_turn(&CompileTurnInput {
         skill_instructions,
+        workspace_agents_md: None,
         agent_memory,
         thread_history,
         current_turn: CurrentTurnInput::AppendNew(current_user_text),
@@ -360,8 +364,9 @@ pub fn compile_turn_messages_with_compaction(
 }
 
 /// Compile one completion. System order is fixed:
-/// Skill → identity → addressing → memory → thread summary → peer summary → peer lines →
-/// Trailing hints (tool offers, framing, roster, speaking identity) → transcript.
+/// Skill → identity → trailing hints (date, tools, skills, framing, roster) →
+/// workspace `~/AGENTS.md` → memory → thread summary → peer summary → transcript →
+/// peer lines → addressing → wake tail.
 pub fn compile_turn(input: &CompileTurnInput<'_>) -> Vec<ChatCompletionMessage> {
     compile_turn_with_report(input).messages
 }
@@ -395,6 +400,7 @@ pub fn compile_turn_with_report(input: &CompileTurnInput<'_>) -> CompiledTurn {
     soft_trim_transcript_with_peer(
         &TrimBudget {
             skill_instructions: input.skill_instructions,
+            workspace_agents_md: input.workspace_agents_md,
             agent_memory: input.agent_memory,
             compaction: input.compaction,
             peer_compaction: input.peer_inbox.map(|p| &p.compaction),
@@ -476,6 +482,31 @@ pub fn compile_would_exceed_soft_caps(
     thread_history: &[Message],
     current_user_text: &str,
 ) -> bool {
+    compile_would_exceed_soft_caps_with_workspace_agents_md(
+        skill_instructions,
+        None,
+        agent_memory,
+        thread_summary_chars,
+        peer_compaction,
+        peer_tail_rows,
+        from_name,
+        thread_history,
+        current_user_text,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compile_would_exceed_soft_caps_with_workspace_agents_md(
+    skill_instructions: Option<&str>,
+    workspace_agents_md: Option<&str>,
+    agent_memory: Option<&str>,
+    thread_summary_chars: usize,
+    peer_compaction: &PeerInboxCompactionState,
+    peer_tail_rows: &[PeerInboxRow],
+    from_name: impl Fn(&str) -> String,
+    thread_history: &[Message],
+    current_user_text: &str,
+) -> bool {
     let mut transcript: Vec<ChatCompletionMessage> = thread_history
         .iter()
         .filter_map(|row| {
@@ -513,6 +544,10 @@ pub fn compile_would_exceed_soft_caps(
         + usize::from(!peer_compaction.summary.trim().is_empty());
     message_count > THREAD_HISTORY_MAX_MESSAGES
         || skill_instructions.map(str::len).unwrap_or(0)
+            + workspace_agents_md
+                .filter(|m| !m.trim().is_empty())
+                .map(|m| workspace_agents_md_system_content(m).len())
+                .unwrap_or(0)
             + agent_memory
                 .filter(|m| !m.trim().is_empty())
                 .map(|m| agent_memory_system_content(m).len())
@@ -735,6 +770,7 @@ fn store_message_to_chat(
 /// Inputs counted against `max_chars` besides transcript and peer lines.
 struct TrimBudget<'a> {
     skill_instructions: Option<&'a str>,
+    workspace_agents_md: Option<&'a str>,
     agent_memory: Option<&'a str>,
     compaction: Option<&'a ThreadCompactionState>,
     peer_compaction: Option<&'a PeerInboxCompactionState>,
@@ -746,6 +782,11 @@ struct TrimBudget<'a> {
 impl TrimBudget<'_> {
     fn chars(&self, peer_tail_lines: &[PeerLine], transcript: &[TranscriptLine]) -> usize {
         self.skill_instructions.map(str::len).unwrap_or(0)
+            + self
+                .workspace_agents_md
+                .filter(|m| !m.trim().is_empty())
+                .map(|m| workspace_agents_md_system_content(m).len())
+                .unwrap_or(0)
             + self
                 .agent_memory
                 .filter(|m| !m.trim().is_empty())
@@ -830,6 +871,9 @@ fn assemble_system_and_transcript(
     leading_system.extend(identity_content);
     if let Some(hints) = hints {
         leading_system.extend(hints.trailing.iter().cloned());
+    }
+    if let Some(ws_md) = input.workspace_agents_md.filter(|m| !m.trim().is_empty()) {
+        leading_system.push(workspace_agents_md_system_content(ws_md));
     }
     if let Some(memory) = input.agent_memory.filter(|m| !m.trim().is_empty()) {
         leading_system.push(agent_memory_system_content(memory));
@@ -1666,5 +1710,39 @@ mod peer_trim_order_tests {
                 .iter()
                 .any(|m| m.content.contains("JORDAN_PRIORITY_PM_BODY"))
         );
+    }
+
+    #[test]
+    fn workspace_agents_md_occupies_slot_after_trailing_hints_and_before_agent_memory() {
+        let identity = AgentIdentityProfile {
+            name: "Helios".into(),
+            title: None,
+            description: None,
+        };
+        let hints = TurnSystemHints {
+            addressing: None,
+            trailing: vec!["HINT_TOOL_ONE".into(), "HINT_DM_FRAME".into()],
+            wake_tail: Vec::new(),
+        };
+        let compiled = compile_turn(&CompileTurnInput {
+            skill_instructions: Some("ACTIVE_SKILL_BODY"),
+            workspace_agents_md: Some("# Workspace Rules\nUse cargo test."),
+            agent_memory: Some("likes tea"),
+            acting_agent_identity: Some(&identity),
+            system_hints: Some(&hints),
+            ..CompileTurnInput::new(&[], CurrentTurnInput::AppendNew("hello"))
+        });
+
+        let contents: Vec<&str> = compiled.iter().map(|m| m.content.as_str()).collect();
+        assert_eq!(contents[0], "ACTIVE_SKILL_BODY");
+        assert!(contents[1].contains("Helios"));
+        assert_eq!(contents[2], "HINT_TOOL_ONE");
+        assert_eq!(contents[3], "HINT_DM_FRAME");
+        assert_eq!(
+            contents[4],
+            workspace_agents_md_system_content("# Workspace Rules\nUse cargo test.")
+        );
+        assert_eq!(contents[5], agent_memory_system_content("likes tea"));
+        assert_eq!(contents[6], "hello");
     }
 }

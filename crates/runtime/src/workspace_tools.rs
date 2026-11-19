@@ -856,53 +856,14 @@ pub fn count_line_diff(before: &str, after: &str) -> (u32, u32) {
     }
 }
 
-/// Format a compact unified-style diff preview from already-scrubbed `before_content` / `after_content`.
+/// Format a compact hunked unified-style diff preview from already-scrubbed `before_content` / `after_content`.
 #[must_use]
 pub fn format_compact_diff_preview(
     before: Option<&str>,
     after: Option<&str>,
     max_lines: usize,
 ) -> String {
-    let b_lines: Vec<&str> = before.unwrap_or("").lines().collect();
-    let a_lines: Vec<&str> = after.unwrap_or("").lines().collect();
-    let mut prefix = 0usize;
-    while prefix < b_lines.len() && prefix < a_lines.len() && b_lines[prefix] == a_lines[prefix] {
-        prefix += 1;
-    }
-    let mut b_end = b_lines.len();
-    let mut a_end = a_lines.len();
-    while b_end > prefix && a_end > prefix && b_lines[b_end - 1] == a_lines[a_end - 1] {
-        b_end -= 1;
-        a_end -= 1;
-    }
-    let mut out = Vec::new();
-    let ctx_start = prefix.saturating_sub(2);
-    for l in &b_lines[ctx_start..prefix] {
-        out.push(format!("  {l}"));
-    }
-    for l in &b_lines[prefix..b_end] {
-        if out.len() >= max_lines {
-            out.push("…".to_string());
-            return out.join("\n");
-        }
-        out.push(format!("- {l}"));
-    }
-    for l in &a_lines[prefix..a_end] {
-        if out.len() >= max_lines {
-            out.push("…".to_string());
-            return out.join("\n");
-        }
-        out.push(format!("+ {l}"));
-    }
-    let ctx_after_end = (a_end + 2).min(a_lines.len());
-    for l in &a_lines[a_end..ctx_after_end] {
-        if out.len() >= max_lines {
-            out.push("…".to_string());
-            return out.join("\n");
-        }
-        out.push(format!("  {l}"));
-    }
-    out.join("\n")
+    krewos_web::diff::format_unified_text(before, after, before.is_some(), max_lines)
 }
 
 /// Atomically revert a [`crate::permissions::WorkspaceEditJournalRow`] on disk after verifying `after_rev`.

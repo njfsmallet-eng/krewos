@@ -255,6 +255,7 @@ fn switching_to_a_conversation_focuses_the_composer_message_at_the_end_of_any_dr
         "95_vault",
         "96_terminal",
         "97_permissions",
+        "98_diff",
     ] {
         let src = module(panel_module);
         assert!(
@@ -515,6 +516,7 @@ fn rich_bootstrap() -> ShellBootstrap {
             reversible: true,
             reverted: false,
             diff_preview: "@@ -1 +1,3 @@\n+updated".into(),
+            structured_diff: None,
             created_at: "1790880852.500000000Z".into(),
         }],
     }

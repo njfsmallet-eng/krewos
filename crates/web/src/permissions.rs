@@ -622,79 +622,13 @@ pub fn permission_approval_card(
     }
 }
 
-/// Compact workspace file diff & 1-click atomic revert pill rendered in `section.stream`.
+/// Compact workspace file diff & 1-click atomic revert card rendered in `section.stream`.
 pub fn workspace_edit_pill(
     bootstrap: &ShellBootstrap,
     edit: &WorkspaceEditPillView,
     is_template: bool,
 ) -> impl IntoView + use<> {
-    let style = bootstrap
-        .agent(&edit.agent_id)
-        .map(|a| sigil_style_vars(&a.persona))
-        .unwrap_or_default();
-    let revert_path = workspace_revert_api_path(&edit.agent_id, &edit.id);
-    let can_revert = edit.reversible && !edit.reverted;
-    let added = format!("+{}", edit.added_lines);
-    let removed = format!("-{}", edit.removed_lines);
-
-    view! {
-        <div
-            class="workspace-edit-pill"
-            data-workspace-edit-pill
-            data-workspace-edit-id=edit.id.clone()
-            style=style
-            hidden=is_template
-        >
-            <div class="workspace-edit-pill__bar">
-                <details
-                    class="workspace-edit-pill__details"
-                    data-workspace-edit-details
-                    data-workspace-edit-details-id=edit.id.clone()
-                >
-                    <summary class="workspace-edit-pill__summary">
-                        <span class="workspace-edit-pill__agent">
-                            {bootstrap.display_name(&edit.agent_id)}
-                        </span>
-                        <code class="workspace-edit-pill__path">{edit.path.clone()}</code>
-                        <span class="workspace-edit-pill__stats">
-                            <span class="workspace-edit-pill__add">{added}</span>
-                            <span class="workspace-edit-pill__del">{removed}</span>
-                        </span>
-                        {edit.reverted.then(|| view! {
-                            <span class="workspace-edit-pill__reverted">"Reverted"</span>
-                        })}
-                    </summary>
-                    <pre class="workspace-edit-pill__diff">{edit.diff_preview.clone()}</pre>
-                </details>
-                <button
-                    type="button"
-                    class="routines__action workspace-edit-pill__revert"
-                    data-workspace-revert=edit.id.clone()
-                    data-workspace-revert-path=revert_path
-                    data-workspace-expected-rev=edit.after_rev.clone()
-                    hidden=!can_revert
-                >
-                    {inscription("Revert".to_string())}
-                </button>
-            </div>
-            <p
-                class="routines__notice workspace-edit-pill__error"
-                role="alert"
-                data-workspace-revert-conflict
-                hidden
-            >
-                "Cannot revert: file was modified since this edit (or cannot be automatically restored)."
-            </p>
-            <p
-                class="routines__notice workspace-edit-pill__error"
-                role="alert"
-                data-workspace-revert-error
-                hidden
-            >
-                "Revert failed. Please try again."
-            </p>
-        </div>
-    }
+    crate::diff::workspace_edit_card(bootstrap, edit, is_template)
 }
 
 /// Render `.permissions__console` (strictly per-agent, tabless).

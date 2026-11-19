@@ -45,6 +45,7 @@ js_modules!(
     "95_vault.js",
     "96_terminal.js",
     "97_permissions.js",
+    "98_diff.js",
     "99_boot.js",
 );
 

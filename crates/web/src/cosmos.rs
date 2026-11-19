@@ -36,6 +36,7 @@ use crate::sigil::{
 use crate::ssr_render::ssr_render_to_html;
 
 pub use crate::browser::UI_BROWSER_PATH;
+pub use crate::diff::UI_DIFF_PATH;
 pub use crate::permissions::UI_PERMISSIONS_PATH;
 pub use crate::routines::UI_ROUTINES_PATH;
 pub use crate::terminal::UI_TERMINAL_PATH;
@@ -539,6 +540,7 @@ pub fn cosmos(bootstrap: &ShellBootstrap) -> impl IntoView + use<> {
             {crate::routines::routines_dialog(bootstrap)}
             {crate::vault::vault_dialog(bootstrap)}
             {crate::permissions::permissions_dialog(bootstrap)}
+            {crate::diff::diff_dialog(bootstrap)}
             <p class="sr-only" data-presence-announcer aria-live="polite"></p>
         </main>
     }

@@ -1,7 +1,9 @@
 //! Peer inbox compaction (summary + watermark per recipient on a group thread).
 
 use crate::agent_loop::{ByokCredentials, OneTurnLlmBackend};
-use crate::compile_turn_messages::{compile_would_exceed_soft_caps, thread_summary_system_content};
+use crate::compile_turn_messages::{
+    compile_would_exceed_soft_caps_with_workspace_agents_md, thread_summary_system_content,
+};
 use crate::openai_compat::{ChatCompletionMessage, OpenAiCompatError};
 use crate::store::{MAX_LLM_CONTEXT_MESSAGES, PeerInboxCompactionState, PeerInboxRow, SqliteStore};
 use std::collections::HashMap;
@@ -176,6 +178,22 @@ pub fn plan_peer_inbox_compaction_in_store(
     to_agent_id: &str,
     context: PeerInboxCompactionContext<'_>,
 ) -> Option<(PeerInboxCompactionPlan, HashMap<String, String>)> {
+    plan_peer_inbox_compaction_in_store_with_workspace_agents_md(
+        store,
+        group_thread_id,
+        to_agent_id,
+        context,
+        None,
+    )
+}
+
+pub(crate) fn plan_peer_inbox_compaction_in_store_with_workspace_agents_md(
+    store: &SqliteStore,
+    group_thread_id: &str,
+    to_agent_id: &str,
+    context: PeerInboxCompactionContext<'_>,
+    workspace_agents_md: Option<&str>,
+) -> Option<(PeerInboxCompactionPlan, HashMap<String, String>)> {
     let compaction = store
         .get_peer_inbox_compaction(group_thread_id, to_agent_id)
         .unwrap_or_default();
@@ -227,8 +245,9 @@ pub fn plan_peer_inbox_compaction_in_store(
             .cloned()
             .unwrap_or_else(|| from_id.to_string())
     };
-    if !compile_would_exceed_soft_caps(
+    if !compile_would_exceed_soft_caps_with_workspace_agents_md(
         context.skill_instructions,
+        workspace_agents_md,
         context.agent_memory,
         thread_summary_chars,
         &compaction,

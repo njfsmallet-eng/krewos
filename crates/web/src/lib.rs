@@ -8,6 +8,8 @@ pub mod browser;
 pub mod composer;
 pub mod constellation;
 pub mod cosmos;
+pub mod diff;
+pub mod diff_engine;
 pub mod group_threads;
 pub mod login;
 pub mod markdown;

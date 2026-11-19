@@ -674,6 +674,22 @@ pub async fn get_ui_permissions(
     ))
 }
 
+/// `GET /ui/diff?agent=<agent_id>&entry=<entry_id>` → `.diff-modal__console`.
+pub async fn get_ui_diff(
+    State(state): State<RuntimeApiState>,
+    RawQuery(query): RawQuery,
+) -> Response {
+    let (bootstrap, pairs, _notice) =
+        match load_console_bootstrap_and_query(&state, query.as_deref()).await {
+            Ok(loaded) => loaded,
+            Err(status) => return status.into_response(),
+        };
+    let agent_id = form_value(&pairs, "agent").map(str::trim).unwrap_or("");
+    let entry_id = form_value(&pairs, "entry").map(str::trim).unwrap_or("");
+    let model = crate::permissions::http::load_diff_modal_model(&state, agent_id, entry_id).await;
+    html(krewos_web::diff::diff_console_html(&bootstrap, &model))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

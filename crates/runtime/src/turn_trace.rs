@@ -228,6 +228,18 @@ impl TurnTrace {
         );
     }
 
+    /// Per-turn `~/AGENTS.md` auto-load trace (`KREWOS_DEBUG=1` / `RUST_LOG=debug`).
+    pub fn log_workspace_agents_md(&self, agent_id: &str, chars: usize, truncated: bool) {
+        tracing::event!(
+            Level::DEBUG,
+            turn_id = self.turn_id.as_str(),
+            agent_id,
+            chars,
+            truncated,
+            "turn.workspace_agents_md"
+        );
+    }
+
     pub fn log_group_wake(&self, wake_index: usize, member_id: &str, posted: bool) {
         tracing::event!(
             Level::DEBUG,

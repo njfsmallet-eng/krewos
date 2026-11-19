@@ -24,6 +24,8 @@ mod constellation_threads_ssr;
 mod contrast_tokens;
 #[path = "integration/cosmos_ssr.rs"]
 mod cosmos_ssr;
+#[path = "integration/diff_card_ssr.rs"]
+mod diff_card_ssr;
 #[path = "integration/genesis_ssr.rs"]
 mod genesis_ssr;
 #[path = "integration/image_attachments_ssr.rs"]

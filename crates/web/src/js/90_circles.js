@@ -243,6 +243,9 @@
     ) {
       closePermissionsModal(false);
     }
+    if (exceptSelector !== "[data-diff-dialog]" && typeof closeDiffModal === "function") {
+      closeDiffModal(false);
+    }
     if (exceptSelector !== "[data-genesis-dialog]" && cosmosData("data-crew-empty") !== "true") {
       const gen = $("[data-genesis-dialog]");
       if (gen && gen.open && typeof gen.matches === "function" && gen.matches(":modal")) {

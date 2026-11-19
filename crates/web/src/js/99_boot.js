@@ -32,6 +32,7 @@
     wireVault();
     wireTerminal();
     wirePermissions();
+    wireDiff();
     connectEvents();
     if (view === "intimate" || view === "circle") focusComposerMessage();
   }

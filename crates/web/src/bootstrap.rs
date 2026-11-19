@@ -310,6 +310,8 @@ pub struct WorkspaceEditPillView {
     pub reversible: bool,
     pub reverted: bool,
     pub diff_preview: String,
+    /// Structured hunk diff computed server-side (preferred over plain `diff_preview`).
+    pub structured_diff: Option<crate::diff_engine::StructuredDiff>,
     /// Store timestamp (`<secs>.<nanos>Z`) for chronological interleaving in the stream.
     pub created_at: String,
 }

@@ -74,6 +74,7 @@ mod turns;
 pub mod ui_routes;
 pub mod vault;
 pub mod workspace;
+mod workspace_agents_md;
 pub mod workspace_edit;
 pub mod workspace_tools;
 
@@ -222,6 +223,12 @@ pub use turns::{
     thread_list_display_title, turn_ingress_mcp_tool_gateway_wired,
 };
 pub use turns::{TurnIngressResult, run_turn_ingress};
+pub use workspace_agents_md::{
+    LoadedWorkspaceAgentsMd, WORKSPACE_AGENTS_MD_FILE_NAME, WORKSPACE_AGENTS_MD_MAX_CHARS,
+    WORKSPACE_AGENTS_MD_MAX_READ_BYTES, WORKSPACE_AGENTS_MD_SYSTEM_PREFIX,
+    WORKSPACE_AGENTS_MD_TRUNCATED_NOTICE, load_workspace_agents_md,
+    workspace_agents_md_system_content,
+};
 
 use axum::{
     Router,
@@ -315,6 +322,10 @@ macro_rules! runtime_api_routes_with_prefix {
             .route(
                 concat!($prefix, "/agents/:agent_id/workspace/journal"),
                 get(permissions::http::get_api_workspace_journal),
+            )
+            .route(
+                concat!($prefix, "/agents/:agent_id/workspace/journal/:entry_id"),
+                get(permissions::http::get_api_workspace_journal_entry),
             )
             .route(
                 concat!($prefix, "/agents/:agent_id/workspace/revert/:entry_id"),
@@ -465,8 +476,9 @@ pub fn store_api_test_router_with_body_limit(state: RuntimeApiState, limit_bytes
 fn ui_router<S>(state: RuntimeApiState) -> Router<S> {
     use krewos_web::cosmos::{
         UI_AGENTS_PATH, UI_BROWSER_PATH, UI_CIRCLES_PATH, UI_CONSTELLATION_PATH, UI_COSMOS_PATH,
-        UI_PERMISSIONS_PATH, UI_ROUTINES_PATH, UI_SIGIL_PATH, UI_STREAM_PATH, UI_TERMINAL_PATH,
-        UI_TURNS_PATH, UI_TURNS_RETRY_PATH, UI_TURNS_STOP_PATH, UI_VAULT_PATH, UI_WORKSPACE_PATH,
+        UI_DIFF_PATH, UI_PERMISSIONS_PATH, UI_ROUTINES_PATH, UI_SIGIL_PATH, UI_STREAM_PATH,
+        UI_TERMINAL_PATH, UI_TURNS_PATH, UI_TURNS_RETRY_PATH, UI_TURNS_STOP_PATH, UI_VAULT_PATH,
+        UI_WORKSPACE_PATH,
     };
     Router::new()
         .route(UI_AGENTS_PATH, post(ui_routes::post_ui_agent))
@@ -484,6 +496,7 @@ fn ui_router<S>(state: RuntimeApiState) -> Router<S> {
         .route(UI_ROUTINES_PATH, get(ui_routes::get_ui_routines))
         .route(UI_VAULT_PATH, get(ui_routes::get_ui_vault))
         .route(UI_PERMISSIONS_PATH, get(ui_routes::get_ui_permissions))
+        .route(UI_DIFF_PATH, get(ui_routes::get_ui_diff))
         .with_state(state)
 }
 
