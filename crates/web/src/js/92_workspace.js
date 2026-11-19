@@ -160,7 +160,8 @@
     dialog.setAttribute("data-workspace-fullscreen", expanded ? "true" : "false");
     const btn = $("[data-workspace-fullscreen-toggle]", dialog);
     if (btn) btn.setAttribute("aria-pressed", expanded ? "true" : "false");
-    if (!expanded) followOrbit();
+    if (typeof syncOrbitPause === "function") syncOrbitPause();
+    else if (!expanded) followOrbit();
   }
 
   function wireWorkspace() {

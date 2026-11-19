@@ -92,6 +92,8 @@
     const next = Boolean(enabled);
     dialog.setAttribute("data-diff-fullscreen", next ? "true" : "false");
     $("[data-diff-fullscreen-toggle]", dialog)?.setAttribute("aria-pressed", next ? "true" : "false");
+    if (typeof syncOrbitPause === "function") syncOrbitPause();
+    else if (!next) followOrbit();
   }
 
   async function refreshDiffModal(agentId, entryId, preserveState = false) {

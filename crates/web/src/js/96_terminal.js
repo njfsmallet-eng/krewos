@@ -1875,7 +1875,8 @@
         const isFull = dialog.getAttribute("data-terminal-fullscreen") === "true";
         dialog.setAttribute("data-terminal-fullscreen", isFull ? "false" : "true");
         syncTerminalFullscreenButton(dialog);
-        if (isFull) followOrbit();
+        if (typeof syncOrbitPause === "function") syncOrbitPause();
+        else if (isFull) followOrbit();
         await syncTerminalDimensions();
         focusTerminalSink();
         return;

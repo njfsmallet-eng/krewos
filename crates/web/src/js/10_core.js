@@ -1,11 +1,8 @@
 
-  /* ---- core: DOM helpers, motion preference, coalescing ---- */
+  /* ---- core: DOM helpers, coalescing ---- */
 
   const $ = (selector, root) => (root || document).querySelector(selector);
   const $$ = (selector, root) => Array.from((root || document).querySelectorAll(selector));
-
-  const motionQuery = window.matchMedia("(prefers-reduced-motion: reduce)");
-  const reducedMotion = () => motionQuery.matches;
 
   function cosmosData(name) {
     const root = cosmosRoot();
@@ -150,7 +147,7 @@
 
   /** Restart a one-shot CSS animation keyed on a script-owned attribute. */
   function pulse(element, attribute) {
-    if (!element || reducedMotion()) return;
+    if (!element) return;
     element.removeAttribute(attribute);
     if (typeof element.getBoundingClientRect === "function") void element.getBoundingClientRect();
     element.setAttribute(attribute, "");

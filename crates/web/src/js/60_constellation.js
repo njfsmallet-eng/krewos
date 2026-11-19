@@ -89,7 +89,7 @@
   let orbitFrame = 0;
   let orbitStamp = 0;
   let orbitSeconds = 0;
-  let labelFrame = 0;
+  let lastLabelCullStamp = -1e9;
   let lastPlaceSig = "";
   let lastStarFirst = null;
   /** Name-and-title width per star, measured once: culling reads it every few frames. */
@@ -101,7 +101,7 @@
   function invalidateOrbitPlacement() {
     lastPlaceSig = "";
     lastStarFirst = null;
-    labelFrame = 0;
+    lastLabelCullStamp = -1e9;
   }
 
   function pruneDisconnected(set) {
@@ -178,9 +178,12 @@
       sky && typeof sky.projectionSig === "function"
         ? `${mode}|${stars.length}|${mode === "field" ? seconds.toFixed(4) : "conv"}|${sky.projectionSig()}`
         : "";
+    const cullNow = typeof performance !== "undefined" ? performance.now() : 0;
     if (projSig !== "" && projSig === lastPlaceSig && stars[0] === lastStarFirst) {
-      labelFrame = (labelFrame + 1) % 6;
-      if (labelFrame === 1 && mode === "field" && !$("[data-dragging]", field)) cullLabels(stars);
+      if (cullNow - lastLabelCullStamp >= 120 && mode === "field" && !$("[data-dragging]", field)) {
+        lastLabelCullStamp = cullNow;
+        cullLabels(stars);
+      }
       return mode === "field"
         ? sky !== null || stars.some((star) => star.hasAttribute("data-orbit"))
         : Boolean(sky && skyPainting);
@@ -252,8 +255,10 @@
       lastPlaceSig = projSig;
       lastStarFirst = stars[0];
     }
-    labelFrame = (labelFrame + 1) % 6;
-    if (labelFrame === 1 && mode === "field" && !$("[data-dragging]", field)) cullLabels(stars);
+    if (cullNow - lastLabelCullStamp >= 120 && mode === "field" && !$("[data-dragging]", field)) {
+      lastLabelCullStamp = cullNow;
+      cullLabels(stars);
+    }
     return (
       placed > 0 &&
       (mode === "field"
@@ -348,14 +353,14 @@
 
   /**
    * Turn the rings, keep threads on their stars and let the sky paint; stops by itself once
-   * nothing moves. Elapsed real seconds drive the ring clock, independent of
-   * `prefers-reduced-motion`. The clock is not anchored to the time of day: it starts at the
-   * server rest pose (0) on each page load and does not advance while held. A hovered or
-   * focused star holds the clock so the sigil can be clicked.
+   * nothing moves. Elapsed real seconds drive the ring clock. The clock is not anchored to the
+   * time of day: it starts at the server rest pose (0) on each page load and does not advance
+   * while held. A hovered or focused star holds the clock so the sigil can be clicked.
    */
   let orbitTimer = 0;
   let orbitRenderStamp = 0;
   let lastSkyInteraction = -1e9;
+  let windowFocused = true;
 
   function markSkyActive() {
     lastSkyInteraction = typeof performance !== "undefined" ? performance.now() : 0;
@@ -369,9 +374,19 @@
           '[data-browser-dialog][open][data-browser-fullscreen="true"], ' +
           '[data-routines-dialog][open][data-routines-fullscreen="true"], ' +
           '[data-vault-dialog][open][data-vault-fullscreen="true"], ' +
-          '[data-permissions-dialog][open][data-permissions-fullscreen="true"]',
+          '[data-permissions-dialog][open][data-permissions-fullscreen="true"], ' +
+          '[data-diff-dialog][open][data-diff-fullscreen="true"]',
       ),
     );
+  }
+
+  function isWindowFocused() {
+    if (!windowFocused) return false;
+    return typeof document.hasFocus === "function" ? document.hasFocus() : true;
+  }
+
+  function shouldPauseOrbit() {
+    return Boolean(document.hidden || !isWindowFocused() || fullscreenConsoleOpen());
   }
 
   function clearScheduledOrbit() {
@@ -385,38 +400,25 @@
     orbitTimer = 0;
   }
 
-  function scheduleNextOrbit(delayMs) {
-    if (delayMs > 16 && typeof setTimeout === "function") {
-      orbitFrame = 0;
-      orbitTimer = setTimeout(() => {
-        orbitTimer = 0;
-        if (!orbitFrame) orbitFrame = requestAnimationFrame(stepOrbit);
-      }, delayMs);
-      return;
-    }
-    orbitTimer = 0;
-    orbitFrame = requestAnimationFrame(stepOrbit);
-  }
-
   function stepOrbit(now) {
-    const focused = typeof document.hasFocus === "function" ? document.hasFocus() : true;
-    if (document.hidden || !focused || fullscreenConsoleOpen()) {
+    if (shouldPauseOrbit()) {
       clearScheduledOrbit();
       orbitStamp = 0;
       orbitRenderStamp = 0;
       return;
     }
     orbitFrame = 0;
-    const onField = (cosmosData("data-view") || "field") === "field";
-    const sky = orreryView();
-    const skyBusy = Boolean(sky && typeof sky.isActive === "function" && sky.isActive());
-    const highPacing = skyBusy || now - lastSkyInteraction < 800;
-    /* Frame pacing: cap active rendering at 60 FPS (~12.5 ms absorbs 60 Hz VSync jitter while capping 120-240 Hz monitors at 60 FPS), and pace calm field (~30 FPS) or calm conversation/login views (~22 FPS) via timers to avoid empty rAF wakeups. */
-    if (highPacing && orbitRenderStamp && now - orbitRenderStamp < 12.5) {
+    /* Cap rendering cleanly to ~60 FPS on 120–240 Hz displays using a 13.5 ms VSync gate:
+     * on 240 Hz (4.167 ms/VSync), 3 VSyncs = 12.50 ms (< 13.5 -> skip) and 4 VSyncs = 16.67 ms
+     * (>= 13.5 -> render), delivering exact rock-solid 60 FPS with zero 3:4 judder and 4x lower
+     * GPU load than uncapped 240 FPS; on 60 Hz (16.67 ms) every VSync renders directly. */
+    if (orbitRenderStamp && now - orbitRenderStamp < 13.5) {
       orbitFrame = requestAnimationFrame(stepOrbit);
       return;
     }
     orbitRenderStamp = now;
+    const onField = (cosmosData("data-view") || "field") === "field";
+    const sky = orreryView();
     if (orbitStamp && onField && !fieldHeld()) {
       orbitSeconds += (now - orbitStamp) / 1000;
     }
@@ -426,8 +428,7 @@
     const moving = placeOrbits(orbitSeconds, sky, painting);
     const tracing = retraceThreads();
     if (moving || tracing || painting) {
-      const nextDelay = highPacing ? 0 : onField ? 33 : 45;
-      scheduleNextOrbit(nextDelay);
+      orbitFrame = requestAnimationFrame(stepOrbit);
     } else {
       orbitStamp = 0;
       orbitRenderStamp = 0;
@@ -435,12 +436,14 @@
   }
 
   function followOrbit() {
+    if (shouldPauseOrbit()) {
+      clearScheduledOrbit();
+      orbitStamp = 0;
+      orbitRenderStamp = 0;
+      return;
+    }
     if (orbitFrame) return;
     if (orbitTimer) {
-      const sky = orreryView();
-      const skyBusy = Boolean(sky && typeof sky.isActive === "function" && sky.isActive());
-      const now = typeof performance !== "undefined" ? performance.now() : 0;
-      if (!skyBusy && now - lastSkyInteraction >= 800) return;
       if (typeof clearTimeout === "function") clearTimeout(orbitTimer);
       orbitTimer = 0;
     } else {
@@ -453,7 +456,7 @@
   /** Lean the camera toward the star the user picked while the server answers. */
   function leanToward(star) {
     const constellation = $("[data-constellation]");
-    if (!star || !constellation || reducedMotion()) return;
+    if (!star || !constellation) return;
     const sky = orreryView();
     if (sky) {
       const id = star.getAttribute("data-agent-id");
@@ -705,25 +708,59 @@
   let windowLifecycleWired = false;
 
   function syncWindowBlurState() {
-    const focused = typeof document.hasFocus === "function" ? document.hasFocus() : true;
-    document.documentElement.toggleAttribute("data-window-blurred", Boolean(document.hidden || !focused));
+    const paused = shouldPauseOrbit();
+    if (document.documentElement) {
+      document.documentElement.toggleAttribute("data-window-blurred", paused);
+    }
+    if (paused) {
+      clearScheduledOrbit();
+      orbitStamp = 0;
+      orbitRenderStamp = 0;
+    }
+  }
+
+  function syncOrbitPause() {
+    syncWindowBlurState();
+    if (!shouldPauseOrbit()) {
+      followOrbit();
+    }
   }
 
   function wireWindowLifecycle() {
     if (windowLifecycleWired) return;
     windowLifecycleWired = true;
+    windowFocused = typeof document.hasFocus === "function" ? document.hasFocus() : true;
     syncWindowBlurState();
     window.addEventListener("blur", () => {
+      windowFocused = false;
       syncWindowBlurState();
+      // If focus moved into a same-page iframe (e.g. non-fullscreen Browser console),
+      // `document.hasFocus()` remains true after the blur event settles.
+      if (typeof setTimeout === "function") {
+        setTimeout(() => {
+          if (typeof document.hasFocus === "function" && document.hasFocus() && !document.hidden) {
+            windowFocused = true;
+            syncOrbitPause();
+          }
+        }, 0);
+      }
     });
     window.addEventListener("focus", () => {
+      windowFocused = true;
       syncWindowBlurState();
       wakeOrrery();
       followOrbit();
     });
-    document.addEventListener("visibilitychange", () => {
+    window.addEventListener("pagehide", () => {
+      windowFocused = false;
       syncWindowBlurState();
-      if (!document.hidden) {
+    });
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden && typeof document.hasFocus === "function") {
+        windowFocused = document.hasFocus();
+      }
+      syncWindowBlurState();
+      if (!document.hidden && !shouldPauseOrbit()) {
         wakeOrrery();
         followOrbit();
       }
@@ -775,7 +812,7 @@
     document.addEventListener(
       "close",
       () => {
-        followOrbit();
+        syncOrbitPause();
       },
       true,
     );

@@ -797,7 +797,7 @@ const tests = {
     assert.equal(latest.hasAttribute("hidden"), true);
   },
 
-  clicking_latest_button_jumps_instantly_under_reduced_motion() {
+  clicking_latest_button_keeps_smooth_scroll_even_when_os_prefers_reduced_motion() {
     const rt = createRuntime({ reducedMotion: true });
     const stream = rt.mount(rt.streamOf(LONG));
     const latest = rt.latestControl();
@@ -805,7 +805,11 @@ const tests = {
     rt.userScroll(stream, 40);
     assert.equal(latest.hasAttribute("hidden"), false);
     rt.click(latest);
-    assert.equal(rt.lastScrollBehavior, null, "reduced motion uses direct scrollTop jump");
+    assert.equal(
+      rt.lastScrollBehavior,
+      "smooth",
+      "OS prefers-reduced-motion is bypassed so stream scrolling stays smooth",
+    );
     assert.equal(stream.scrollTop, rt.end(stream));
     assert.equal(latest.hasAttribute("hidden"), true);
   },

@@ -576,12 +576,19 @@ fn script_owned_motion_attributes_have_css() {
 }
 
 #[test]
-fn reduced_motion_is_honoured_by_the_script() {
-    assert!(module("10_core").contains("prefers-reduced-motion"));
-    assert!(module("60_constellation").contains("reducedMotion"));
-    assert!(module("50_sigil").contains("reducedMotion"));
-    assert!(module("62_orrery").contains("reducedMotion"));
-    assert!(module("70_stream").contains("reducedMotion"));
+fn prefers_reduced_motion_is_bypassed_across_script_modules() {
+    assert!(
+        !SHELL_PROGRESSIVE_JS.contains("prefers-reduced-motion"),
+        "served bundle must never query prefers-reduced-motion"
+    );
+    assert!(
+        owners("prefers-reduced-motion").is_empty(),
+        "no JS module should inspect prefers-reduced-motion"
+    );
+    assert!(
+        owners("reducedMotion").is_empty(),
+        "no JS module should gate animations on reducedMotion"
+    );
 }
 
 #[test]

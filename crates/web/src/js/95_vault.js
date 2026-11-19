@@ -259,7 +259,8 @@
     if (!dialog) return;
     dialog.setAttribute("data-vault-fullscreen", expanded ? "true" : "false");
     syncVaultFullscreenButton(dialog);
-    if (!expanded) followOrbit();
+    if (typeof syncOrbitPause === "function") syncOrbitPause();
+    else if (!expanded) followOrbit();
   }
 
   function wireVault() {

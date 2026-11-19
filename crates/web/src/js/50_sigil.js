@@ -5,7 +5,6 @@
   const lastBeat = new Map();
 
   function beat(event) {
-    if (reducedMotion()) return;
     const now = Date.now();
     if (now - (lastBeat.get(event.conversation_id) || 0) < BEAT_GAP_MS) return;
     lastBeat.set(event.conversation_id, now);

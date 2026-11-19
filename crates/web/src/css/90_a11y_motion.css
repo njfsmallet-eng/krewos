@@ -24,29 +24,6 @@ textarea:focus-visible {
   outline-offset: 3px;
 }
 
-/* No motion: sigils stay still; presence is announced via the live region. */
-@media (prefers-reduced-motion: reduce) {
-  *,
-  *::before,
-  *::after {
-    animation: none;
-    transition: none;
-  }
-
-  /* The field orrery is driven by the script, which keeps turning at half pace under this
-   * setting (remote desktops often request reduced motion; a stopped orrery loses depth). */
-
-  [data-agent-state="tool"] .sigil__satellite,
-  [data-agent-state="awaiting_approval"] .sigil__satellite,
-  [data-agent-state="dreaming"] .sigil__mote {
-    opacity: 0.8;
-  }
-
-  .utterance__copy[data-copied] {
-    animation: mc-copied-hold 1.5s linear;
-  }
-}
-
 /* Pause infinite CSS keyframe animations while the window is unfocused or hidden. */
 html[data-window-blurred][data-window-blurred][data-window-blurred] *,
 html[data-window-blurred][data-window-blurred][data-window-blurred] *::before,

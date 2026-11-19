@@ -1,4 +1,4 @@
-//! Every server presence has a look and motion; reduced motion disables animation.
+//! Every server presence has a look and motion; OS reduced-motion flags are intentionally bypassed.
 
 use krewos_events::Presence;
 use krewos_web::styles::{APP_CSS, APP_CSS_PARTS};
@@ -16,31 +16,8 @@ fn keyframes(presence: Presence) -> &'static str {
     }
 }
 
-/// Body of the first `@media (prefers-reduced-motion: reduce)` block (brace matched).
-fn reduced_motion_block(css: &str) -> &str {
-    let start = css
-        .find("@media (prefers-reduced-motion: reduce)")
-        .expect("reduced-motion block");
-    let open = start + css[start..].find('{').expect("block opens");
-    let mut depth = 0usize;
-    for (i, ch) in css[open..].char_indices() {
-        match ch {
-            '{' => depth += 1,
-            '}' => {
-                depth -= 1;
-                if depth == 0 {
-                    return &css[open..open + i];
-                }
-            }
-            _ => {}
-        }
-    }
-    panic!("reduced-motion block never closes");
-}
-
 #[test]
-fn every_presence_has_a_selector_keyframes_and_reduced_motion_stillness() {
-    let reduced = reduced_motion_block(APP_CSS);
+fn every_presence_has_a_selector_keyframes_and_unthrottled_motion() {
     for presence in Presence::ALL {
         let selector = format!("[data-agent-state=\"{}\"]", presence.as_str());
         assert!(APP_CSS.contains(&selector), "{selector}");
@@ -54,7 +31,10 @@ fn every_presence_has_a_selector_keyframes_and_reduced_motion_stillness() {
             "{name} is used"
         );
     }
-    assert!(reduced.contains("animation: none"));
+    assert!(
+        !APP_CSS.contains("prefers-reduced-motion"),
+        "OS prefers-reduced-motion must never disable CSS animations or transitions"
+    );
     assert!(
         !APP_CSS.contains("content: \"○\""),
         "no presence glyph symbols in CSS"

@@ -13,7 +13,11 @@ const REAL = await import(pathToFileURL(path.join(root, "assets/vendor/three/thr
 let drawn = null;
 let lastRendererOpts = null;
 let lastPixelRatio = 1;
+let lastRenderWidth = 0;
+let lastRenderHeight = 0;
 let currentRenderTarget = null;
+let skyCacheRenders = 0;
+let warmTargetRenders = 0;
 const compiledPrograms = new Set();
 class KeepingRenderer {
   constructor(opts) {
@@ -30,7 +34,10 @@ class KeepingRenderer {
   getPixelRatio() {
     return lastPixelRatio;
   }
-  setSize() {}
+  setSize(w, h) {
+    lastRenderWidth = w || 0;
+    lastRenderHeight = h || 0;
+  }
   setRenderTarget(target) {
     currentRenderTarget = target;
   }
@@ -49,6 +56,11 @@ class KeepingRenderer {
   }
   render(scene) {
     if (currentRenderTarget && currentRenderTarget.texture) {
+      if (currentRenderTarget.width === 1 && currentRenderTarget.height === 1) {
+        warmTargetRenders += 1;
+      } else {
+        skyCacheRenders += 1;
+      }
       scene.traverse((obj) => {
         const uniforms = obj.material && obj.material.uniforms;
         if (!uniforms) return;
@@ -233,7 +245,6 @@ const scope = {
   $: (selector, rootEl) => query(selector, rootEl)[0] || null,
   $$: (selector, rootEl) => query(selector, rootEl),
   cosmosData: (name) => (name === "data-view" ? currentView : name === "data-view-id" ? currentViewId : ""),
-  reducedMotion: () => false,
   followOrbit: () => {},
   starOf: (id) => stars.find((s) => s.getAttribute("data-agent-id") === id) || null,
   cssEscape: (value) => value,
@@ -1727,15 +1738,16 @@ if (sunImpostor.material.uniforms.uUseSunCache !== undefined) {
   fail("gpu-opt: Helios must render directly at native resolution without low-res uUseSunCache throttling");
 }
 
-// 5b. 4-tier Frame Governor in 60_constellation.js:
-//     - 0 FPS when document.hidden, !document.hasFocus(), fullscreen console open, or settled reducedMotion() off-field
-//     - ~30 FPS timer-paced on calm field (zero 120 Hz rAF spin-waiting)
-//     - ~22 FPS timer-paced on calm intimate / circle / login
-//     - 60 FPS (12.5 ms rAF) during active transitions / camera flight / Petrova
+// 5b. Rock-solid 60 FPS VSync Frame Governor + Bulletproof 0 FPS Pause in 60_constellation.js:
+//     - 0 FPS when document.hidden, blurred (!windowFocused / !document.hasFocus()), or ANY fullscreen console open (incl. Diff)
+//     - followOrbit() refuses to schedule rAF while paused
+//     - Exact 60 FPS VSync pacing (13.5 ms gate: every 4th VSync on 240 Hz = 60.0 FPS with zero 3:4 judder,
+//       every VSync on 60 Hz = 60.0 FPS, zero setTimeout throttling)
 {
   let govHidden = false;
   let govFocused = true;
   let govFullscreen = false;
+  let govDiffFullscreen = false;
   let govView = "field";
   let govSkyActive = false;
   let govSkyPaints = 0;
@@ -1763,6 +1775,7 @@ if (sunImpostor.material.uniforms.uUseSunCache !== undefined) {
     },
     cosmosData: (name) => (name === "data-view" ? govView : ""),
     $: (sel) => {
+      if (sel.includes("data-diff-fullscreen=\"true\"") && govDiffFullscreen) return {};
       if (sel.includes("fullscreen=\"true\"")) return govFullscreen ? {} : null;
       if (sel === "[data-field]") return field;
       if (sel === "[data-constellation]") return constellation;
@@ -1804,7 +1817,7 @@ if (sunImpostor.material.uniforms.uUseSunCache !== undefined) {
     js60.indexOf("/* ---- orrery: the script turns"),
     js60.indexOf("/** Lean the camera toward"),
   );
-  vm.runInContext(`${govSlice}\nthis.gov = { followOrbit, stepOrbit, markSkyActive };`, govScope);
+  vm.runInContext(`${govSlice}\nthis.gov = { followOrbit, stepOrbit, markSkyActive, clearScheduledOrbit };`, govScope);
   const { followOrbit: govFollow, markSkyActive: govMarkActive } = govScope.gov;
 
   const flushDue = (dtMs) => {
@@ -1819,59 +1832,74 @@ if (sunImpostor.material.uniforms.uUseSunCache !== undefined) {
     for (const r of pendingRafs) r.cb(govNow);
   };
 
-  // Active interaction -> 60 FPS via direct rAF (no timer delay).
+  // On 240 Hz monitor (4.17 ms VSync ticks): 13.5 ms gate renders cleanly every 4th VSync (exact 60.0 FPS,
+  // avoiding 30% GPU 240 FPS burn and avoiding 12.5 ms 3:4 judder).
   govSkyActive = true;
   govMarkActive();
   govFollow();
-  flushDue(16);
-  if (govSkyPaints !== 1 || govRafs.length !== 1 || govTimers.length !== 0) {
-    fail(`governor: expected active 60 FPS to schedule direct rAF (paints=${govSkyPaints}, rafs=${govRafs.length}, timers=${govTimers.length})`);
+  flushDue(4.17); // paint #1 at t=1004.17
+  flushDue(4.17); // +4.17 (< 13.5) -> skip
+  flushDue(4.17); // +8.34 (< 13.5) -> skip
+  flushDue(4.17); // +12.51 (< 13.5) -> skip (cleanly avoids 3:4 judder!)
+  flushDue(4.17); // +16.68 (>= 13.5) -> paint #2
+  if (govSkyPaints !== 2 || govRafs.length !== 1 || govTimers.length !== 0) {
+    fail(`governor: expected exact 60 FPS VSync on 240 Hz (2 paints over 5 VSyncs, zero timers), got paints=${govSkyPaints}, rafs=${govRafs.length}, timers=${govTimers.length}`);
   }
 
-  // Calm field at rest -> ~30 FPS via setTimeout (zero spinning rAF on ProMotion 120 Hz!).
+  // On 60 Hz monitor (16.67 ms VSync ticks) in calm field & intimate views: renders every VSync (60 FPS, zero setTimeout).
   govSkyActive = false;
   govNow += 2000;
   govSkyPaints = 0;
-  flushDue(16);
-  if (govSkyPaints !== 1 || govRafs.length !== 0 || govTimers.length !== 1) {
-    fail(`governor: calm field must schedule next frame via ~30 FPS timer without leaving a 120 Hz rAF pending (paints=${govSkyPaints}, rafs=${govRafs.length}, timers=${govTimers.length})`);
-  }
-  const fieldDelay = govTimers[0].due - govNow;
-  if (!(fieldDelay >= 28 && fieldDelay <= 36)) {
-    fail(`governor: calm field timer delay should target ~30 FPS (~33 ms), got ${fieldDelay} ms`);
+  flushDue(16.67);
+  flushDue(16.67);
+  if (govSkyPaints !== 2 || govRafs.length !== 1 || govTimers.length !== 0) {
+    fail(`governor: calm field must run at smooth 60 FPS VSync without setTimeout throttling (paints=${govSkyPaints}, rafs=${govRafs.length}, timers=${govTimers.length})`);
   }
 
-  // Calm intimate view -> ~22 FPS (~45 ms timer delay).
   govView = "intimate";
-  flushDue(40); // fires ~33 ms timer and runs rAF in intimate view
-  if (govRafs.length !== 0 || govTimers.length !== 1) {
-    fail(`governor: calm intimate view must schedule via ~22 FPS timer (rafs=${govRafs.length}, timers=${govTimers.length})`);
-  }
-  const convDelay = govTimers[0].due - govNow;
-  if (!(convDelay >= 40 && convDelay <= 50)) {
-    fail(`governor: calm intimate timer delay should target ~22 FPS (~45 ms), got ${convDelay} ms`);
+  govSkyPaints = 0;
+  flushDue(16.67);
+  if (govSkyPaints !== 1 || govRafs.length !== 1 || govTimers.length !== 0) {
+    fail(`governor: calm intimate view must run at smooth 60 FPS VSync without setTimeout throttling (paints=${govSkyPaints}, rafs=${govRafs.length}, timers=${govTimers.length})`);
   }
 
-  // Unfocused window -> 0 FPS complete halt (neither rAF nor timer scheduled).
+  // Unfocused window -> 0 FPS complete halt AND followOrbit() refuses to schedule rAF.
   govFocused = false;
-  flushDue(50);
+  flushDue(16.67);
   const paintsWhileBlurred = govSkyPaints;
+  govFollow();
+  if (govRafs.length !== 0 || govTimers.length !== 0) {
+    fail(`governor: followOrbit() while unfocused must NOT schedule rAF or timer (rafs=${govRafs.length}, timers=${govTimers.length})`);
+  }
   flushDue(500);
   if (govSkyPaints !== paintsWhileBlurred || govRafs.length !== 0 || govTimers.length !== 0) {
     fail(`governor: blurred window (!document.hasFocus()) must halt to 0 FPS (rafs=${govRafs.length}, timers=${govTimers.length})`);
   }
 
-  // Refocusing + followOrbit wakes immediately, and fullscreen console halts to 0 FPS again.
+  // Hidden tab -> 0 FPS complete halt AND followOrbit() refuses to schedule rAF.
   govFocused = true;
+  govHidden = true;
+  govFollow();
+  if (govRafs.length !== 0 || govTimers.length !== 0) {
+    fail(`governor: hidden tab must halt immediately at 0 FPS (rafs=${govRafs.length}, timers=${govTimers.length})`);
+  }
+
+  // Fullscreen console (including Diff console!) -> 0 FPS complete halt.
+  govHidden = false;
   govFullscreen = true;
   govFollow();
-  flushDue(16);
   if (govRafs.length !== 0 || govTimers.length !== 0) {
     fail(`governor: fullscreen console must halt WebGL loop to 0 FPS (rafs=${govRafs.length}, timers=${govTimers.length})`);
   }
-
-  // Exiting fullscreen + followOrbit resumes immediately; settled reduced-motion off-field (paint() -> false) halts to 0 FPS.
   govFullscreen = false;
+  govDiffFullscreen = true;
+  govFollow();
+  if (govRafs.length !== 0 || govTimers.length !== 0) {
+    fail(`governor: fullscreen diff console must halt WebGL loop to 0 FPS (rafs=${govRafs.length}, timers=${govTimers.length})`);
+  }
+
+  // Exiting fullscreen + followOrbit resumes immediately; when paint() returns false, loop halts cleanly.
+  govDiffFullscreen = false;
   govPaintReturn = false;
   const beforeStatic = govSkyPaints;
   govFollow();
@@ -2262,7 +2290,6 @@ if (craftPersonaSeed("#123", "sun", 0.5, null, null, 0) !== "#123") {
     Element: class {},
     ResizeObserver: undefined,
     getComputedStyle: () => ({ getPropertyValue: (name) => (name === "--ink" ? "#e8ebf7" : "") }),
-    reducedMotion: () => false,
     cosmosRoot: () => morphRoot,
     cosmosData: (name) => morphRoot.getAttribute(name) || "",
     $: (sel, r) => (r || morphRoot).querySelector(sel),
@@ -2457,12 +2484,16 @@ if (craftPersonaSeed("#123", "sun", 0.5, null, null, 0) !== "#123") {
 
 // 11. Async shader precompilation & Eclipse & Horizon loader lifecycle
 {
-  // 11a. Populated cosmos scene compiles all 9 distinct GLSL shader programs monotonically.
+  // 11a. Populated cosmos scene compiles all 9 distinct GLSL shader programs monotonically and runs 1x1 PSO warmup draws.
   compiledPrograms.clear();
+  warmTargetRenders = 0;
   const cosmosProgress = [];
   await sky.warmShaders((pct, label) => cosmosProgress.push({ pct, label }));
   if (compiledPrograms.size !== 9) {
     fail(`warmShaders (cosmos): expected 9 distinct GLSL shader programs compiled, got ${compiledPrograms.size}`);
+  }
+  if (warmTargetRenders < 9) {
+    fail(`warmShaders (cosmos): expected >= 9 offscreen 1x1 PSO warmup draws for ANGLE/D3D11, got ${warmTargetRenders}`);
   }
   if (cosmosProgress.length < 5) {
     fail(`warmShaders (cosmos): expected multi-stage progress reports, got ${cosmosProgress.length}`);
@@ -2478,6 +2509,38 @@ if (craftPersonaSeed("#123", "sun", 0.5, null, null, 0) !== "#123") {
   if (cosmosProgress[cosmosProgress.length - 1].pct < 95) {
     fail(`warmShaders (cosmos): expected final shader warmup progress >= 95, got ${cosmosProgress[cosmosProgress.length - 1].pct}`);
   }
+
+  // 11a2. Super-ultrawide 5120x1440 @ 1.5x DPR must cap WebGL render pixel budget (never 16.6 MP)
+  //       and must NOT re-render skyCacheTarget every frame during intro ramp when camera is static.
+  const prevDpr = scope.window.devicePixelRatio;
+  scope.window.devicePixelRatio = 1.5;
+  const ultrawideBox = { left: 0, top: 0, width: 5120, height: 1440, right: 5120, bottom: 1440 };
+  const ultrawideField = element(
+    {
+      "data-three-module": "/vendor/three/three.module.js",
+      "data-orrery-elevation": "24.00",
+      "data-orrery-extent": "5.4000",
+      "data-orrery-scene": field.getAttribute("data-orrery-scene"),
+    },
+    {},
+    ultrawideBox,
+  );
+  const ultrawideSky = buildOrrery(THREE, ultrawideField);
+  ultrawideSky.paint(100, 0);
+  const renderedPixels = Math.round(lastRenderWidth * lastPixelRatio) * Math.round(lastRenderHeight * lastPixelRatio);
+  if (renderedPixels > 4500000) {
+    fail(`ultrawide pixel budget bug: 5120x1440 @ 1.5x DPR allocated ${renderedPixels} pixels (${lastRenderWidth}x${lastRenderHeight} @ dpr ${lastPixelRatio}), expected <= 4.5M`);
+  }
+  // Advance 5 frames (100ms total < 300ms sky twinkle window) during intro on static camera:
+  // skyCacheTarget must NOT re-render on every intro frame.
+  skyCacheRenders = 0;
+  for (let i = 1; i <= 5; i += 1) {
+    ultrawideSky.paint(100 + i * 16, 0);
+  }
+  if (skyCacheRenders > 1) {
+    fail(`skyCache intro thrash bug: expected <= 1 skyCache render during 80ms intro window, got ${skyCacheRenders}`);
+  }
+  scope.window.devicePixelRatio = prevDpr;
 
   // 11b. Minimal /login scene (0 rings, 0 orbiters, 1 sun) STILL pre-compiles all 9 GLSL shader programs.
   compiledPrograms.clear();
@@ -2571,7 +2634,6 @@ if (craftPersonaSeed("#123", "sun", 0.5, null, null, 0) !== "#123") {
     Date,
     setTimeout: fakeSetTimeout,
     clearTimeout: fakeClearTimeout,
-    reducedMotion: () => false,
     $: (sel, rootEl) => {
       if (!rootEl || !rootEl._children) return null;
       return rootEl._children[sel] || null;

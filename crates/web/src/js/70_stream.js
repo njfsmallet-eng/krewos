@@ -136,7 +136,7 @@
     const stream = streamRegion();
     if (!stream) return;
     streamPinned = true;
-    if (!reducedMotion() && typeof stream.scrollTo === "function") {
+    if (typeof stream.scrollTo === "function") {
       syncStreamWatch(stream, stream.scrollTop);
       markStreamScrolled(stream);
       stream.scrollTo({ top: stream.scrollHeight, behavior: "smooth" });

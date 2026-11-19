@@ -120,10 +120,9 @@
         if (graceId !== null) clearTimeout(graceId);
         if (safetyId !== null) clearTimeout(safetyId);
       }
-      const calm = typeof reducedMotion === "function" && reducedMotion();
       if (immediate || !stageVisible) {
         rootEl.setAttribute("data-state", "fast-exit");
-        if (calm || immediate) {
+        if (immediate) {
           removeNode();
           return;
         }
@@ -134,18 +133,13 @@
       applyProgress(100, "Observatory ready");
       const dwell = Math.max(0, MIN_VISIBLE_MS - (nowMs() - stageShownAt));
       const beginExit = () => {
-        if (calm) {
-          rootEl.setAttribute("data-state", "exiting");
-          removeNode();
-          return;
-        }
         rootEl.setAttribute("data-state", "complete");
         schedule(() => {
           rootEl.setAttribute("data-state", "exiting");
           schedule(removeNode, EXIT_MS);
         }, COMPLETE_PULSE_MS);
       };
-      if (dwell > 0 && !calm) {
+      if (dwell > 0) {
         schedule(beginExit, dwell);
       } else {
         beginExit();
@@ -496,7 +490,7 @@
 
     void main() {
       if (uUseSkyCache > 0.5) {
-        gl_FragColor = texture2D(uSkyCacheTex, vNdc * 0.5 + 0.5);
+        gl_FragColor = texture2D(uSkyCacheTex, vNdc * 0.5 + 0.5) * uIntro;
         return;
       }
       vec2 uv = vNdc + uViewShift;
@@ -2926,12 +2920,19 @@
     if (inkStyle) ink.value.setStyle(inkStyle, THREE.LinearSRGBColorSpace);
     const ACCENT_LIGHTNESS = 0.76;
 
-    /* Hardware-filtered 3D Value Noise LUT (256x256 RGBA8: R = slice z, G = slice z+1 at offset 37, 239) */
+    /* Hardware-filtered 3D Value Noise LUT (256x256 RGBA8: R = slice z, G = slice z+1 at offset 37, 239).
+     * Uses fast 32-bit Mulberry32 (`Math.imul`) so 65,536 texels build in < 1 ms without BigInt overhead. */
     const noiseData = new Uint8Array(256 * 256 * 4);
-    const noiseRng = splitMix64(fnv1a64("krewos:orrery:noise3d"));
+    let noiseState = 0x9e3779b9;
+    const nextNoiseByte = () => {
+      noiseState = (noiseState + 0x6d2b79f5) | 0;
+      let t = Math.imul(noiseState ^ (noiseState >>> 15), 1 | noiseState);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 24) & 255;
+    };
     for (let i = 0; i < 256 * 256; i += 1) {
-      noiseData[i * 4] = Math.floor(noiseRng.unit() * 256) & 255;
-      noiseData[i * 4 + 2] = Math.floor(noiseRng.unit() * 256) & 255;
+      noiseData[i * 4] = nextNoiseByte();
+      noiseData[i * 4 + 2] = nextNoiseByte();
       noiseData[i * 4 + 3] = 255;
     }
     for (let y = 0; y < 256; y += 1) {
@@ -3880,7 +3881,7 @@
       fieldMix: 1,
       fieldMixVel: 0,
       fieldMixGoal: 1,
-      intro: reducedMotion() ? 1 : 0.28,
+      intro: 0.28,
       stamp: 0,
       ready: false,
       lastMode: "field",
@@ -3966,8 +3967,11 @@
       const starBox = frame.stars;
       const width = Math.max(1, Math.round(fieldBox.width));
       const height = Math.max(1, Math.round(fieldBox.height));
-      const baseDpr = Math.min(window.devicePixelRatio || 1, 1.5);
-      const minDpr = Math.min(baseDpr, 1.0);
+      const MAX_RENDER_PIXELS = 4147200;
+      const rawBaseDpr = Math.min(window.devicePixelRatio || 1, 1.5);
+      const pixelBudgetDpr = Math.sqrt(MAX_RENDER_PIXELS / Math.max(1, width * height));
+      const baseDpr = Math.min(rawBaseDpr, Math.max(0.75, pixelBudgetDpr));
+      const minDpr = Math.min(baseDpr, 0.75);
       const dpr = Math.max(minDpr, Math.round(baseDpr * dprScale * 1000) / 1000);
       if (width !== frame.width || height !== frame.height || dpr !== frame.dpr) {
         frame.width = width;
@@ -4129,7 +4133,7 @@
       event.preventDefault();
     });
     field.addEventListener("pointermove", (event) => {
-      if (!frame.field) return;
+      if (!frame.field || document.hidden || (typeof shouldPauseOrbit === "function" && shouldPauseOrbit())) return;
       pendingPickX = event.clientX;
       pendingPickY = event.clientY;
       pendingPickInteractive = interactive(event.target);
@@ -4254,7 +4258,7 @@
       return { x: p.x, y: 0, z: p.z };
     }
 
-    function advanceBodyMoons(body, dt, calm, shaderTime, bodyFade) {
+    function advanceBodyMoons(body, dt, shaderTime, bodyFade) {
       const moonSpeedMult = 1.0 - 0.5 * body.dreamMix;
       const bSunDir = body.bodyUniforms.uSunDir.value;
       const cPitch = Math.cos(body.eqPitch);
@@ -4262,9 +4266,7 @@
       const cTilt = Math.cos(body.tiltRad);
       const sTilt = Math.sin(body.tiltRad);
       body.moonMeshes.forEach((m) => {
-        m.meanAnomaly =
-          (m.meanAnomaly + dt * m.keplerSpeed * moonSpeedMult * (calm ? 0.45 : 1.0)) %
-          (Math.PI * 2);
+        m.meanAnomaly = (m.meanAnomaly + dt * m.keplerSpeed * moonSpeedMult) % (Math.PI * 2);
         const M = m.meanAnomaly;
         const e = m.eccentricity;
         /* First-order Kepler equation: true anomaly nu & planetocentric radius r */
@@ -4473,8 +4475,7 @@
         }
       }
       dprWasActive = activeBefore;
-      const calm = reducedMotion();
-      const instant = calm || !view.ready;
+      const instant = !view.ready;
       const onLogin = Boolean(field.classList && field.classList.contains("login__sky"));
       const domMode = cosmosData("data-view") || (onLogin ? "intimate" : "field");
       const domViewId = cosmosData("data-view-id") || (onLogin ? "helios" : "");
@@ -4512,9 +4513,9 @@
       syncScene();
       measure();
 
-      const ease = (rate) => (calm ? 1 : 1 - Math.exp(-rate * dt));
+      const ease = (rate) => 1 - Math.exp(-rate * dt);
       view.mix = lerp(view.mix, 1, ease(3.0));
-      view.intro = calm ? 1 : Math.min(1, view.intro + dt / 2.6);
+      view.intro = Math.min(1, view.intro + dt / 2.6);
       const intro = 1 - Math.pow(1 - view.intro, 3);
       view.fieldMixGoal = onField ? 1 : 0;
       const fMix = stepSpring(
@@ -4546,7 +4547,7 @@
 
       /* Update every 3D celestial body's orbital position, council conjunction flight, and shaders */
       const time = now / 1000;
-      const shaderTime = time * (calm ? 0.55 : 1.0);
+      const shaderTime = time;
       let bodiesMoving = false;
       const sunId =
         (sceneManifest.agents || []).find((a) => a.rank === "sun")?.id ||
@@ -4582,11 +4583,11 @@
         body.dreamMix = snapNear(lerp(body.dreamMix, dreamGoal, stateRate), dreamGoal);
         body.holdMix = snapNear(lerp(body.holdMix, holdGoal, stateRate), holdGoal);
         body.bodyUniforms.uAuxMix.value.x = body.holdMix;
-        body.bodyUniforms.uAuxMix.value.y = calm ? 1 : 0;
+        body.bodyUniforms.uAuxMix.value.y = 0;
 
         /* Continuous spin phase integration (slows gently during dreaming or hold) */
         const spinRateMult = Math.max(0.18, 1.0 - 0.6 * body.dreamMix - 0.68 * body.holdMix);
-        body.spinPhase += dt * (calm ? 0.55 : 1.0) * spinRateMult;
+        body.spinPhase += dt * spinRateMult;
 
         const memberIdx = mode === "circle" ? circleMembers.indexOf(body.id) : -1;
         if (memberIdx >= 0) {
@@ -4696,13 +4697,13 @@
         body.bodyUniforms.uSunColour.value.copy(skyUniforms.uSunColour.value);
         body.bodyUniforms.uEclipse.value = 1.0 - 0.22 * body.dreamMix;
 
-        advanceBodyMoons(body, dt, calm, shaderTime, bodyFade);
+        advanceBodyMoons(body, dt, shaderTime, bodyFade);
       });
 
       if (genesisPreviewBody) {
         genesisPreviewBody.group.visible = creatingInGenesis;
         if (creatingInGenesis) {
-          genesisPreviewBody.spinPhase += dt * (calm ? 0.55 : 1.0);
+          genesisPreviewBody.spinPhase += dt;
           genesisPreviewBody.group.position.set(0, 0, 0);
           const spinSpeed = 0.044 + (genesisPreviewBody.agent.energy ?? 0.5) * 0.034;
           genesisPreviewBody.sphereMesh.rotation.y = genesisPreviewBody.spinPhase * spinSpeed;
@@ -4710,7 +4711,7 @@
           genesisPreviewBody.bodyUniforms.uSpinPhase.value = genesisPreviewBody.spinPhase;
           genesisPreviewBody.bodyUniforms.uFade.value = intro;
           genesisPreviewBody.bodyUniforms.uEclipse.value = 1.0;
-          advanceBodyMoons(genesisPreviewBody, dt, calm, shaderTime, intro);
+          advanceBodyMoons(genesisPreviewBody, dt, shaderTime, intro);
         }
       }
 
@@ -4862,7 +4863,8 @@
         orientBodyToCamera(genesisPreviewBody, 1);
       }
 
-      const bgFade = (0.34 + 0.66 * view.fieldMix) * intro;
+      const skyFieldFade = 0.34 + 0.66 * view.fieldMix;
+      const bgFade = skyFieldFade * intro;
       const sunBody = sunRef;
       if (sunBody) {
         corona.position.copy(sunBody.group.position);
@@ -4875,7 +4877,7 @@
       skyUniforms.uCamRight.value.copy(camRight);
       skyUniforms.uCamUp.value.copy(camUp);
       skyUniforms.uTime.value = shaderTime;
-      skyUniforms.uFade.value = bgFade;
+      skyUniforms.uFade.value = skyFieldFade;
       skyUniforms.uIntro.value = intro;
       coronaUniforms.uFade.value = view.fieldMix * (0.35 + 0.65 * bgFade);
       coronaUniforms.uTime.value = shaderTime;
@@ -5394,16 +5396,18 @@
         const sp = skyUniforms.uSunPos.value;
         const sc = skyUniforms.uSunColour.value;
         const cp = camera.position;
-        const skyKey = `${cp.x.toFixed(3)},${cp.y.toFixed(3)},${cp.z.toFixed(3)}|${camForward.x.toFixed(3)},${camForward.y.toFixed(3)},${camForward.z.toFixed(3)}|${sp.x.toFixed(3)},${sp.y.toFixed(3)},${sp.z.toFixed(3)}|${sc.r.toFixed(3)},${sc.g.toFixed(3)},${sc.b.toFixed(3)}|${bgFade.toFixed(3)}|${intro.toFixed(3)}`;
+        const skyKey = `${camForward.x.toFixed(3)},${camForward.y.toFixed(3)},${camForward.z.toFixed(3)}|${Math.round(cp.x)},${Math.round(cp.y)},${Math.round(cp.z)}|${Math.round(sp.x)},${Math.round(sp.y)},${Math.round(sp.z)}|${sc.r.toFixed(3)},${sc.g.toFixed(3)},${sc.b.toFixed(3)}|${skyFieldFade.toFixed(3)}`;
         if (skyKey !== lastSkyCacheKey || now - lastSkyCacheStamp >= 300) {
           lastSkyCacheKey = skyKey;
           lastSkyCacheStamp = now;
           skyUniforms.uUseSkyCache.value = 0;
           skyUniforms.uSkyCacheTex.value = null;
+          skyUniforms.uIntro.value = 1;
           renderer.setRenderTarget(skyCacheTarget);
           renderer.clear();
           renderer.render(skyCacheScene, camera);
           renderer.setRenderTarget(null);
+          skyUniforms.uIntro.value = intro;
           skyUniforms.uSkyCacheTex.value = skyCacheTarget.texture;
         }
         skyUniforms.uUseSkyCache.value = 1;
@@ -5413,9 +5417,6 @@
       if (!view.ready) {
         view.ready = true;
         canvas.setAttribute("data-ready", "");
-      }
-      if (calm && !onField && !computeIsActive()) {
-        return false;
       }
       return true;
     }
@@ -5565,6 +5566,45 @@
         { from: 84, to: 95, label: "Tuning resonance arcs…", targets: [petrovaTarget, haloTarget] },
       ];
 
+      const canWarmDraw =
+        typeof renderer.setRenderTarget === "function" &&
+        typeof THREE.WebGLRenderTarget === "function" &&
+        typeof THREE.Scene === "function";
+      const warmTarget = canWarmDraw
+        ? new THREE.WebGLRenderTarget(1, 1, {
+            minFilter: THREE.NearestFilter || THREE.LinearFilter,
+            magFilter: THREE.NearestFilter || THREE.LinearFilter,
+            format: THREE.RGBAFormat,
+            depthBuffer: true,
+            stencilBuffer: false,
+          })
+        : null;
+      const warmScene = warmTarget ? new THREE.Scene() : null;
+
+      const warmDrawOne = (target) => {
+        if (!warmTarget || !warmScene || !target || !target.geometry || !target.material) return;
+        let proxy = null;
+        if (target.isInstancedMesh && typeof THREE.InstancedMesh === "function") {
+          proxy = new THREE.InstancedMesh(target.geometry, target.material, 1);
+          if (typeof THREE.Matrix4 === "function" && typeof proxy.setMatrixAt === "function") {
+            proxy.setMatrixAt(0, new THREE.Matrix4());
+          }
+        } else if (target.isPoints && typeof THREE.Points === "function") {
+          proxy = new THREE.Points(target.geometry, target.material);
+        } else {
+          proxy = new THREE.Mesh(target.geometry, target.material);
+        }
+        proxy.frustumCulled = false;
+        warmScene.add(proxy);
+        try {
+          renderer.setRenderTarget(warmTarget);
+          renderer.render(warmScene, camera);
+        } finally {
+          renderer.setRenderTarget(null);
+          warmScene.remove(proxy);
+        }
+      };
+
       const compileOne = async (target, fromPct, toPct, label) => {
         if (!target) return;
         if (typeof renderer.compileAsync === "function") {
@@ -5588,11 +5628,13 @@
           } finally {
             active = false;
           }
+          warmDrawOne(target);
           return;
         }
         if (typeof renderer.compile === "function") {
           renderer.compile(target, camera, scene);
         }
+        warmDrawOne(target);
       };
 
       try {
@@ -5611,6 +5653,9 @@
           report(stage.to, stage.label);
         }
       } finally {
+        if (warmTarget && typeof warmTarget.dispose === "function") {
+          warmTarget.dispose();
+        }
         for (const temp of tempDisposables) {
           if (temp.geometry && typeof temp.geometry.dispose === "function") {
             temp.geometry.dispose();

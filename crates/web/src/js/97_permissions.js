@@ -65,7 +65,8 @@
     if (!dialog) return;
     dialog.setAttribute("data-permissions-fullscreen", expanded ? "true" : "false");
     syncPermissionsFullscreenButton(dialog);
-    if (!expanded) followOrbit();
+    if (typeof syncOrbitPause === "function") syncOrbitPause();
+    else if (!expanded) followOrbit();
   }
 
   /** Native `field-sizing: content` grows textareas by itself; older engines need explicit height. */

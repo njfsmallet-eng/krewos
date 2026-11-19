@@ -315,17 +315,3 @@
     transform: scale(1.06);
   }
 }
-
-@media (prefers-reduced-motion: reduce) {
-  .orrery-loader__corona,
-  .orrery-loader__ring--outer,
-  .orrery-loader__ring--inner {
-    animation: none;
-  }
-
-  .orrery-loader[data-state="exiting"] .orrery-loader__stage,
-  .orrery-loader[data-state="exiting"] .orrery-loader__eclipse,
-  .orrery-loader[data-state="complete"] .orrery-loader__core {
-    transform: none;
-  }
-}

@@ -58,7 +58,8 @@
     dialog.setAttribute("data-routines-fullscreen", expanded ? "true" : "false");
     const btn = $("[data-routines-fullscreen-toggle]", dialog);
     if (btn) btn.setAttribute("aria-pressed", expanded ? "true" : "false");
-    if (!expanded) followOrbit();
+    if (typeof syncOrbitPause === "function") syncOrbitPause();
+    else if (!expanded) followOrbit();
   }
 
   async function openRoutinesModal(opts = {}) {
