@@ -34,6 +34,8 @@ mod image_attachments_ssr;
 mod meridian_ssr;
 #[path = "integration/orrery_contract.rs"]
 mod orrery_contract;
+#[path = "integration/orrery_loader_ssr.rs"]
+mod orrery_loader_ssr;
 #[path = "integration/orrery_vendor.rs"]
 mod orrery_vendor;
 #[path = "integration/permissions_console_ssr.rs"]

@@ -33,5 +33,6 @@ css_parts!(
     "79_permissions.css",
     "79_terminal.css",
     "80_login.css",
+    "85_orrery_loader.css",
     "90_a11y_motion.css",
 );

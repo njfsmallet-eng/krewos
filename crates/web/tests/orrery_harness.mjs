@@ -14,6 +14,7 @@ let drawn = null;
 let lastRendererOpts = null;
 let lastPixelRatio = 1;
 let currentRenderTarget = null;
+const compiledPrograms = new Set();
 class KeepingRenderer {
   constructor(opts) {
     lastRendererOpts = opts || {};
@@ -32,6 +33,19 @@ class KeepingRenderer {
   setSize() {}
   setRenderTarget(target) {
     currentRenderTarget = target;
+  }
+  compile(target) {
+    if (!target || typeof target.traverse !== "function") return;
+    target.traverse((obj) => {
+      const mat = obj.material;
+      if (mat && mat.vertexShader && mat.fragmentShader) {
+        compiledPrograms.add(`${mat.vertexShader}:::${mat.fragmentShader}`);
+      }
+    });
+  }
+  async compileAsync(target) {
+    this.compile(target);
+    return target;
   }
   render(scene) {
     if (currentRenderTarget && currentRenderTarget.texture) {
@@ -234,8 +248,8 @@ const clock60 = js60.slice(
   js60.indexOf("function fieldHeld()"),
 );
 const js62 = fs.readFileSync(path.join(root, "src/js/62_orrery.js"), "utf8");
-vm.runInContext(`${clock60}\n${js62}\nthis.exported = { buildOrrery, placeOrbits, starWorld, craftPersonaSeed };`, scope);
-const { buildOrrery, placeOrbits, starWorld, craftPersonaSeed } = scope.exported;
+vm.runInContext(`${clock60}\n${js62}\nthis.exported = { buildOrrery, placeOrbits, starWorld, craftPersonaSeed, createOrreryLoaderController };`, scope);
+const { buildOrrery, placeOrbits, starWorld, craftPersonaSeed, createOrreryLoaderController } = scope.exported;
 
 const sky = buildOrrery(THREE, field);
 let frameTime = 16;
@@ -2438,6 +2452,198 @@ if (craftPersonaSeed("#123", "sun", 0.5, null, null, 0) !== "#123") {
   const behindSeen = morphSky.project(behindWorld, 0.72);
   if (!behindSeen || behindSeen.behind !== true) {
     fail(`behind-camera bug: expected sky.project() on point behind camera to flag behind=true, got ${JSON.stringify(behindSeen)}`);
+  }
+}
+
+// 11. Async shader precompilation & Eclipse & Horizon loader lifecycle
+{
+  // 11a. Populated cosmos scene compiles all 9 distinct GLSL shader programs monotonically.
+  compiledPrograms.clear();
+  const cosmosProgress = [];
+  await sky.warmShaders((pct, label) => cosmosProgress.push({ pct, label }));
+  if (compiledPrograms.size !== 9) {
+    fail(`warmShaders (cosmos): expected 9 distinct GLSL shader programs compiled, got ${compiledPrograms.size}`);
+  }
+  if (cosmosProgress.length < 5) {
+    fail(`warmShaders (cosmos): expected multi-stage progress reports, got ${cosmosProgress.length}`);
+  }
+  for (let i = 1; i < cosmosProgress.length; i += 1) {
+    if (cosmosProgress[i].pct < cosmosProgress[i - 1].pct) {
+      fail(`warmShaders (cosmos): progress went backward at ${i}: ${JSON.stringify(cosmosProgress)}`);
+    }
+    if (!cosmosProgress[i].label) {
+      fail(`warmShaders (cosmos): missing stage label at ${i}`);
+    }
+  }
+  if (cosmosProgress[cosmosProgress.length - 1].pct < 95) {
+    fail(`warmShaders (cosmos): expected final shader warmup progress >= 95, got ${cosmosProgress[cosmosProgress.length - 1].pct}`);
+  }
+
+  // 11b. Minimal /login scene (0 rings, 0 orbiters, 1 sun) STILL pre-compiles all 9 GLSL shader programs.
+  compiledPrograms.clear();
+  const loginField = element(
+    {
+      "data-three-module": "/vendor/three/three.module.js",
+      "data-orrery-elevation": "24.00",
+      "data-orrery-extent": "5.4000",
+      "data-orrery-scene": JSON.stringify({
+        rings: [],
+        agents: [
+          {
+            id: "helios",
+            name: "KrewOS",
+            title: "",
+            href: "/login",
+            rank: "sun",
+            body: "star",
+            seed: "krewos-pole",
+            hue: 180,
+            energy: 0.5,
+            warmth: 0.5,
+            rigor: 0.5,
+            state: "idle",
+            diameter: 1.4,
+            hoop: false,
+            drift: 0,
+            orbit: null,
+          },
+        ],
+        circles: [],
+        whispers: [],
+      }),
+    },
+    {},
+    fieldBox,
+  );
+  const loginSky = buildOrrery(THREE, loginField);
+  await loginSky.warmShaders(() => {});
+  if (compiledPrograms.size !== 9) {
+    fail(`warmShaders (/login minimal): expected all 9 GLSL shader programs precompiled, got ${compiledPrograms.size}`);
+  }
+
+  // 11c. Loader controller anti-flash warm-cache path (< 150ms) and cold-load lifecycle (>= 150ms).
+  let fakeNow = 0;
+  let nextTimerId = 1;
+  const pendingTimers = new Map();
+  const fakeSetTimeout = (fn, ms) => {
+    const id = nextTimerId++;
+    pendingTimers.set(id, { fn, at: fakeNow + ms });
+    return id;
+  };
+  const fakeClearTimeout = (id) => {
+    pendingTimers.delete(id);
+  };
+  const advanceTimers = (deltaMs) => {
+    const target = fakeNow + deltaMs;
+    while (true) {
+      let earliestId = null;
+      let earliestAt = Infinity;
+      for (const [id, entry] of pendingTimers.entries()) {
+        if (entry.at <= target && entry.at < earliestAt) {
+          earliestAt = entry.at;
+          earliestId = id;
+        }
+      }
+      if (earliestId === null) break;
+      const { fn } = pendingTimers.get(earliestId);
+      pendingTimers.delete(earliestId);
+      fakeNow = earliestAt;
+      fn();
+    }
+    fakeNow = target;
+  };
+
+  const makeLoaderDom = () => {
+    let removed = false;
+    const barEl = element({ "aria-valuenow": "0" }, {});
+    const labelEl = { textContent: "Initializing observatory…" };
+    const pctEl = { textContent: "0%" };
+    const rootEl = element({ "data-state": "veil" }, {});
+    rootEl.remove = () => {
+      removed = true;
+    };
+    return { rootEl, barEl, labelEl, pctEl, isRemoved: () => removed };
+  };
+
+  const loaderScope = {
+    Math,
+    Number,
+    Date,
+    setTimeout: fakeSetTimeout,
+    clearTimeout: fakeClearTimeout,
+    reducedMotion: () => false,
+    $: (sel, rootEl) => {
+      if (!rootEl || !rootEl._children) return null;
+      return rootEl._children[sel] || null;
+    },
+  };
+  vm.createContext(loaderScope);
+  const loaderSrc = js62.slice(
+    js62.indexOf("function orreryNowMs()"),
+    js62.indexOf("function ensureOrreryLoader()"),
+  );
+  vm.runInContext(`${loaderSrc}\nthis.createOrreryLoaderController = createOrreryLoaderController;`, loaderScope);
+
+  // Warm-cache fast path: finish at t=60ms (< 150ms) -> fast-exit without revealing stage.
+  const warm = makeLoaderDom();
+  warm.rootEl._children = {
+    "[data-orrery-loader-bar]": warm.barEl,
+    "[data-orrery-loader-label]": warm.labelEl,
+    "[data-orrery-loader-pct]": warm.pctEl,
+  };
+  const warmCtrl = loaderScope.createOrreryLoaderController(warm.rootEl, () => fakeNow);
+  advanceTimers(60);
+  warmCtrl.update(90, "Tuning resonance arcs…");
+  warmCtrl.finish(false);
+  if (warm.rootEl.getAttribute("data-stage") === "visible") {
+    fail("warm-cache loader bug: stage must not become visible when compile finishes in < 150ms");
+  }
+  if (warm.rootEl.getAttribute("data-state") !== "fast-exit") {
+    fail(`warm-cache loader bug: expected data-state="fast-exit", got ${warm.rootEl.getAttribute("data-state")}`);
+  }
+  advanceTimers(300);
+  if (!warm.isRemoved()) {
+    fail("warm-cache loader bug: loader DOM node must be removed after fast-exit dissolve");
+  }
+
+  // Cold-load path: stage reveals at 150ms, progress updates monotonically, dwells >= 400ms, pulses complete, then exits.
+  fakeNow = 0;
+  pendingTimers.clear();
+  const cold = makeLoaderDom();
+  cold.rootEl._children = {
+    "[data-orrery-loader-bar]": cold.barEl,
+    "[data-orrery-loader-label]": cold.labelEl,
+    "[data-orrery-loader-pct]": cold.pctEl,
+  };
+  const coldCtrl = loaderScope.createOrreryLoaderController(cold.rootEl, () => fakeNow);
+  advanceTimers(160);
+  if (cold.rootEl.getAttribute("data-stage") !== "visible") {
+    fail("cold-load loader bug: expected data-stage=\"visible\" after 150ms grace window");
+  }
+  coldCtrl.update(72, "Forging celestial bodies…");
+  if (cold.barEl.getAttribute("aria-valuenow") !== "72" || cold.pctEl.textContent !== "72%") {
+    fail(`cold-load loader bug: expected 72% telemetry, got aria=${cold.barEl.getAttribute("aria-valuenow")} pct=${cold.pctEl.textContent}`);
+  }
+  if (cold.labelEl.textContent !== "Forging celestial bodies…") {
+    fail(`cold-load loader bug: expected stage label, got ${cold.labelEl.textContent}`);
+  }
+  // Finish at t=260ms (only 110ms after reveal -> must dwell 290ms to meet 400ms minimum dwell).
+  advanceTimers(100);
+  coldCtrl.finish(false);
+  if (cold.rootEl.getAttribute("data-state") !== "veil") {
+    fail(`cold-load loader bug: expected dwell before complete pulse, got ${cold.rootEl.getAttribute("data-state")}`);
+  }
+  advanceTimers(300);
+  if (cold.rootEl.getAttribute("data-state") !== "complete") {
+    fail(`cold-load loader bug: expected data-state="complete" luminous pulse, got ${cold.rootEl.getAttribute("data-state")}`);
+  }
+  advanceTimers(150);
+  if (cold.rootEl.getAttribute("data-state") !== "exiting") {
+    fail(`cold-load loader bug: expected data-state="exiting" after pulse, got ${cold.rootEl.getAttribute("data-state")}`);
+  }
+  advanceTimers(600);
+  if (!cold.isRemoved()) {
+    fail("cold-load loader bug: loader DOM node must be removed after celestial exit");
   }
 }
 

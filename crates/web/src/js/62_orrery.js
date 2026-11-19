@@ -9,9 +9,173 @@
 
   let orrery = null;
   let orreryWaking = false;
+  let orreryLoader = null;
 
   function orreryView() {
     return orrery;
+  }
+
+  function orreryNowMs() {
+    return typeof performance !== "undefined" && typeof performance.now === "function"
+      ? performance.now()
+      : Date.now();
+  }
+
+  function nextOrreryFrame() {
+    if (typeof requestAnimationFrame === "function") {
+      return new Promise((resolve) => requestAnimationFrame(() => resolve()));
+    }
+    return Promise.resolve();
+  }
+
+  /**
+   * Eclipse & Horizon shader preloading veil controller.
+   *
+   * Anti-flash policy:
+   * - If all shaders finish compiling within `GRACE_MS` (warm GPU disk cache), skip revealing the
+   *   bar UI and dissolve straight into the live 3D cosmos (`fast-exit`).
+   * - Once revealed (`data-stage="visible"`), dwell at least `MIN_VISIBLE_MS` before pulsing to
+   *   100% (`complete` for `COMPLETE_PULSE_MS`) and opening (`exiting`).
+   * - Hard `SAFETY_TIMEOUT_MS` guard ensures the veil always releases even on stalled GPU drivers.
+   */
+  function createOrreryLoaderController(rootEl, clockFn) {
+    const nowMs = typeof clockFn === "function" ? clockFn : orreryNowMs;
+    const noop = {
+      update() {},
+      finish() {},
+      isFinished: () => true,
+    };
+    if (!rootEl) return noop;
+
+    const GRACE_MS = 150;
+    const MIN_VISIBLE_MS = 400;
+    const COMPLETE_PULSE_MS = 140;
+    const EXIT_MS = 540;
+    const FAST_EXIT_MS = 240;
+    const SAFETY_TIMEOUT_MS = 12000;
+
+    const barEl = $("[data-orrery-loader-bar]", rootEl);
+    const labelEl = $("[data-orrery-loader-label]", rootEl);
+    const pctEl = $("[data-orrery-loader-pct]", rootEl);
+    const timers = [];
+    let progress = 0;
+    let stageVisible = false;
+    let stageShownAt = 0;
+    let finished = false;
+    let finishing = false;
+
+    const schedule = (fn, ms) => {
+      if (typeof setTimeout !== "function") {
+        fn();
+        return null;
+      }
+      const id = setTimeout(fn, ms);
+      timers.push(id);
+      return id;
+    };
+
+    const clearTimers = () => {
+      if (typeof clearTimeout !== "function") return;
+      while (timers.length > 0) {
+        clearTimeout(timers.pop());
+      }
+    };
+
+    const applyProgress = (pct, label) => {
+      const clamped = Math.max(progress, Math.min(100, Number(pct) || 0));
+      progress = clamped;
+      rootEl.style.setProperty("--progress", (clamped / 100).toFixed(4));
+      if (clamped > 0.5) rootEl.setAttribute("data-active", "true");
+      const rounded = Math.round(clamped);
+      if (barEl) barEl.setAttribute("aria-valuenow", String(rounded));
+      if (pctEl) pctEl.textContent = `${rounded}%`;
+      if (label && labelEl) labelEl.textContent = label;
+    };
+
+    const revealStage = () => {
+      if (finishing || finished || stageVisible) return;
+      stageVisible = true;
+      stageShownAt = nowMs();
+      rootEl.setAttribute("data-stage", "visible");
+    };
+
+    const removeNode = () => {
+      finished = true;
+      clearTimers();
+      if (typeof rootEl.remove === "function") rootEl.remove();
+    };
+
+    const graceId = schedule(revealStage, GRACE_MS);
+    const safetyId = schedule(() => finish(true), SAFETY_TIMEOUT_MS);
+
+    function update(pct, label) {
+      if (finishing || finished) return;
+      applyProgress(pct, label);
+    }
+
+    function finish(immediate) {
+      if (finishing || finished) return;
+      finishing = true;
+      if (typeof clearTimeout === "function") {
+        if (graceId !== null) clearTimeout(graceId);
+        if (safetyId !== null) clearTimeout(safetyId);
+      }
+      const calm = typeof reducedMotion === "function" && reducedMotion();
+      if (immediate || !stageVisible) {
+        rootEl.setAttribute("data-state", "fast-exit");
+        if (calm || immediate) {
+          removeNode();
+          return;
+        }
+        schedule(removeNode, FAST_EXIT_MS);
+        return;
+      }
+
+      applyProgress(100, "Observatory ready");
+      const dwell = Math.max(0, MIN_VISIBLE_MS - (nowMs() - stageShownAt));
+      const beginExit = () => {
+        if (calm) {
+          rootEl.setAttribute("data-state", "exiting");
+          removeNode();
+          return;
+        }
+        rootEl.setAttribute("data-state", "complete");
+        schedule(() => {
+          rootEl.setAttribute("data-state", "exiting");
+          schedule(removeNode, EXIT_MS);
+        }, COMPLETE_PULSE_MS);
+      };
+      if (dwell > 0 && !calm) {
+        schedule(beginExit, dwell);
+      } else {
+        beginExit();
+      }
+    }
+
+    return {
+      update,
+      finish,
+      isFinished: () => finished || finishing,
+    };
+  }
+
+  function ensureOrreryLoader() {
+    if (orreryLoader && !orreryLoader.isFinished()) return orreryLoader;
+    const el = $("[data-orrery-loader]");
+    orreryLoader = createOrreryLoaderController(el);
+    return orreryLoader;
+  }
+
+  function releaseOrreryLoader(immediate) {
+    if (orreryLoader) {
+      orreryLoader.finish(immediate);
+      return;
+    }
+    const el = $("[data-orrery-loader]");
+    if (el) {
+      orreryLoader = createOrreryLoaderController(el);
+      orreryLoader.finish(immediate);
+    }
   }
 
   function webglAvailable() {
@@ -26,23 +190,41 @@
     }
   }
 
-  /** Load the vendored Three.js module the server names, once, and build the 3D cosmos. */
+  /**
+   * Load the vendored Three.js module once, pre-compile all 9 GLSL shader programs asynchronously
+   * while driving the Eclipse & Horizon loading bar, warm the first WebGL frame, and reveal the UI.
+   */
   async function wakeOrrery() {
     if (orrery || orreryWaking) return;
     const field = $("[data-field]");
     const path = field ? field.getAttribute("data-three-module") : "";
-    if (!path || !webglAvailable()) return;
+    const loader = ensureOrreryLoader();
+    if (!path || !webglAvailable()) {
+      releaseOrreryLoader(true);
+      return;
+    }
     orreryWaking = true;
     try {
+      loader.update(10, "Loading renderer…");
       const THREE = await import(path);
-      orrery = buildOrrery(THREE, field);
+      loader.update(18, "Loading renderer…");
+      const built = buildOrrery(THREE, field);
+      if (typeof built.warmShaders === "function") {
+        await built.warmShaders((pct, label) => loader.update(pct, label));
+      }
+      loader.update(97, "Calibrating atmosphere…");
+      await nextOrreryFrame();
+      orrery = built;
       if (typeof syncActiveGenesisPreview === "function") syncActiveGenesisPreview();
-      const now = typeof performance !== "undefined" ? performance.now() : 0;
+      const now = orreryNowMs();
       orrery.paint(now, orbitSeconds);
       placeOrbits(orbitSeconds, orrery);
       followOrbit();
+      await nextOrreryFrame();
+      loader.finish(false);
     } catch (_) {
       orrery = null;
+      releaseOrreryLoader(true);
     } finally {
       orreryWaking = false;
     }
@@ -5255,8 +5437,194 @@
       };
     }
 
+    /**
+     * Asynchronously pre-compile all 9 procedural GLSL shader programs (`SKY`, `CORONA`, `DISC`,
+     * `RING`, `ASTEROID`, `DEBRIS`, `BODY`, `PETROVA`, `HALO`) across yielded frames via
+     * `renderer.compileAsync` (`KHR_parallel_shader_compile`), including lightweight warm-up
+     * proxies for any shader absent from the current view (e.g., `/login` or an empty crew).
+     */
+    async function warmShaders(onProgress) {
+      const report = typeof onProgress === "function" ? onProgress : () => {};
+      syncScene();
+
+      const tempDisposables = [];
+      let ringTarget = rings.length > 0 ? rings[0].mesh : null;
+      if (!ringTarget) {
+        const warmRingGeo = new THREE.RingGeometry(0.9, 1.1, 8, 1);
+        const warmRingMat = veil(
+          RING_VERTEX,
+          RING_FRAGMENT,
+          {
+            uRadius: { value: 2.6 },
+            uPhase: { value: 0 },
+            uPeriod: { value: 600 },
+            uBodies: { value: 1 },
+            uClock: { value: 0 },
+            uLit: { value: 0 },
+            uFade: { value: 0 },
+            uInk: ink,
+          },
+          false,
+          THREE.DoubleSide,
+        );
+        ringTarget = new THREE.Mesh(warmRingGeo, warmRingMat);
+        tempDisposables.push({ geometry: warmRingGeo, material: warmRingMat });
+      }
+
+      let bodyTarget = null;
+      for (const body of bodiesById.values()) {
+        if (body && body.impostorMesh) {
+          bodyTarget = body.impostorMesh;
+          break;
+        }
+      }
+      if (!bodyTarget) {
+        const warmBodyMat = veil(
+          BODY_VERTEX,
+          BODY_FRAGMENT,
+          {
+            uNoiseTex: { value: noiseTex },
+            uMaxR: { value: 1.58 },
+            uBodyType: { value: 0 },
+            uHoop: { value: 0 },
+            uColour: { value: colourOf(180, 0.6, 0.64) },
+            uDeep: { value: colourOf(180, 0.6, 0.32) },
+            uInk: ink,
+            uSunDir: { value: new THREE.Vector3(-0.64, 0.48, 0.6) },
+            uSunColour: { value: skyUniforms.uSunColour.value.clone() },
+            uEclipse: { value: 1 },
+            uViewDir: { value: new THREE.Vector3(0, 0, -1) },
+            uCamRight: { value: new THREE.Vector3(1, 0, 0) },
+            uCamUp: { value: new THREE.Vector3(0, 1, 0) },
+            uTime: { value: 0 },
+            uSpinPhase: { value: 0.001 },
+            uWarmth: { value: 0.5 },
+            uEnergy: { value: 0.5 },
+            uRigor: { value: 0.5 },
+            uShade: { value: 0.6 },
+            uTilt: { value: 0 },
+            uAuxMix: { value: new THREE.Vector4(0, 0, 0, 0) },
+            uPetrovaContactA: { value: new THREE.Vector4(0, 0, 0, 0) },
+            uPetrovaContactB: { value: new THREE.Vector4(0, 0, 0, 0) },
+            uFade: { value: 1 },
+          },
+          false,
+          THREE.FrontSide,
+        );
+        bodyTarget = new THREE.Mesh(sharedImpostorGeo, warmBodyMat);
+        tempDisposables.push({ geometry: null, material: warmBodyMat });
+      }
+
+      let haloTarget = halos;
+      if (!haloTarget) {
+        const warmHaloGeo = new THREE.BufferGeometry();
+        warmHaloGeo.setAttribute("position", new THREE.BufferAttribute(new Float32Array(3), 3));
+        warmHaloGeo.setAttribute("aColour", new THREE.BufferAttribute(new Float32Array([1, 1, 1]), 3));
+        warmHaloGeo.setAttribute("aSize", new THREE.BufferAttribute(new Float32Array([0.72]), 1));
+        warmHaloGeo.setAttribute("aPhase", new THREE.BufferAttribute(new Float32Array([0]), 1));
+        warmHaloGeo.setAttribute("aLit", new THREE.BufferAttribute(new Float32Array([0]), 1));
+        const warmHaloMat = veil(HALO_VERTEX, HALO_FRAGMENT, haloUniforms);
+        haloTarget = new THREE.Points(warmHaloGeo, warmHaloMat);
+        tempDisposables.push({ geometry: warmHaloGeo, material: warmHaloMat });
+      }
+
+      let asteroidTarget = asteroidBelt;
+      if (!asteroidTarget) {
+        const warmRockGeo = sharedRockGeo.clone();
+        const InstAttr = THREE.InstancedBufferAttribute || THREE.BufferAttribute;
+        warmRockGeo.setAttribute("aOrbit", new InstAttr(new Float32Array([3.2, 0, 0, 0.015]), 4));
+        warmRockGeo.setAttribute("aSeed", new InstAttr(new Float32Array([0.1, 0.2, 0.3, 0.5]), 4));
+        const warmAsteroidMat = veil(
+          ASTEROID_VERTEX,
+          ASTEROID_FRAGMENT,
+          asteroidUniforms,
+          true,
+          THREE.FrontSide,
+        );
+        asteroidTarget = new THREE.InstancedMesh(warmRockGeo, warmAsteroidMat, 1);
+        tempDisposables.push({ geometry: warmRockGeo, material: warmAsteroidMat });
+      }
+
+      let debrisTarget = debrisBelt;
+      if (!debrisTarget) {
+        const warmDebGeo = new THREE.BufferGeometry();
+        warmDebGeo.setAttribute("position", new THREE.BufferAttribute(new Float32Array(3), 3));
+        warmDebGeo.setAttribute("aOrbit", new THREE.BufferAttribute(new Float32Array([3.2, 0, 0, 0.03]), 4));
+        warmDebGeo.setAttribute("aSeed", new THREE.BufferAttribute(new Float32Array([0.2, 0.7]), 2));
+        const warmDebMat = veil(DEBRIS_VERTEX, DEBRIS_FRAGMENT, debrisUniforms, false);
+        debrisTarget = new THREE.Points(warmDebGeo, warmDebMat);
+        tempDisposables.push({ geometry: warmDebGeo, material: warmDebMat });
+      }
+
+      const petrovaTarget = petrovaArcs.length > 0 ? petrovaArcs[0].mesh : null;
+      const stages = [
+        { from: 20, to: 32, label: "Igniting deep sky…", targets: [skyBackdrop, corona] },
+        { from: 32, to: 46, label: "Weaving orbital dust…", targets: [dustDisc, ringTarget] },
+        { from: 46, to: 60, label: "Scattering asteroid belt…", targets: [asteroidTarget, debrisTarget] },
+        { from: 60, to: 84, label: "Forging celestial bodies…", targets: [bodyTarget] },
+        { from: 84, to: 95, label: "Tuning resonance arcs…", targets: [petrovaTarget, haloTarget] },
+      ];
+
+      const compileOne = async (target, fromPct, toPct, label) => {
+        if (!target) return;
+        if (typeof renderer.compileAsync === "function") {
+          let active = true;
+          const started = orreryNowMs();
+          const glide = () => {
+            if (!active) return;
+            const elapsed = Math.max(0, orreryNowMs() - started);
+            const eased = 1 - Math.exp(-elapsed / 420);
+            const ceiling = Math.max(fromPct, toPct - 1.5);
+            report(fromPct + (ceiling - fromPct) * eased, label);
+            if (typeof requestAnimationFrame === "function") {
+              requestAnimationFrame(glide);
+            }
+          };
+          if (typeof requestAnimationFrame === "function") {
+            requestAnimationFrame(glide);
+          }
+          try {
+            await renderer.compileAsync(target, camera, scene);
+          } finally {
+            active = false;
+          }
+          return;
+        }
+        if (typeof renderer.compile === "function") {
+          renderer.compile(target, camera, scene);
+        }
+      };
+
+      try {
+        for (const stage of stages) {
+          report(stage.from, stage.label);
+          await nextOrreryFrame();
+          const activeTargets = stage.targets.filter(Boolean);
+          const count = Math.max(1, activeTargets.length);
+          const stepSpan = (stage.to - stage.from) / count;
+          for (let i = 0; i < activeTargets.length; i += 1) {
+            const subFrom = stage.from + stepSpan * i;
+            const subTo = stage.from + stepSpan * (i + 1);
+            await compileOne(activeTargets[i], subFrom, subTo, stage.label);
+            report(subTo, stage.label);
+          }
+          report(stage.to, stage.label);
+        }
+      } finally {
+        for (const temp of tempDisposables) {
+          if (temp.geometry && typeof temp.geometry.dispose === "function") {
+            temp.geometry.dispose();
+          }
+          if (temp.material && typeof temp.material.dispose === "function") {
+            temp.material.dispose();
+          }
+        }
+      }
+    }
+
     return {
       paint,
+      warmShaders,
       project,
       projectionSig() {
         const s = frame.stars;

@@ -5,7 +5,9 @@ use leptos::prelude::*;
 
 use crate::constellation::{FIELD_ELEVATION, FIELD_MIN_EXTENT, SUN_DIAMETER};
 use crate::meridian::{FAVICON_PATH, MONO_FONT_PATH, TEXT_FONT_PATH, inscription};
-use crate::orrery::{THREE_CORE_PATH, THREE_MODULE_PATH};
+use crate::orrery::{
+    ORRERY_LOADER_NOSCRIPT_CSS, THREE_CORE_PATH, THREE_MODULE_PATH, orrery_loader,
+};
 use crate::persona::{Persona, PersonaTraits};
 use crate::shell_progressive::shell_progressive_script_element;
 use crate::ssr_render::ssr_render_to_html;
@@ -129,6 +131,7 @@ pub fn login_page_with_sun(
                 <link rel="modulepreload" href=THREE_MODULE_PATH/>
                 <link rel="modulepreload" href=THREE_CORE_PATH/>
                 <style>{styles::APP_CSS}</style>
+                <noscript><style>{ORRERY_LOADER_NOSCRIPT_CSS}</style></noscript>
             </head>
             <body data-shell-progressive="enabled">
                 <main class="login" data-login style=format!("--sigil-hue:{sun_hue};")>
@@ -179,6 +182,7 @@ pub fn login_page_with_sun(
                         </form>
                     </div>
                 </main>
+                {orrery_loader(sun_hue)}
                 {shell_progressive_script_element()}
             </body>
         </html>

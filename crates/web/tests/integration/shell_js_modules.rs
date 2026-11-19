@@ -317,6 +317,7 @@ fn identity_and_whispers_are_never_authored_by_the_script() {
     let writers: BTreeSet<&str> = owners("textContent =").into_iter().collect();
     let allowed: BTreeSet<&str> = [
         "40_presence.js",
+        "62_orrery.js",
         "70_stream.js",
         "78_composer_attachments.js",
         "80_souffle.js",
@@ -324,7 +325,7 @@ fn identity_and_whispers_are_never_authored_by_the_script() {
     .into();
     assert!(
         writers.is_subset(&allowed),
-        "text is written only for the live announcer, server deltas, and the user's own message: {writers:?}"
+        "text is written only for the live announcer, shader preloader telemetry, server deltas, and the user's own message: {writers:?}"
     );
     assert!(owners(".append(document.createTextNode").is_empty());
     assert!(
@@ -380,6 +381,8 @@ const SCRIPT_OWNED: &[&str] = &[
     "data-meridian-hover",
     "data-meridian-pointer",
     "data-window-blurred",
+    "data-stage",
+    "data-active",
 ];
 
 fn rich_bootstrap() -> ShellBootstrap {
@@ -536,7 +539,8 @@ fn every_data_attribute_the_script_reads_is_rendered_by_the_server() {
     let html = cosmos_html(&rich_bootstrap())
         + &cosmos_html(&intimate)
         + &cosmos_html(&field)
-        + &cosmos_html(&ShellBootstrap::default());
+        + &cosmos_html(&ShellBootstrap::default())
+        + &krewos_web::orrery::orrery_loader_html(180);
     let missing: Vec<String> = data_attributes(SHELL_PROGRESSIVE_JS)
         .into_iter()
         .filter(|name| !SCRIPT_OWNED.contains(&name.as_str()))
