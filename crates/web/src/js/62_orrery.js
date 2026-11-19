@@ -52,7 +52,7 @@
     const COMPLETE_PULSE_MS = 140;
     const EXIT_MS = 540;
     const FAST_EXIT_MS = 240;
-    const SAFETY_TIMEOUT_MS = 12000;
+    const SAFETY_TIMEOUT_MS = 45000;
 
     const barEl = $("[data-orrery-loader-bar]", rootEl);
     const labelEl = $("[data-orrery-loader-label]", rootEl);
@@ -5558,13 +5558,17 @@
       }
 
       const petrovaTarget = petrovaArcs.length > 0 ? petrovaArcs[0].mesh : null;
-      const stages = [
-        { from: 20, to: 32, label: "Igniting deep sky…", targets: [skyBackdrop, corona] },
-        { from: 32, to: 46, label: "Weaving orbital dust…", targets: [dustDisc, ringTarget] },
-        { from: 46, to: 60, label: "Scattering asteroid belt…", targets: [asteroidTarget, debrisTarget] },
-        { from: 60, to: 84, label: "Forging celestial bodies…", targets: [bodyTarget] },
-        { from: 84, to: 95, label: "Tuning resonance arcs…", targets: [petrovaTarget, haloTarget] },
-      ];
+      const entries = [
+        { target: skyBackdrop, weight: 10, label: "Igniting deep sky…" },
+        { target: corona, weight: 3, label: "Igniting deep sky…" },
+        { target: dustDisc, weight: 14, label: "Weaving orbital dust…" },
+        { target: ringTarget, weight: 4, label: "Weaving orbital dust…" },
+        { target: asteroidTarget, weight: 6, label: "Scattering asteroid belt…" },
+        { target: debrisTarget, weight: 5, label: "Scattering asteroid belt…" },
+        { target: bodyTarget, weight: 22, label: "Forging celestial bodies…" },
+        { target: petrovaTarget, weight: 8, label: "Tuning resonance arcs…" },
+        { target: haloTarget, weight: 3, label: "Tuning resonance arcs…" },
+      ].filter((entry) => Boolean(entry.target));
 
       const canWarmDraw =
         typeof renderer.setRenderTarget === "function" &&
@@ -5605,17 +5609,32 @@
         }
       };
 
-      const compileOne = async (target, fromPct, toPct, label) => {
-        if (!target) return;
+      const savedSkyIntro = skyUniforms.uIntro.value;
+      try {
+        const totalWeight = entries.reduce((sum, entry) => sum + entry.weight, 0) || 1;
+        let doneWeight = 0;
+        const pending = new Set(entries);
+        const currentLabel = () => {
+          for (const entry of pending) {
+            return entry.label;
+          }
+          return "Tuning resonance arcs…";
+        };
+        const basePct = () => 20 + (doneWeight / totalWeight) * 68;
+
+        report(20, currentLabel());
+        await nextOrreryFrame();
+
         if (typeof renderer.compileAsync === "function") {
-          let active = true;
-          const started = orreryNowMs();
+          let compiling = true;
+          let lastStepAt = orreryNowMs();
           const glide = () => {
-            if (!active) return;
-            const elapsed = Math.max(0, orreryNowMs() - started);
-            const eased = 1 - Math.exp(-elapsed / 420);
-            const ceiling = Math.max(fromPct, toPct - 1.5);
-            report(fromPct + (ceiling - fromPct) * eased, label);
+            if (!compiling) return;
+            const elapsed = Math.max(0, orreryNowMs() - lastStepAt);
+            const eased = 1 - Math.exp(-elapsed / 650);
+            const floorPct = basePct();
+            const ceilingPct = Math.min(86.5, floorPct + 14);
+            report(floorPct + (ceilingPct - floorPct) * eased, currentLabel());
             if (typeof requestAnimationFrame === "function") {
               requestAnimationFrame(glide);
             }
@@ -5624,35 +5643,44 @@
             requestAnimationFrame(glide);
           }
           try {
-            await renderer.compileAsync(target, camera, scene);
+            // Dispatch all 9 GLSL shader compilations concurrently so ANGLE's
+            // KHR_parallel_shader_compile worker pool compiles across all CPU cores in parallel.
+            await Promise.all(
+              entries.map((entry) =>
+                renderer.compileAsync(entry.target, camera, scene).then(() => {
+                  pending.delete(entry);
+                  doneWeight += entry.weight;
+                  lastStepAt = orreryNowMs();
+                  report(basePct(), currentLabel());
+                }),
+              ),
+            );
           } finally {
-            active = false;
+            compiling = false;
           }
-          warmDrawOne(target);
-          return;
+        } else if (typeof renderer.compile === "function") {
+          for (const entry of entries) {
+            report(basePct(), entry.label);
+            await nextOrreryFrame();
+            renderer.compile(entry.target, camera, scene);
+            pending.delete(entry);
+            doneWeight += entry.weight;
+            report(basePct(), currentLabel());
+          }
         }
-        if (typeof renderer.compile === "function") {
-          renderer.compile(target, camera, scene);
-        }
-        warmDrawOne(target);
-      };
 
-      try {
-        for (const stage of stages) {
-          report(stage.from, stage.label);
-          await nextOrreryFrame();
-          const activeTargets = stage.targets.filter(Boolean);
-          const count = Math.max(1, activeTargets.length);
-          const stepSpan = (stage.to - stage.from) / count;
-          for (let i = 0; i < activeTargets.length; i += 1) {
-            const subFrom = stage.from + stepSpan * i;
-            const subTo = stage.from + stepSpan * (i + 1);
-            await compileOne(activeTargets[i], subFrom, subTo, stage.label);
-            report(subTo, stage.label);
-          }
-          report(stage.to, stage.label);
+        // Finalize D3D11/ANGLE InputLayouts & PSOs with tiny 1x1 offscreen draws while still behind the veil.
+        skyUniforms.uIntro.value = 1;
+        report(89, "Tuning resonance arcs…");
+        await nextOrreryFrame();
+        for (let i = 0; i < entries.length; i += 1) {
+          warmDrawOne(entries[i].target);
+          report(89 + ((i + 1) / Math.max(1, entries.length)) * 6, "Tuning resonance arcs…");
+          if (i % 3 === 2) await nextOrreryFrame();
         }
+        report(95, "Tuning resonance arcs…");
       } finally {
+        skyUniforms.uIntro.value = savedSkyIntro;
         if (warmTarget && typeof warmTarget.dispose === "function") {
           warmTarget.dispose();
         }

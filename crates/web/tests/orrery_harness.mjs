@@ -18,6 +18,8 @@ let lastRenderHeight = 0;
 let currentRenderTarget = null;
 let skyCacheRenders = 0;
 let warmTargetRenders = 0;
+let inFlightCompiles = 0;
+let maxConcurrentCompiles = 0;
 const compiledPrograms = new Set();
 class KeepingRenderer {
   constructor(opts) {
@@ -51,7 +53,11 @@ class KeepingRenderer {
     });
   }
   async compileAsync(target) {
+    inFlightCompiles += 1;
+    if (inFlightCompiles > maxConcurrentCompiles) maxConcurrentCompiles = inFlightCompiles;
     this.compile(target);
+    await Promise.resolve();
+    inFlightCompiles -= 1;
     return target;
   }
   render(scene) {
@@ -2484,13 +2490,19 @@ if (craftPersonaSeed("#123", "sun", 0.5, null, null, 0) !== "#123") {
 
 // 11. Async shader precompilation & Eclipse & Horizon loader lifecycle
 {
-  // 11a. Populated cosmos scene compiles all 9 distinct GLSL shader programs monotonically and runs 1x1 PSO warmup draws.
+  // 11a. Populated cosmos scene dispatches all 9 distinct GLSL shader programs in parallel (KHR_parallel_shader_compile)
+  //      and runs 1x1 PSO warmup draws without premature veil release.
   compiledPrograms.clear();
   warmTargetRenders = 0;
+  inFlightCompiles = 0;
+  maxConcurrentCompiles = 0;
   const cosmosProgress = [];
   await sky.warmShaders((pct, label) => cosmosProgress.push({ pct, label }));
   if (compiledPrograms.size !== 9) {
     fail(`warmShaders (cosmos): expected 9 distinct GLSL shader programs compiled, got ${compiledPrograms.size}`);
+  }
+  if (maxConcurrentCompiles < 9) {
+    fail(`warmShaders (cosmos): expected all 9 shaders dispatched in parallel (maxConcurrentCompiles >= 9), got ${maxConcurrentCompiles}`);
   }
   if (warmTargetRenders < 9) {
     fail(`warmShaders (cosmos): expected >= 9 offscreen 1x1 PSO warmup draws for ANGLE/D3D11, got ${warmTargetRenders}`);
