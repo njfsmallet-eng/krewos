@@ -1,0 +1,7 @@
+{
+  "type": "agent.status",
+  "state": "queued",
+  "detail": "wake_queued",
+  "agent_id": "rook",
+  "thread_id": "circle-1"
+}

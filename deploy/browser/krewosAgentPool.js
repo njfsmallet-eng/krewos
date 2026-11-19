@@ -1,0 +1,610 @@
+"use strict";
+const fs = require("fs");
+const path = require("path");
+const { spawn, execFileSync } = require("child_process");
+const { dlopen, FFIType, ptr } = require("bun:ffi");
+
+const PROFILES_ROOT = process.env.KREWOS_BROWSER_PROFILES_DIR || "/var/lib/krewos-browser/profiles";
+const RUN_DIR = path.join(path.dirname(PROFILES_ROOT), "run");
+const MAX_INSTANCES = Math.max(1, parseInt(process.env.KREWOS_BROWSER_MAX_INSTANCES || "4", 10) || 4);
+const DISPLAY_NAME = process.env.DISPLAY || ":99";
+const ROOT_BG_PIXEL = 0x05070cn;
+
+if (!globalThis.__krewosCdpPipes) {
+  globalThis.__krewosCdpPipes = new Map();
+}
+
+let x11 = null;
+for (const candidate of [
+  "/usr/lib/x86_64-linux-gnu/libX11.so.6",
+  "/usr/lib/aarch64-linux-gnu/libX11.so.6",
+  "libX11.so.6",
+]) {
+  try {
+    x11 = dlopen(candidate, {
+      XOpenDisplay: { args: [FFIType.cstring], returns: FFIType.ptr },
+      XCloseDisplay: { args: [FFIType.ptr], returns: FFIType.i32 },
+      XDefaultScreen: { args: [FFIType.ptr], returns: FFIType.i32 },
+      XDisplayWidth: { args: [FFIType.ptr, FFIType.i32], returns: FFIType.i32 },
+      XDisplayHeight: { args: [FFIType.ptr, FFIType.i32], returns: FFIType.i32 },
+      XDefaultRootWindow: { args: [FFIType.ptr], returns: FFIType.u64 },
+      XSetWindowBackground: { args: [FFIType.ptr, FFIType.u64, FFIType.u64], returns: FFIType.i32 },
+      XClearWindow: { args: [FFIType.ptr, FFIType.u64], returns: FFIType.i32 },
+      XInternAtom: { args: [FFIType.ptr, FFIType.cstring, FFIType.i32], returns: FFIType.u64 },
+      XMoveResizeWindow: {
+        args: [FFIType.ptr, FFIType.u64, FFIType.i32, FFIType.i32, FFIType.u32, FFIType.u32],
+        returns: FFIType.i32,
+      },
+      XRaiseWindow: { args: [FFIType.ptr, FFIType.u64], returns: FFIType.i32 },
+      XLowerWindow: { args: [FFIType.ptr, FFIType.u64], returns: FFIType.i32 },
+      XSetInputFocus: { args: [FFIType.ptr, FFIType.u64, FFIType.i32, FFIType.u64], returns: FFIType.i32 },
+      XSendEvent: { args: [FFIType.ptr, FFIType.u64, FFIType.i32, FFIType.i64, FFIType.ptr], returns: FFIType.i32 },
+      XSync: { args: [FFIType.ptr, FFIType.i32], returns: FFIType.i32 },
+    });
+    break;
+  } catch (_) {
+    x11 = null;
+  }
+}
+
+const entries = new Map();
+const agentLocks = new Map();
+let focusedAgentId = null;
+let lastDisplayW = 0;
+let lastDisplayH = 0;
+let resizeWatchTimer = null;
+let rootBgInitialized = false;
+
+function paintRootWindowDark() {
+  if (!x11) return;
+  const dpy = x11.symbols.XOpenDisplay(Buffer.from(`${DISPLAY_NAME}\0`));
+  if (!dpy) return;
+  try {
+    const root = x11.symbols.XDefaultRootWindow(dpy);
+    x11.symbols.XSetWindowBackground(dpy, BigInt(root), ROOT_BG_PIXEL);
+    x11.symbols.XClearWindow(dpy, BigInt(root));
+    x11.symbols.XSync(dpy, 0);
+    rootBgInitialized = true;
+  } catch (_) {
+  } finally {
+    x11.symbols.XCloseDisplay(dpy);
+  }
+}
+
+function getDisplayDimensions() {
+  if (!x11) return { width: 1920, height: 1080 };
+  const dpy = x11.symbols.XOpenDisplay(Buffer.from(`${DISPLAY_NAME}\0`));
+  if (!dpy) return { width: 1920, height: 1080 };
+  try {
+    const screen = x11.symbols.XDefaultScreen(dpy);
+    const width = Math.max(320, x11.symbols.XDisplayWidth(dpy, screen) || 1920);
+    const height = Math.max(240, x11.symbols.XDisplayHeight(dpy, screen) || 1080);
+    return { width, height };
+  } catch (_) {
+    return { width: 1920, height: 1080 };
+  } finally {
+    x11.symbols.XCloseDisplay(dpy);
+  }
+}
+
+function ensureHealthServer() {
+  if (!rootBgInitialized) {
+    paintRootWindowDark();
+  }
+  if (!resizeWatchTimer && x11) {
+    resizeWatchTimer = setInterval(() => {
+      if (entries.size === 0) return;
+      const { width, height } = getDisplayDimensions();
+      if (width !== lastDisplayW || height !== lastDisplayH) {
+        syncX11Stacking();
+      }
+    }, 400);
+    if (typeof resizeWatchTimer.unref === "function") resizeWatchTimer.unref();
+  }
+}
+
+function sanitizeAgentId(raw) {
+  const cleaned = String(raw || "")
+    .trim()
+    .replace(/[^a-zA-Z0-9_-]/g, "");
+  return cleaned || "_default";
+}
+
+function resolveProfileDir(agentId) {
+  return path.join(PROFILES_ROOT, sanitizeAgentId(agentId));
+}
+
+function isBlockedBrowserTargetUrl(rawUrl) {
+  const s = String(rawUrl || "").trim();
+  if (!s || s === "about:blank") return false;
+  let parsed;
+  try {
+    parsed = new URL(s);
+  } catch (_) {
+    return true;
+  }
+  const proto = parsed.protocol.toLowerCase();
+  if (proto === "about:" || proto === "data:" || proto === "blob:") {
+    return false;
+  }
+  if (proto !== "http:" && proto !== "https:" && proto !== "ws:" && proto !== "wss:") {
+    return true;
+  }
+  let host = parsed.hostname.toLowerCase();
+  if (host.startsWith("[") && host.endsWith("]")) {
+    host = host.slice(1, -1);
+  }
+  while (host.endsWith(".")) {
+    host = host.slice(0, -1);
+  }
+  if (!host) return true;
+  if (
+    host === "localhost" ||
+    host.endsWith(".localhost") ||
+    host === "0.0.0.0" ||
+    host === "::1" ||
+    host === "::" ||
+    host === "0:0:0:0:0:0:0:1" ||
+    host === "0:0:0:0:0:0:0:0" ||
+    host === "169.254.169.254" ||
+    host === "100.100.100.200" ||
+    host === "fd00:ec2::254" ||
+    host === "metadata.google.internal" ||
+    host === "metadata" ||
+    host.endsWith(".metadata.google.internal") ||
+    host === "metadata.goog" ||
+    host.endsWith(".metadata.goog") ||
+    host.startsWith("127.") ||
+    host.startsWith("169.254.") ||
+    host.startsWith("::ffff:127.") ||
+    host.startsWith("::ffff:7f") ||
+    host.startsWith("::ffff:0.") ||
+    host.startsWith("::ffff:0:0") ||
+    host.startsWith("::ffff:169.254.") ||
+    host.startsWith("::ffff:a9fe:") ||
+    host.startsWith("fe80:")
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function withAgentLock(agentId, fn) {
+  const prev = agentLocks.get(agentId) || Promise.resolve();
+  const next = prev.then(fn, fn);
+  agentLocks.set(
+    agentId,
+    next.catch(() => {})
+  );
+  return next;
+}
+
+function listClientWindows() {
+  try {
+    const out = execFileSync("xprop", ["-display", DISPLAY_NAME, "-root", "_NET_CLIENT_LIST"], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    const matches = out.match(/0x[0-9a-fA-F]+/g) || [];
+    return matches
+      .map((hex) => {
+        try {
+          const info = execFileSync(
+            "xprop",
+            ["-display", DISPLAY_NAME, "-id", hex, "_NET_WM_PID", "WM_CLASS"],
+            { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }
+          );
+          return { id: BigInt(hex), hex, info };
+        } catch {
+          return null;
+        }
+      })
+      .filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+
+function findWindowForEntry(entry, wins) {
+  const list = wins || listClientWindows();
+  for (const w of list) {
+    if (entry.profileDir && w.info.includes(`(${entry.profileDir})`)) return w.id;
+    if (entry.proc && entry.proc.pid && w.info.includes(`_NET_WM_PID(CARDINAL) = ${entry.proc.pid}`)) {
+      return w.id;
+    }
+  }
+  return null;
+}
+
+function syncX11Stacking() {
+  if (!x11) return;
+  const wins = listClientWindows();
+  if (!wins.length) return;
+  const dpy = x11.symbols.XOpenDisplay(Buffer.from(`${DISPLAY_NAME}\0`));
+  if (!dpy) return;
+  try {
+    const screen = x11.symbols.XDefaultScreen(dpy);
+    const displayW = Math.max(320, x11.symbols.XDisplayWidth(dpy, screen) || 1920);
+    const displayH = Math.max(240, x11.symbols.XDisplayHeight(dpy, screen) || 1080);
+    lastDisplayW = displayW;
+    lastDisplayH = displayH;
+
+    const root = x11.symbols.XDefaultRootWindow(dpy);
+    x11.symbols.XSetWindowBackground(dpy, BigInt(root), ROOT_BG_PIXEL);
+    const netWmState = x11.symbols.XInternAtom(dpy, Buffer.from("_NET_WM_STATE\0"), 0);
+    const netWmStateAbove = x11.symbols.XInternAtom(dpy, Buffer.from("_NET_WM_STATE_ABOVE\0"), 0);
+    const netActiveWindow = x11.symbols.XInternAtom(dpy, Buffer.from("_NET_ACTIVE_WINDOW\0"), 0);
+    const mask = (1n << 20n) | (1n << 19n);
+
+    const setAbove = (winId, above) => {
+      const ev = Buffer.alloc(192);
+      ev.writeInt32LE(33, 0);
+      ev.writeInt32LE(1, 16);
+      ev.writeBigUInt64LE(BigInt(winId), 32);
+      ev.writeBigUInt64LE(BigInt(netWmState), 40);
+      ev.writeInt32LE(32, 48);
+      ev.writeBigInt64LE(above ? 1n : 0n, 56);
+      ev.writeBigUInt64LE(BigInt(netWmStateAbove), 64);
+      ev.writeBigInt64LE(2n, 72);
+      x11.symbols.XSendEvent(dpy, root, 0, mask, ptr(ev));
+    };
+
+    let focusedWinId = null;
+    for (const [id, entry] of entries.entries()) {
+      const winId = findWindowForEntry(entry, wins);
+      if (!winId) continue;
+      entry.windowId = winId;
+      x11.symbols.XMoveResizeWindow(dpy, BigInt(winId), 0, 0, displayW, displayH);
+      if (id === focusedAgentId) {
+        focusedWinId = winId;
+      } else {
+        setAbove(winId, false);
+        x11.symbols.XLowerWindow(dpy, BigInt(winId));
+      }
+    }
+
+    if (focusedWinId) {
+      x11.symbols.XMoveResizeWindow(dpy, BigInt(focusedWinId), 0, 0, displayW, displayH);
+      setAbove(focusedWinId, true);
+      const actEv = Buffer.alloc(192);
+      actEv.writeInt32LE(33, 0);
+      actEv.writeInt32LE(1, 16);
+      actEv.writeBigUInt64LE(BigInt(focusedWinId), 32);
+      actEv.writeBigUInt64LE(BigInt(netActiveWindow), 40);
+      actEv.writeInt32LE(32, 48);
+      actEv.writeBigInt64LE(2n, 56);
+      x11.symbols.XSendEvent(dpy, root, 0, mask, ptr(actEv));
+      x11.symbols.XRaiseWindow(dpy, BigInt(focusedWinId));
+      x11.symbols.XSetInputFocus(dpy, BigInt(focusedWinId), 2, 0n);
+    }
+
+    x11.symbols.XSync(dpy, 0);
+  } catch (_) {
+  } finally {
+    x11.symbols.XCloseDisplay(dpy);
+  }
+}
+
+function prepareProfileDir(profileDir, downloadDir) {
+  fs.mkdirSync(path.join(profileDir, "Default"), { recursive: true });
+  fs.mkdirSync(downloadDir, { recursive: true, mode: 0o2770 });
+  if (downloadDir !== "/workspace/downloads") {
+    try {
+      const st = fs.lstatSync(downloadDir);
+      if (
+        st.isDirectory() &&
+        typeof process.getuid === "function" &&
+        st.uid === process.getuid() &&
+        (st.mode & 0o2777) !== 0o2770
+      ) {
+        fs.chmodSync(downloadDir, 0o2770);
+      }
+    } catch (_) {}
+  }
+  for (const lockName of ["SingletonLock", "SingletonCookie", "SingletonSocket"]) {
+    try {
+      fs.rmSync(path.join(profileDir, lockName), { force: true });
+    } catch (_) {}
+  }
+  const prefsPath = path.join(profileDir, "Default", "Preferences");
+  let prefs = {};
+  try {
+    if (fs.existsSync(prefsPath)) {
+      prefs = JSON.parse(fs.readFileSync(prefsPath, "utf8")) || {};
+    }
+  } catch (_) {
+    prefs = {};
+  }
+  prefs.browser = prefs.browser || {};
+  delete prefs.browser.window_placement;
+  prefs.browser.theme = Object.assign(prefs.browser.theme || {}, {
+    color_scheme: 2,
+    color_scheme2: 2,
+  });
+  prefs.extensions = prefs.extensions || {};
+  prefs.extensions.theme = Object.assign(prefs.extensions.theme || {}, {
+    system_theme: 0,
+  });
+  prefs.download = Object.assign(prefs.download || {}, {
+    default_directory: downloadDir,
+    prompt_for_download: false,
+  });
+  prefs.savefile = Object.assign(prefs.savefile || {}, {
+    default_directory: downloadDir,
+  });
+  prefs.profile = Object.assign(prefs.profile || {}, {
+    exit_type: "Normal",
+    exited_cleanly: true,
+  });
+  prefs.exit_type = "Normal";
+  prefs.exited_cleanly = true;
+  fs.writeFileSync(prefsPath, JSON.stringify(prefs) + "\n", "utf8");
+}
+
+function isEntryAlive(entry) {
+  return Boolean(
+    entry &&
+      entry.proc &&
+      entry.proc.exitCode === null &&
+      !entry.proc.killed &&
+      entry.browser &&
+      entry.browser.isConnected()
+  );
+}
+
+async function stopEntry(entry) {
+  if (!entry) return;
+  entries.delete(entry.agentId);
+  if (entry.pipeUrl) {
+    globalThis.__krewosCdpPipes.delete(entry.pipeUrl);
+  }
+  try {
+    await entry.context?.dispose();
+  } catch (_) {}
+  try {
+    await entry.browser?.close();
+  } catch (_) {}
+  if (entry.proc && entry.proc.exitCode === null) {
+    try {
+      entry.proc.kill("SIGTERM");
+    } catch (_) {}
+    for (let i = 0; i < 15; i++) {
+      if (entry.proc.exitCode !== null) break;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    if (entry.proc.exitCode === null) {
+      try {
+        entry.proc.kill("SIGKILL");
+      } catch (_) {}
+    }
+  }
+}
+
+async function evictLruIfNeeded(incomingAgentId) {
+  while (entries.size >= MAX_INSTANCES) {
+    let victim = null;
+    for (const entry of entries.values()) {
+      if (entry.agentId === incomingAgentId) continue;
+      if (entry.agentId === focusedAgentId && entries.size > 1) continue;
+      if (!victim || entry.lastUsed < victim.lastUsed) {
+        victim = entry;
+      }
+    }
+    if (!victim) {
+      for (const entry of entries.values()) {
+        if (entry.agentId === incomingAgentId) continue;
+        if (!victim || entry.lastUsed < victim.lastUsed) {
+          victim = entry;
+        }
+      }
+    }
+    if (!victim) break;
+    await stopEntry(victim);
+  }
+}
+
+async function spawnAgentEntry(agentId, profileDir, cwd, config, clientInfo, pwDeps) {
+  await evictLruIfNeeded(agentId);
+  prepareProfileDir(profileDir, cwd);
+  const { width: displayW, height: displayH } = getDisplayDimensions();
+  try {
+    fs.mkdirSync(RUN_DIR, { recursive: true, mode: 0o700 });
+  } catch (_) {}
+  const logPath = path.join(RUN_DIR, `chromium-${agentId}.log`);
+  const logFd = fs.openSync(logPath, "a", 0o600);
+  const proc = spawn(
+    "chromium",
+    [
+      `--user-data-dir=${profileDir}`,
+      "--remote-debugging-pipe",
+      "--disable-blink-features=AutomationControlled",
+      "--force-dark-mode",
+      "--enable-features=WebUIDarkMode,WebContentsForceDark",
+      "--blink-settings=forceDarkModeEnabled=true",
+      "--font-render-hinting=medium",
+      "--disable-background-timer-throttling",
+      "--disable-backgrounding-occluded-windows",
+      "--disable-renderer-backgrounding",
+      "--no-first-run",
+      "--no-default-browser-check",
+      "--hide-crash-restore-bubble",
+      "--disable-session-crashed-bubble",
+      "--disable-dev-shm-usage",
+      "--disable-background-networking",
+      "--disable-sync",
+      "--password-store=basic",
+      "--no-sandbox",
+      "--test-type",
+      "--start-maximized",
+      "--window-position=0,0",
+      `--window-size=${displayW},${displayH}`,
+      "about:blank",
+    ],
+    {
+      stdio: ["ignore", logFd, logFd, "pipe", "pipe"],
+      env: Object.assign({}, process.env, { DISPLAY: DISPLAY_NAME }),
+    }
+  );
+  try {
+    fs.closeSync(logFd);
+  } catch (_) {}
+
+  const pipeUrl = `pipe://${agentId}-${Date.now()}`;
+  globalThis.__krewosCdpPipes.set(pipeUrl, {
+    write: proc.stdio[3],
+    read: proc.stdio[4],
+  });
+
+  const entry = {
+    agentId,
+    profileDir,
+    pipeUrl,
+    proc,
+    browser: null,
+    browserContext: null,
+    context: null,
+    windowId: null,
+    lastUsed: Date.now(),
+  };
+
+  try {
+    const artifactsDir = await pwDeps.computeTracesDir(config, clientInfo);
+    const browser = await pwDeps.playwright.chromium.connectOverCDP(pipeUrl, {
+      timeout: config.browser?.cdpTimeout || 15000,
+      noDefaults: true,
+      isLocal: true,
+      artifactsDir,
+    });
+    const browserContext =
+      browser.contexts()[0] ?? (await browser.newContext(config.browser?.contextOptions));
+    await browserContext.route("**/*", async (route) => {
+      const targetUrl = route.request().url();
+      if (isBlockedBrowserTargetUrl(targetUrl)) {
+        try {
+          await route.abort("blockedbyclient");
+        } catch (_) {}
+        return;
+      }
+      try {
+        await route.continue();
+      } catch (_) {}
+    });
+    const context = new pwDeps.Context(browserContext, {
+      config,
+      sessionLog: void 0,
+      cwd,
+      onWebMCPToolsChanged: () => {},
+    });
+    context._clientWorkspace = cwd;
+    entry.browser = browser;
+    entry.browserContext = browserContext;
+    entry.context = context;
+    entries.set(agentId, entry);
+
+    for (let i = 0; i < 20; i++) {
+      const winId = findWindowForEntry(entry);
+      if (winId) {
+        entry.windowId = winId;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    syncX11Stacking();
+    return entry;
+  } catch (err) {
+    await stopEntry(entry);
+    throw err;
+  }
+}
+
+async function resolveCall(name, rawArguments, config, clientInfo, pwDeps) {
+  ensureHealthServer();
+  const meta =
+    rawArguments && typeof rawArguments === "object" && rawArguments._meta
+      ? rawArguments._meta
+      : {};
+  const agentId = sanitizeAgentId(meta.agent_id);
+  const profileDir = resolveProfileDir(agentId);
+  const cwd =
+    typeof meta.cwd === "string" && meta.cwd
+      ? meta.cwd
+      : agentId !== "_default"
+        ? `/workspace/${agentId}`
+        : "/workspace/downloads";
+  const focus = Boolean(meta.focus);
+  const profileOp = typeof meta.profile_op === "string" ? meta.profile_op : null;
+
+  return await withAgentLock(agentId, async () => {
+    if (profileOp === "purge") {
+      const existing = entries.get(agentId);
+      if (existing) await stopEntry(existing);
+      try {
+        fs.rmSync(profileDir, { recursive: true, force: true });
+      } catch (_) {}
+      if (focusedAgentId === agentId) {
+        focusedAgentId = entries.keys().next().value || null;
+        syncX11Stacking();
+      }
+      return {
+        earlyResponse: {
+          content: [
+            {
+              type: "text",
+              text: "### Result\nNo open tabs. Navigate to a URL to create one.",
+            },
+          ],
+        },
+      };
+    }
+
+    if (profileOp === "reset") {
+      const existing = entries.get(agentId);
+      if (existing) await stopEntry(existing);
+      try {
+        fs.rmSync(profileDir, { recursive: true, force: true });
+      } catch (_) {}
+    }
+
+    if (focus || !focusedAgentId) {
+      focusedAgentId = agentId;
+    }
+
+    let entry = entries.get(agentId);
+    if (entry && !isEntryAlive(entry)) {
+      await stopEntry(entry);
+      entry = null;
+    }
+
+    if (!entry) {
+      entry = await spawnAgentEntry(agentId, profileDir, cwd, config, clientInfo, pwDeps);
+    } else {
+      entry.lastUsed = Date.now();
+      entry.context._clientWorkspace = cwd;
+      if (focus) {
+        syncX11Stacking();
+      }
+    }
+
+    return { context: entry.context };
+  });
+}
+
+async function shutdownAll() {
+  const list = Array.from(entries.values());
+  for (const entry of list) {
+    await stopEntry(entry);
+  }
+}
+
+process.on("SIGTERM", () => {
+  void shutdownAll().finally(() => process.exit(0));
+});
+process.on("SIGINT", () => {
+  void shutdownAll().finally(() => process.exit(0));
+});
+
+module.exports = {
+  ensureHealthServer,
+  resolveCall,
+  shutdownAll,
+};

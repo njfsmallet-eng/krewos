@@ -1,0 +1,55 @@
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.sigil:focus-visible,
+.murmur__summary:focus-visible,
+.circles__link:focus-visible,
+.circles__field:focus-visible,
+.circles__create-trigger:focus-visible,
+.circles__create-item:focus-visible,
+.utterance__attachment-link:focus-visible,
+button:focus-visible,
+input:focus-visible,
+textarea:focus-visible {
+  outline: 2px solid var(--glow);
+  outline-offset: 3px;
+}
+
+/* No motion: sigils stay still; presence is announced via the live region. */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation: none;
+    transition: none;
+  }
+
+  /* The field orrery is driven by the script, which keeps turning at half pace under this
+   * setting (remote desktops often request reduced motion; a stopped orrery loses depth). */
+
+  [data-agent-state="tool"] .sigil__satellite,
+  [data-agent-state="awaiting_approval"] .sigil__satellite,
+  [data-agent-state="dreaming"] .sigil__mote {
+    opacity: 0.8;
+  }
+
+  .utterance__copy[data-copied] {
+    animation: mc-copied-hold 1.5s linear;
+  }
+}
+
+/* Pause infinite CSS keyframe animations while the window is unfocused or hidden. */
+html[data-window-blurred][data-window-blurred][data-window-blurred] *,
+html[data-window-blurred][data-window-blurred][data-window-blurred] *::before,
+html[data-window-blurred][data-window-blurred][data-window-blurred] *::after {
+  animation-play-state: paused;
+}

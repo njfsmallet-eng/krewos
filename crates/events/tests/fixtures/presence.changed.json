@@ -1,0 +1,7 @@
+{
+  "type": "presence.changed",
+  "agent_id": "nova",
+  "thread_id": "circle-1",
+  "presence": "tool",
+  "tool_name": "memory_write"
+}

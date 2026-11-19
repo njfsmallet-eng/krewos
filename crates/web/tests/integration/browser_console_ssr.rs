@@ -1,0 +1,298 @@
+use krewos_web::agents_model::AgentListItem;
+use krewos_web::bootstrap::{CosmosView, ShellBootstrap};
+use krewos_web::browser::{BrowserConsoleModel, UI_BROWSER_PATH, browser_console_html};
+use krewos_web::cosmos::cosmos_html;
+use krewos_web::meridian::BROWSER_PATH;
+use krewos_web::persona::Persona;
+use krewos_web::shell_progressive::SHELL_JS_MODULES;
+use krewos_web::styles::APP_CSS;
+
+fn sample_bootstrap(view: CosmosView) -> ShellBootstrap {
+    let agent = |id: &str, name: &str| AgentListItem {
+        id: id.into(),
+        name: name.into(),
+        title: "Navigator".into(),
+        description: "Guides the crew".into(),
+        persona: Persona::derived_from_seed(id),
+    };
+    ShellBootstrap {
+        view,
+        agents: vec![agent("helios", "Helios"), agent("nyx", "Nyx")],
+        ..Default::default()
+    }
+}
+
+#[test]
+fn cosmos_renders_browser_meridian_station_and_modal_dialog() {
+    let bootstrap = sample_bootstrap(CosmosView::Intimate("nyx".to_string()));
+    let html = cosmos_html(&bootstrap);
+
+    assert!(
+        html.contains("data-circles-browser"),
+        "Meridian must include the Browser station button"
+    );
+    assert!(
+        html.contains("data-browser-dialog") && html.contains("data-browser-fullscreen=\"false\""),
+        "main.cosmos must include the Browser modal dialog with fullscreen state initialized"
+    );
+    assert!(
+        html.contains("<span class=\"genesis__eyebrow\">Browser</span>")
+            && !html.contains("Browser ·"),
+        "Browser console eyebrow must be 'Browser' without agent suffix"
+    );
+    assert!(
+        html.contains(&format!("data-browser-ui-path=\"{UI_BROWSER_PATH}\"")),
+        "dialog must point to the /ui/browser fragment route"
+    );
+    assert!(
+        html.contains("data-browser-console") && html.contains("data-browser-agent=\"nyx\""),
+        "intimate view must pre-select the active agent in the Browser console"
+    );
+    assert!(
+        html.contains("data-browser-frame")
+            && html.contains(&format!("data-browser-src=\"{BROWSER_PATH}\""))
+            && html.contains("src=\"about:blank\"")
+            && html.contains("allow=\"clipboard-read; clipboard-write\""),
+        "browser iframe must lazy-load /browser/ on open and grant clipboard-read/clipboard-write permissions"
+    );
+    assert!(
+        APP_CSS.contains(".browser__header {\n  flex-wrap: nowrap;")
+            && APP_CSS.contains(".browser__close {\n  flex: 0 0 auto;\n  align-self: center;"),
+        "close button (×) must stay aligned in the header"
+    );
+    let console_rule = APP_CSS
+        .split(".browser__console {")
+        .nth(1)
+        .and_then(|tail| tail.split('}').next())
+        .expect(".browser__console rule");
+    assert!(
+        console_rule.contains("padding: 0;") && console_rule.contains("gap: 0;"),
+        "browser console must remove outer padding and gap so the viewport fills edge-to-edge: {console_rule}"
+    );
+    assert!(
+        APP_CSS.contains(".browser__dialog[data-browser-fullscreen=\"true\"]:modal"),
+        "browser dialog must support expanded fullscreen sizing like Terminal"
+    );
+}
+
+#[test]
+fn browser_console_renders_streamlined_header_expand_and_offline_fallback() {
+    let bootstrap = sample_bootstrap(CosmosView::Field);
+    let connected_model = BrowserConsoleModel {
+        selected_agent_id: "helios".to_string(),
+        connected: true,
+        tab_index: Some(0),
+        tab_title: "KrewOS Docs".to_string(),
+        tab_url: "https://example.com/docs".to_string(),
+        tab_crashed: false,
+        notice: None,
+    };
+
+    let html_connected = browser_console_html(&bootstrap, &connected_model);
+    assert!(
+        html_connected.contains("data-browser-connected=\"true\""),
+        "connected console must expose connected state"
+    );
+    assert!(
+        html_connected.contains("<span class=\"genesis__eyebrow\">Browser</span>")
+            && !html_connected.contains("Browser ·"),
+        "eyebrow must render 'Browser' without agent name suffix"
+    );
+    assert!(
+        html_connected.contains("data-browser-fullscreen-toggle")
+            && html_connected.contains("console-fs-btn")
+            && html_connected.contains("data-inscription=\"⤢ Expand\"")
+            && html_connected.contains("data-inscription=\"⤡ Restore\"")
+            && html_connected.contains("data-browser-reset-ask")
+            && html_connected.contains("data-browser-reset-confirm")
+            && html_connected.contains("data-browser-reset-keep")
+            && html_connected.contains("data-browser-reset-yes")
+            && html_connected
+                .contains("data-browser-reset-path=\"/api/agents/helios/browser/reset\"")
+            && !html_connected.contains("data-browser-popout")
+            && !html_connected.contains("data-browser-refresh")
+            && !html_connected.contains("browser__bar"),
+        "streamlined header must include Reset profile confirmation and Expand control next to close button without Pop-out or secondary bar"
+    );
+
+    let offline_model = BrowserConsoleModel {
+        selected_agent_id: "helios".to_string(),
+        connected: false,
+        tab_index: None,
+        tab_title: String::new(),
+        tab_url: String::new(),
+        tab_crashed: false,
+        notice: Some("Browser sidecar is offline.".to_string()),
+    };
+
+    let html_offline = browser_console_html(&bootstrap, &offline_model);
+    assert!(
+        html_offline.contains("data-browser-connected=\"false\""),
+        "offline console must record disconnected state"
+    );
+    assert!(
+        html_offline.contains("Browser sidecar is offline."),
+        "notice must be rendered when provided"
+    );
+    assert!(
+        html_offline.contains("data-browser-offline"),
+        "offline placeholder must be rendered inside the console"
+    );
+}
+
+#[test]
+fn browser_transitions_keep_panel_opaque_preserve_live_iframe_and_bridge_clipboard() {
+    let pending_rule = APP_CSS
+        .split(".browser__console[data-pending] {")
+        .nth(1)
+        .and_then(|tail| tail.split('}').next())
+        .expect("browser pending rule");
+    assert!(
+        !pending_rule.contains("opacity:"),
+        "browser pending state must never lower panel opacity: {pending_rule}"
+    );
+
+    let br_js = SHELL_JS_MODULES
+        .iter()
+        .find(|(name, _)| *name == "93_browser.js")
+        .map(|(_, src)| *src)
+        .expect("93_browser.js module");
+    assert!(
+        !br_js.contains("consoleEl.replaceWith(next)")
+            && br_js.contains("copyAttributes(next, consoleEl)")
+            && br_js.contains("replaceChildren(")
+            && br_js.contains("data-browser-fullscreen-toggle")
+            && br_js.contains("switchCosmosToAgent(preferredAgent)")
+            && br_js.contains("switchCosmosToAgent(nextAgent)"),
+        "93_browser.js must patch in place, wire fullscreen toggle, and switch the background Cosmos view on modal open and agent click"
+    );
+    let const_js = SHELL_JS_MODULES
+        .iter()
+        .find(|(name, _)| *name == "60_constellation.js")
+        .map(|(_, src)| *src)
+        .expect("60_constellation.js module");
+    assert!(
+        const_js.contains("function switchCosmosToAgent(")
+            && const_js.contains("[data-browser-dialog][open]")
+            && const_js.contains("[data-workspace-dialog][open]"),
+        "60_constellation.js must expose switchCosmosToAgent and preserve open Browser/Workspace/Terminal dialogs across morphCosmos"
+    );
+    assert!(
+        br_js.contains("krewos:browser-clipboard")
+            && br_js.contains("navigator.clipboard")
+            && !br_js.contains("readText"),
+        "93_browser.js must bridge clipboard sync via paste events and writeText without calling readText (which triggers Safari 'Coller' popups)"
+    );
+
+    let dockerfile = include_str!("../../../../Dockerfile");
+    assert!(
+        dockerfile.contains("gcr.io/distroless/cc-debian13")
+            && dockerfile.contains("import RFB from \"./core/rfb.js\"")
+            && !dockerfile.contains("vnc.html?autoconnect=true")
+            && dockerfile.contains("rfb.qualityLevel = 9;")
+            && dockerfile.contains("rfb.compressionLevel = 1;")
+            && dockerfile.contains("rfb.clipboardPasteFrom(")
+            && dockerfile.contains("krewos:browser-clipboard")
+            && dockerfile.contains("krewos:host-clipboard")
+            && !dockerfile.contains("readText")
+            && dockerfile.contains("GTK_THEME=Adwaita:dark")
+            && dockerfile.contains("fonts-noto-core")
+            && dockerfile.contains("fonts-dejavu-core")
+            && dockerfile.contains("/etc/fonts/local.conf")
+            && dockerfile.contains("sed -i 's/\\r$//'"),
+        "Distroless Dockerfile must configure max RFB quality, fontconfig antialiasing, dark GTK theme, and CRLF stripping"
+    );
+
+    let agent_pool = include_str!("../../../../deploy/browser/krewosAgentPool.js");
+    assert!(
+        agent_pool.contains("XMoveResizeWindow")
+            && agent_pool.contains("XDisplayWidth")
+            && agent_pool.contains("XDisplayHeight")
+            && agent_pool.contains("/usr/lib/x86_64-linux-gnu/libX11.so.6")
+            && agent_pool.contains("/usr/lib/aarch64-linux-gnu/libX11.so.6")
+            && !agent_pool.contains("\"--window-size=1920,1080\"")
+            && agent_pool.contains("--font-render-hinting=medium")
+            && agent_pool.contains("--remote-debugging-pipe")
+            && !agent_pool.contains("--remote-debugging-port")
+            && agent_pool.contains("--force-dark-mode")
+            && agent_pool.contains("--enable-features=WebUIDarkMode,WebContentsForceDark")
+            && agent_pool.contains("--blink-settings=forceDarkModeEnabled=true")
+            && agent_pool.contains("color_scheme: 2")
+            && agent_pool.contains("color_scheme2: 2")
+            && agent_pool.contains("mode: 0o2770")
+            && agent_pool.contains("fs.chmodSync(downloadDir, 0o2770)"),
+        "krewosAgentPool.js must use --remote-debugging-pipe (no TCP CDP port), multiarch X11 FFI, dynamic X11 window sizing, dark mode flags, and 0o2770 group-shared downloadDir permissions"
+    );
+
+    let patch_mcp = include_str!("../../../../deploy/browser/patch-playwright-mcp.js");
+    assert!(
+        patch_mcp.contains("PipeTransport2")
+            && patch_mcp.contains(
+                "this._connectOverCDPImpl(progress2, chromeTransport, closeAndWait, options, onClose)"
+            )
+            && patch_mcp.contains("x-krewos-mcp-token"),
+        "patch-playwright-mcp.js must wire PipeTransport2 with closeAndWait for pipe:// CDP and x-krewos-mcp-token authentication"
+    );
+
+    let supervisor = include_str!("../../../runtime/src/container_supervisor.rs");
+    assert!(
+        supervisor.contains("-FrameRate")
+            && supervisor.contains("-rfbunixpath")
+            && supervisor.contains("-rfbport")
+            && supervisor.contains("NOVNC_INDEX_HTML"),
+        "container_supervisor.rs must run Xtigervnc at 60 fps over a Unix domain socket with TCP port disabled (-rfbport -1)"
+    );
+}
+
+#[test]
+fn release_pipeline_and_dockerfile_avoid_multiarch_enospc() {
+    let dockerfile = include_str!("../../../../Dockerfile");
+    assert!(
+        !dockerfile.contains("cp -a /etc /usr /var")
+            && dockerfile
+                .contains("install -d -m 1775 -o root -g browser /workspace-stage/workspace")
+            && dockerfile.contains(
+                "install -d -m 0775 -o browser -g browser /workspace-stage/workspace/downloads"
+            )
+            && dockerfile.contains("COPY --from=rootfs-builder /etc /etc")
+            && dockerfile.contains("COPY --from=rootfs-builder /usr /usr")
+            && dockerfile.contains("COPY --from=rootfs-builder /var /var")
+            && dockerfile.contains("COPY --from=rootfs-builder /app /app")
+            && dockerfile.contains("COPY --from=rootfs-builder /workspace-stage/ /"),
+        "Dockerfile must copy sculpted directories directly into Distroless without duplicating ~1.2 GB per arch via cp -a into /rootfs"
+    );
+
+    let rootfs_stage = dockerfile
+        .split("AS rootfs-builder")
+        .nth(1)
+        .and_then(|rest| rest.split("AS runtime").next())
+        .unwrap_or("");
+    let apt_run_pos = rootfs_stage.find("apt-get install").unwrap_or(usize::MAX);
+    let purge_pos = rootfs_stage.find("dpkg --purge --force-all").unwrap_or(0);
+    let between_apt_and_purge = if apt_run_pos < purge_pos {
+        &rootfs_stage[apt_run_pos..purge_pos]
+    } else {
+        "RUN "
+    };
+    assert!(
+        apt_run_pos < purge_pos
+            && !between_apt_and_purge.contains("\nRUN ")
+            && !between_apt_and_purge.contains("\nCOPY "),
+        "rootfs-builder must purge build/python/apt packages inside the same RUN layer as apt-get install so multi-arch BuildKit layers do not bloat GHA disk"
+    );
+
+    let release_yml = include_str!("../../../../.github/workflows/release.yml");
+    let free_disk_pos = release_yml
+        .find("/usr/local/lib/android")
+        .unwrap_or(usize::MAX);
+    let build_push_pos = release_yml
+        .find("Build and push private krewos runtime image")
+        .unwrap_or(0);
+    assert!(
+        free_disk_pos < build_push_pos
+            && release_yml.contains("/usr/share/dotnet")
+            && release_yml.contains("/opt/ghc")
+            && release_yml.contains("/opt/hostedtoolcache/CodeQL"),
+        "release.yml must reclaim unused GitHub runner SDK disk space before multi-arch Buildx"
+    );
+}

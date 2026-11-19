@@ -1,0 +1,7 @@
+{
+  "type": "agent.status",
+  "state": "running",
+  "detail": "llm_call",
+  "agent_id": "nova",
+  "thread_id": "thread-1"
+}

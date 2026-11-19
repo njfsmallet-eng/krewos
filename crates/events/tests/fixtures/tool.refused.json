@@ -1,0 +1,7 @@
+{
+  "type": "tool.refused",
+  "call_id": "call-1",
+  "tool_name": "web_search",
+  "reason": "missing_decision",
+  "rule_id": "gateway.fail_closed"
+}

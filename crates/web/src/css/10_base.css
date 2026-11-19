@@ -1,0 +1,65 @@
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+*::-webkit-scrollbar {
+  display: none;
+}
+
+html,
+body {
+  margin: 0;
+  min-height: 100%;
+  background: radial-gradient(ellipse at 50% 40%, var(--void-2), var(--void) 70%) fixed;
+  color: var(--ink);
+  font: 15px/1.5 var(--font);
+}
+
+a {
+  color: inherit;
+}
+
+button,
+input,
+textarea {
+  font: inherit;
+  color: inherit;
+}
+
+button {
+  cursor: pointer;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-pill);
+  background: var(--glow-soft);
+  padding: 0.45rem 1.1rem;
+  transition: background 160ms var(--ease-out), border-color 160ms var(--ease-out);
+}
+
+button:hover {
+  border-color: var(--glow);
+}
+
+input[type="text"],
+textarea {
+  width: 100%;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--panel);
+  padding: 0.55rem 0.8rem;
+}
+
+.notice {
+  margin: 0.75rem auto;
+  width: fit-content;
+  max-width: 40rem;
+  padding: 0.6rem 1rem;
+  border: 1px solid var(--danger);
+  border-radius: var(--radius);
+  color: var(--danger);
+  background: var(--panel);
+  text-align: center;
+}

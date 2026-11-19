@@ -1,0 +1,7 @@
+{
+  "type": "agent.status",
+  "state": "idle",
+  "detail": "turn_done",
+  "agent_id": "nova",
+  "thread_id": "thread-1"
+}

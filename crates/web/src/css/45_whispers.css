@@ -1,0 +1,201 @@
+/* Whispers: private messages between agents of the circle, woven into the stream as murmurs.
+ * Folded, a murmur is a quiet station where the thread of light runs dotted: the arc glyph, one
+ * bead per participant, and the count. Opened, each whisper shows its arc from the sender's bead
+ * to the recipient's, in their sigil hues, and the words appear plain. */
+.murmur {
+  position: relative;
+  align-self: stretch;
+  padding: 0 0 0 calc(var(--thread-x) * 2 + 0.75rem);
+}
+
+/* The thread keeps running through the murmur, dotted: words passed aside, not said aloud. */
+.murmur::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: calc(-1 * var(--stream-gap));
+  left: var(--thread-x);
+  width: 0;
+  translate: -50% 0;
+  border-left: 1px dashed var(--line);
+  pointer-events: none;
+}
+
+.murmur:first-child::before {
+  top: 0.6rem;
+}
+
+.murmur:last-child::before {
+  bottom: 0;
+}
+
+.murmur__summary {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-width: 0;
+  width: fit-content;
+  max-width: 100%;
+  margin-left: calc(-1 * (var(--thread-x) * 2 + 0.75rem));
+  padding: 0.05rem 0.6rem 0.05rem 0;
+  border-radius: var(--radius-pill);
+  color: var(--ink-dim);
+  font-size: 0.75rem;
+  cursor: pointer;
+  list-style: none;
+  opacity: 0.72;
+  transition:
+    color 240ms var(--ease-out),
+    opacity 240ms var(--ease-out);
+}
+
+.murmur__summary::-webkit-details-marker {
+  display: none;
+}
+
+.murmur__summary:hover,
+.murmur[open] > .murmur__summary {
+  color: var(--ink);
+  opacity: 1;
+}
+
+/* The glyph sits on the thread, where an utterance would hang its bead. */
+.murmur__summary > .meridian__glyph-slot,
+.whisper-note__head > .meridian__glyph-slot {
+  flex-shrink: 0;
+  width: 1.1rem;
+  height: 1.1rem;
+  background: none;
+}
+
+.murmur__summary > .meridian__glyph-slot {
+  margin-left: calc(var(--thread-x) - 0.55rem);
+  border-radius: 50%;
+  background: var(--void);
+}
+
+.murmur__beads {
+  display: inline-flex;
+  align-items: center;
+}
+
+.murmur__bead {
+  width: 0.45rem;
+  height: 0.45rem;
+  border-radius: 50%;
+  background: hsl(var(--hue, 200) 70% 64%);
+  box-shadow: 0 0 0 1.5px var(--void);
+}
+
+.murmur__bead + .murmur__bead {
+  margin-left: -0.12rem;
+}
+
+.murmur__label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  letter-spacing: 0.03em;
+}
+
+.murmur__summary time,
+.whisper-note__head time {
+  font-size: 0.7rem;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.6;
+  white-space: nowrap;
+}
+
+.murmur__notes {
+  display: grid;
+  gap: 0.35rem;
+  margin: 0.35rem 0 0.15rem;
+  padding: 0;
+  list-style: none;
+  animation: mc-utterance-in 350ms var(--ease-out) both;
+}
+
+.whisper-note__head {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-width: 0;
+  margin: 0;
+  color: var(--ink-dim);
+  font-size: 0.75rem;
+}
+
+.whisper-note__head time {
+  margin-left: auto;
+}
+
+.whisper-arc__path {
+  stroke-width: 1;
+  stroke-dasharray: 2 2;
+  opacity: 0.45;
+}
+
+.whisper-arc__from {
+  fill: hsl(var(--from-hue, 200) 70% 64%);
+  stroke: var(--void);
+  stroke-width: 0.6;
+}
+
+.whisper-arc__to {
+  fill: hsl(var(--to-hue, 200) 70% 64%);
+  stroke: var(--void);
+  stroke-width: 0.6;
+}
+
+/* Pointed at or opened, the whisper travels along its arc from sender to recipient. */
+.murmur__summary:hover .whisper-arc__path,
+.murmur[open] .whisper-arc__path {
+  opacity: 1;
+  animation: mc-whisper-flow 1.4s linear infinite;
+}
+
+@keyframes mc-whisper-flow {
+  to {
+    stroke-dashoffset: -8;
+  }
+}
+
+.whisper-note__names {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.whisper-note__names > .inscription:first-child {
+  color: hsl(var(--from-hue, 200) 70% var(--hue-ink-l));
+}
+
+.whisper-note__names > .inscription:last-child {
+  color: hsl(var(--to-hue, 200) 70% var(--hue-ink-l));
+}
+
+.whisper-note__arrow {
+  opacity: 0.45;
+}
+
+/* The words themselves: plain, hung under the arc on a thread fading from sender to recipient. */
+.whisper-note__body {
+  margin: 0.15rem 0 0 0.55rem;
+  padding: 0.25rem 0.75rem 0.25rem 1.1rem;
+  border-left: 1px solid;
+  border-image: linear-gradient(
+      to bottom,
+      hsl(var(--from-hue, 200) 70% 64%),
+      hsl(var(--to-hue, 200) 70% 64%)
+    )
+    1;
+  color: var(--ink);
+  font-size: 0.85rem;
+  font-style: italic;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}

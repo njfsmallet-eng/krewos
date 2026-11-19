@@ -1,0 +1,12 @@
+# Build context: Cargo.toml, Cargo.lock, crates/, LICENSE and NOTICE are copied (see Dockerfile).
+target/
+data/
+.git/
+.github/
+.claude/
+.agents/
+.env
+.env.*
+!.env.example
+*.db
+*.log

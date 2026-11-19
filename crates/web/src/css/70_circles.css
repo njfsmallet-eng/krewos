@@ -1,0 +1,1434 @@
+/* The meridian: a thread of starlight; every station is a glyph strung on it with its inscription.
+ * Pole star (Cosmos), one orbit per circle, the nova that splits into creation choices, and the
+ * eclipse anchored at the foot of the thread. */
+.circles {
+  --meridian-x: 1.35rem;
+  --glyph-size: 2.1rem;
+  --meridian-gap: 0.25rem;
+  --circle-row-step: calc(var(--glyph-size) + 0.7rem + var(--meridian-gap));
+  --meridian-rest-width: var(--mc-hub-width, 14rem);
+  --meridian-expand-width: min(24rem, calc(100vw - 2.5rem));
+  --meridian-card-width: min(16rem, calc(100vw - 2.5rem));
+  box-sizing: border-box;
+  position: relative;
+  z-index: 10;
+  display: flex;
+  flex-direction: column;
+  gap: var(--meridian-gap);
+  width: 100%;
+  max-width: var(--meridian-rest-width);
+  min-width: 0;
+  height: calc(100dvh - 2.5rem);
+  max-height: calc(100dvh - 2.5rem);
+  min-height: calc(100dvh - 2.5rem);
+  padding-block: 0.25rem 0.75rem;
+  overflow: visible;
+}
+
+.circles::before {
+  content: "";
+  position: absolute;
+  top: 0.5rem;
+  bottom: 0.5rem;
+  left: var(--meridian-x);
+  width: 1px;
+  translate: -50% 0;
+  background: linear-gradient(
+    to bottom,
+    transparent,
+    rgb(232 235 247 / 0.36) 7%,
+    rgb(232 235 247 / 0.14) 55%,
+    rgb(232 235 247 / 0.24) 93%,
+    transparent
+  );
+  opacity: 0.85;
+  pointer-events: none;
+}
+
+.circles__bar {
+  flex: 0 0 auto;
+  display: flex;
+  min-width: 0;
+  margin-bottom: 0;
+}
+
+.meridian__station {
+  --station-max-width: var(--meridian-rest-width);
+  --station-pad-end: 0.75rem;
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  width: fit-content;
+  max-width: 100%;
+  min-width: 0;
+  padding: 0.35rem var(--station-pad-end) 0.35rem calc(var(--meridian-x) - var(--glyph-size) / 2);
+  border-radius: var(--radius-pill);
+  color: var(--ink-dim);
+  font-size: 0.85rem;
+  text-decoration: none;
+  transition:
+    color 240ms var(--ease-out),
+    background-color 240ms var(--ease-out),
+    box-shadow 240ms var(--ease-out);
+}
+
+.meridian__station:not(.circles__rename-form):hover,
+.meridian__station:not(.circles__rename-form):focus-visible,
+.meridian__station:not(.circles__rename-form)[data-meridian-hover],
+.circles__row:is(:hover, :focus-within, [data-meridian-hover]) > a.meridian__station {
+  z-index: 1;
+  color: var(--ink);
+  background: rgb(7 8 12 / 0.86);
+  box-shadow:
+    0 0 0 1px rgb(255 255 255 / 0.1),
+    0 10px 28px -8px rgb(0 0 0 / 0.8);
+  backdrop-filter: blur(12px);
+}
+
+.meridian__station:not(.circles__rename-form):focus-visible {
+  z-index: 2;
+  outline: 2px solid var(--glow);
+  outline-offset: -1px;
+}
+
+.meridian__station[aria-current="page"],
+.meridian__station[data-tool-open],
+.cosmos:has(.circle-form:is([open], :target), [data-genesis-dialog]:modal) .circles__create-trigger,
+.circles__row:has([data-circle-rename-form]:not([hidden])) > a.meridian__station {
+  color: var(--ink);
+  background: rgb(10 12 18 / 0.78);
+  box-shadow:
+    0 0 0 1px rgb(255 255 255 / 0.16),
+    inset 0 1px 0 0 rgb(255 255 255 / 0.06);
+  backdrop-filter: blur(10px);
+}
+
+/* The meridian always reads in plain Sora so every station is immediately legible and sized
+ * to its true Sora metrics. */
+.circles .inscription__plain {
+  opacity: 1;
+  clip-path: none;
+  transition: none;
+}
+
+.circles .inscription::before {
+  display: none;
+  opacity: 0;
+}
+
+.meridian__glyph-slot {
+  flex: 0 0 auto;
+  display: block;
+  width: var(--glyph-size);
+  height: var(--glyph-size);
+  line-height: 0;
+  /* The glyph sits on the thread like a bead: pure obsidian behind it cuts the line without
+   * painting a navy disc over the dark-forest sky. */
+  border-radius: 50%;
+  background: radial-gradient(circle, rgb(4 5 9 / 0.92) 44%, transparent 72%);
+}
+
+.meridian__glyph {
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+  fill: none;
+  stroke: currentColor;
+  transition: scale 320ms var(--ease-out), rotate 420ms var(--ease-out),
+    filter 320ms var(--ease-out), color 320ms var(--ease-out);
+}
+
+.meridian__station:hover .meridian__glyph,
+.meridian__station:focus-visible .meridian__glyph,
+.meridian__station[data-meridian-hover] .meridian__glyph,
+.circles__row:is(:hover, :focus-within, [data-meridian-hover]) > a.meridian__station .meridian__glyph {
+  scale: 1.14;
+}
+
+.meridian__station[aria-current="page"] .meridian__glyph,
+.meridian__station[data-tool-open] .meridian__glyph,
+.cosmos:has(.circle-form:is([open], :target), [data-genesis-dialog]:modal) .circles__create-trigger .meridian__glyph,
+.circles__row:has([data-circle-rename-form]:not([hidden])) > a.meridian__station .meridian__glyph {
+  color: var(--ink);
+  filter: drop-shadow(0 0 6px rgb(232 235 247 / 0.55));
+}
+
+.glyph__ray {
+  fill: currentColor;
+  stroke: none;
+}
+
+.glyph__ray--short {
+  opacity: 0.55;
+}
+
+.glyph__halo {
+  stroke-width: 0.8;
+  opacity: 0.45;
+}
+
+.glyph__core {
+  fill: currentColor;
+  stroke: none;
+}
+
+.meridian__glyph--nova .glyph__halo {
+  stroke-dasharray: 1.5 2.5;
+}
+
+/* Orbits: a tilted path in starlight silver, one moon per member in that agent's sigil hue. */
+.orbit__path {
+  stroke-width: 1.1;
+  opacity: 0.6;
+}
+
+.orbit__core {
+  fill: currentColor;
+  stroke: none;
+  opacity: 0.55;
+}
+
+.orbit__moon {
+  fill: hsl(var(--sigil-hue, 200) 72% 65%);
+  stroke: var(--void);
+  stroke-width: 0.6;
+}
+
+.circles__link[aria-current="page"] .orbit__path {
+  opacity: 1;
+  stroke-dasharray: 2 2.5;
+  animation: mc-orbit-flow 5s linear infinite;
+}
+
+@keyframes mc-orbit-flow {
+  to {
+    stroke-dashoffset: -27;
+  }
+}
+
+.circles__rows {
+  flex: 0 1 auto;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: start;
+  gap: 0;
+  margin: calc(var(--meridian-gap) / -2) 0;
+  padding: 0;
+  list-style: none;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  scroll-snap-type: y mandatory;
+  scrollbar-width: none;
+}
+
+.circles__rows::-webkit-scrollbar {
+  display: none;
+}
+
+.circles__rows:empty {
+  display: none;
+}
+
+.circles__row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  padding-block: calc(var(--meridian-gap) / 2);
+  scroll-snap-align: start;
+}
+
+.circles__link {
+  flex: 1 1 auto;
+  width: 100%;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Long circle labels dissolve softly before the pill cap (or edit icon) in every state
+ * — at rest, hovered/focused, and when the circle is active — instead of cutting off with "...". */
+.circles__link .inscription__plain {
+  --label-max-width: calc(
+    var(--station-max-width) - var(--meridian-x) - var(--glyph-size) / 2 - 0.75rem -
+      var(--station-pad-end, 0.75rem)
+  );
+  text-overflow: clip;
+  mask-image: linear-gradient(
+    to right,
+    #000 calc(var(--label-max-width) - 1.6rem),
+    transparent var(--label-max-width)
+  );
+}
+
+.circles__row:hover > .circles__link,
+.circles__row:focus-within > .circles__link,
+.circles__row[data-meridian-hover] > .circles__link {
+  --station-pad-end: 2.15rem;
+  padding-right: 2.15rem;
+}
+
+[data-scripted] .circles__link[draggable="true"] {
+  cursor: grab;
+}
+
+.circles__row[data-dragging] {
+  opacity: 0.4;
+}
+
+.circles__row[data-dragging] .circles__link {
+  cursor: grabbing;
+}
+
+.circles__row[data-circle-drop]::after {
+  content: "";
+  position: absolute;
+  inset-inline: 0.4rem;
+  height: 2px;
+  background: var(--ink);
+  pointer-events: none;
+}
+
+.circles__row[data-circle-drop="before"]::after {
+  top: -2px;
+}
+
+.circles__row[data-circle-drop="after"]::after {
+  bottom: -2px;
+}
+
+/* A meridian station is a flex row: it must still honour `hidden` while the other one shows. */
+.circles__link[hidden],
+.circles__rename-form[hidden] {
+  display: none;
+}
+
+/* Editing a circle in place: an obsidian glass card anchored to the meridian (~16rem), keeping
+ * the 3D cosmos clickable and never overlapping the conversation lane. */
+.circles__rename-form {
+  box-sizing: border-box;
+  flex: 0 0 auto;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 0.55rem;
+  width: var(--meridian-card-width);
+  max-width: var(--meridian-card-width);
+  padding: 0.65rem 0.85rem 0.85rem calc(var(--meridian-x) - var(--glyph-size) / 2);
+  border-radius: var(--radius);
+  background: rgb(8 10 18 / 0.76);
+  box-shadow: 0 20px 48px -12px rgb(0 0 0 / 0.72);
+  backdrop-filter: blur(18px);
+  color: var(--ink);
+  animation: mc-nova-split 360ms var(--ease-out) both;
+}
+
+.circles__rename-head {
+  box-sizing: border-box;
+  display: flex;
+  align-items: flex-start;
+  gap: 0.75rem;
+  width: 100%;
+  min-width: 0;
+  padding-right: 1.85rem;
+}
+
+.circles__rename-drawer.circle-form__form {
+  position: static;
+  width: 100%;
+  max-width: 100%;
+  max-height: none;
+  margin: 0.15rem 0 0;
+  padding: 0.35rem 0 0;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  box-shadow: none;
+  backdrop-filter: none;
+  overflow: visible;
+  animation: none;
+}
+
+.circles__rename-form .meridian__glyph {
+  color: var(--ink);
+  filter: drop-shadow(0 0 6px rgb(232 235 247 / 0.55));
+}
+
+.circles__rename-field {
+  display: grid;
+  flex: 1 1 auto;
+  gap: 0.28rem;
+  min-width: 0;
+  padding-top: 0;
+}
+
+.circles__rename-form .circles__rename-input {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  padding: 0.34rem 0.15rem;
+  border: 0;
+  border-bottom: 1px solid rgb(232 235 247 / 0.18);
+  border-radius: 0;
+  background: transparent;
+  color: var(--ink);
+  font-family: var(--font);
+  font-size: 0.84rem;
+  outline: none;
+  transition:
+    border-color 200ms var(--ease-out),
+    background-color 200ms var(--ease-out),
+    box-shadow 200ms var(--ease-out);
+}
+
+.circles__rename-form .circles__rename-input:focus,
+.circles__rename-form .circles__rename-input:focus-visible {
+  outline: none;
+  border-bottom-color: rgb(232 235 247 / 0.78);
+  background: transparent;
+  box-shadow: 0 6px 14px -8px rgb(232 235 247 / 0.28);
+}
+
+.circles__rename-input::placeholder {
+  color: var(--ink-dim);
+  opacity: 0.62;
+}
+
+.circles__rename-hint {
+  margin: 0;
+  font-size: 0.65rem;
+  letter-spacing: 0.03em;
+  color: var(--ink-dim);
+  opacity: 0.8;
+}
+
+/* Saving: the orbit's path flows while the server answers. */
+.circles__row[aria-busy="true"] .orbit__path,
+.circles__rename-form[aria-busy="true"] .orbit__path {
+  opacity: 1;
+  stroke-dasharray: 2 2.5;
+  animation: mc-orbit-flow 1.2s linear infinite;
+}
+
+/* Refused: the input frame reddens and shivers; what was typed stays. */
+.circles__rename-form .circles__rename-input[aria-invalid="true"] {
+  border-bottom-color: hsl(0 75% 62%);
+  box-shadow: 0 6px 14px -8px hsl(0 75% 62% / 0.38);
+  animation: mc-shiver 360ms var(--ease-out);
+}
+
+.circles__rename-form[aria-invalid="true"] .circle-form__hint {
+  color: hsl(0 75% 66%);
+  animation: mc-shiver 360ms var(--ease-out);
+}
+
+@keyframes mc-shiver {
+  25% {
+    translate: -3px 0;
+  }
+
+  50% {
+    translate: 3px 0;
+  }
+
+  75% {
+    translate: -2px 0;
+  }
+}
+
+/* Edit trigger icon ("✎"): overlaid at the right end of the hovered pill so it steals zero width
+ * from circle labels at rest. */
+.circles__icon {
+  position: absolute;
+  right: 0.4rem;
+  top: 50%;
+  translate: 0 -50%;
+  z-index: 2;
+  display: grid;
+  place-items: center;
+  width: 1.5rem;
+  height: 1.5rem;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: none;
+  color: var(--ink-dim);
+  font-size: 0.75rem;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 160ms var(--ease-out), color 160ms var(--ease-out);
+}
+
+.circles__icon[hidden] {
+  display: none;
+}
+
+.circles__row:hover .circles__icon,
+.circles__row:focus-within .circles__icon,
+.circles__row[data-meridian-hover] .circles__icon,
+.circles__icon:focus-visible {
+  opacity: 0.85;
+  pointer-events: auto;
+}
+
+.circles__icon:hover,
+.circles__icon:focus-visible,
+.circles__icon[data-meridian-hover] {
+  color: var(--ink);
+  border-color: transparent;
+}
+
+/* Two-step circle dissolution inside the edit card (matching agent farewell). */
+.circles__fade {
+  display: grid;
+  justify-items: center;
+  gap: 0.4rem;
+  width: 100%;
+  margin-top: 0.35rem;
+  padding-top: 0.55rem;
+  border-top: 1px solid var(--line);
+}
+
+.circles__fade-ask {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  padding: 0.2rem 0.65rem 0.2rem 0.25rem;
+  border: 0;
+  background: none;
+  color: var(--ink-dim);
+  font-size: 0.76rem;
+  opacity: 0.8;
+  cursor: pointer;
+  transition: color 240ms var(--ease-out), opacity 240ms var(--ease-out);
+}
+
+.circles__fade-ask[hidden] {
+  display: none;
+}
+
+.circles__fade-ask .meridian__glyph-slot {
+  width: 1.45rem;
+  height: 1.45rem;
+  background: none;
+}
+
+.circles__fade-ask:hover,
+.circles__fade-ask:focus-visible {
+  opacity: 1;
+  color: hsl(0 75% 66%);
+}
+
+.circles__fade-confirm {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  margin: 0;
+  color: var(--ink);
+  font-size: 0.78rem;
+}
+
+.circles__fade-confirm[hidden] {
+  display: none;
+}
+
+.circles__fade-yes,
+.circles__fade-keep {
+  padding: 0.22rem 0.75rem;
+  border-radius: var(--radius-pill);
+  background: none;
+  font-size: 0.75rem;
+  cursor: pointer;
+}
+
+.circles__fade-yes {
+  border: 1px solid hsl(0 75% 62%);
+  color: hsl(0 75% 66%);
+}
+
+.circles__fade-yes:hover,
+.circles__fade-yes:focus-visible {
+  background: hsl(0 75% 62% / 0.15);
+}
+
+.circles__fade-keep {
+  border: 1px solid rgb(232 235 247 / 0.38);
+  color: var(--ink);
+}
+
+/* The nova sits below the circles; opened, it splits into two stars (agent, circle). */
+.circles__create {
+  flex: 0 0 auto;
+  margin-top: 0;
+}
+
+.circle-form {
+  position: absolute;
+  width: 0;
+  height: 0;
+  min-height: 0;
+  margin: 0;
+  overflow: visible;
+}
+
+.circle-form:not([open]):not(:target) {
+  display: none;
+}
+
+.circles__create-trigger {
+  width: fit-content;
+  cursor: pointer;
+  list-style: none;
+}
+
+.circles__create-trigger::-webkit-details-marker {
+  display: none;
+}
+
+.circles__create[open] .circles__create-trigger {
+  color: var(--ink);
+}
+
+.circles__create[open] .circles__create-trigger .meridian__glyph {
+  filter: drop-shadow(0 0 6px rgb(232 235 247 / 0.55));
+}
+
+/* Opened, the flare collapses as its halo bursts outward. */
+.meridian__glyph--nova .glyph__ray,
+.meridian__glyph--nova .glyph__halo {
+  transform-origin: center;
+  transform-box: fill-box;
+  transition: scale 420ms var(--ease-out), opacity 420ms var(--ease-out);
+}
+
+.circles__create[open] .meridian__glyph--nova .glyph__ray {
+  scale: 0.45;
+}
+
+.circles__create[open] .meridian__glyph--nova .glyph__halo {
+  scale: 1.3;
+  opacity: 0.9;
+  stroke-dasharray: none;
+}
+
+.circles__create-menu {
+  display: grid;
+  gap: var(--meridian-gap);
+  margin: var(--meridian-gap) 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.circles__create-menu li {
+  animation: mc-nova-split 460ms var(--ease-out) both;
+}
+
+.circles__create-menu li + li {
+  animation-delay: 90ms;
+}
+
+@keyframes mc-nova-split {
+  from {
+    opacity: 0;
+    translate: 0 -0.9rem;
+    scale: 0.6;
+  }
+  to {
+    opacity: 1;
+    translate: 0 0;
+    scale: 1;
+  }
+}
+
+/* The "New circle" station is the entry point: it still forces this details open natively
+ * (anchor targets its id), so the summary can stay hidden. */
+.circle-form__summary {
+  display: none;
+}
+
+/* The ritual: a floating obsidian veil anchored to the meridian. Picking a sigil lights it and
+ * raises its moon on the seed orbit; the seed glyph then forms the circle. */
+.circle-form__form {
+  box-sizing: border-box;
+  position: relative;
+  display: grid;
+  justify-items: center;
+  gap: 0.65rem;
+  width: var(--meridian-card-width);
+  max-width: var(--meridian-card-width);
+  max-height: calc(100dvh - 19rem);
+  margin: 0.45rem 0 0 calc(var(--meridian-x) - var(--glyph-size) / 2);
+  padding: 0.85rem 0.85rem 0.9rem;
+  border: 0;
+  border-radius: var(--radius);
+  background: rgb(8 10 18 / 0.76);
+  box-shadow:
+    inset 0 1px 0 0 rgb(255 255 255 / 0.08),
+    0 20px 48px -12px rgb(0 0 0 / 0.72);
+  backdrop-filter: blur(18px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: none;
+  animation: mc-nova-split 460ms var(--ease-out) both;
+}
+
+.circle-form__form::-webkit-scrollbar {
+  display: none;
+}
+
+/* The cross folds the ritual away (the script reveals it; Escape does the same). */
+.circle-form__close {
+  position: absolute;
+  top: 0.5rem;
+  right: 0.5rem;
+  display: grid;
+  place-items: center;
+  width: 1.55rem;
+  height: 1.55rem;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--ink-dim);
+  font-size: 0.78rem;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.circle-form__close[hidden] {
+  display: none;
+}
+
+.circle-form__close:hover,
+.circle-form__close:focus-visible {
+  color: var(--ink);
+  background: rgb(255 255 255 / 0.05);
+  border-color: rgb(255 255 255 / 0.2);
+}
+
+/* Every agent's moon waits, unseen, at its place on the meridian header orbit. */
+[data-circle-seed] .orbit__moon {
+  opacity: 0;
+  scale: 0;
+  transform-box: fill-box;
+  transform-origin: center;
+  transition: opacity 360ms var(--ease-out), scale 360ms var(--ease-out);
+}
+
+[data-circle-seed] .orbit__moon[data-chosen] {
+  opacity: 1;
+  scale: 1;
+}
+
+.circle-form__hint {
+  margin: 0;
+  font-size: 0.72rem;
+  color: var(--ink-dim);
+  text-align: center;
+}
+
+.circle-form__members {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.5rem 0.35rem;
+  width: 100%;
+  max-height: min(12.5rem, 30dvh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  margin: 0;
+  padding: 0.15rem 0;
+  border: 0;
+  list-style: none;
+}
+
+.circle-form__member {
+  display: grid;
+  justify-items: center;
+  gap: 0.25rem;
+  min-width: 0;
+  padding: 0.3rem 0.2rem;
+  border-radius: var(--radius-sm);
+  color: var(--ink-dim);
+  font-size: 0.72rem;
+  cursor: pointer;
+  transition: color 240ms var(--ease-out), background-color 240ms var(--ease-out),
+    box-shadow 240ms var(--ease-out);
+}
+
+.circle-form__member:hover {
+  background: rgb(255 255 255 / 0.04);
+}
+
+.circle-form__sigil {
+  display: block;
+  line-height: 0;
+  opacity: 0.48;
+  filter: brightness(1.18) saturate(0.95);
+  transition: opacity 320ms var(--ease-out), filter 320ms var(--ease-out),
+    scale 320ms var(--ease-out);
+}
+
+.circle-form__sigil .sigil__shade {
+  opacity: 0.26;
+}
+
+.circle-form__sigil .sigil__svg {
+  width: 2.8rem;
+  height: 2.8rem;
+}
+
+.circle-form__member:hover .circle-form__sigil {
+  opacity: 0.8;
+}
+
+/* Chosen: the sigil wakes in full colour, haloed in its own hue. */
+.circle-form__member:has(input:checked) {
+  color: var(--ink);
+  background: rgb(255 255 255 / 0.07);
+  box-shadow: inset 0 0 0 1px hsl(var(--sigil-hue, 200) 70% 62% / 0.42);
+}
+
+.circle-form__member:has(input[data-sun-member]) {
+  cursor: default;
+}
+
+.circle-form__member:has(input:checked) .circle-form__sigil {
+  opacity: 1;
+  filter: brightness(1.12) saturate(1.06) drop-shadow(0 0 7px hsl(var(--sigil-hue, 200) 75% 62%));
+  scale: 1.08;
+}
+
+.circle-form__member:has(input:focus-visible) {
+  outline: 2px solid var(--ink);
+  outline-offset: 2px;
+}
+
+.circle-form__submit {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  margin-top: 0.2rem;
+  padding: 0.25rem 0.75rem 0.25rem 0.3rem;
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: none;
+  color: var(--ink-dim);
+  font-size: 0.82rem;
+  cursor: pointer;
+  transition: color 240ms var(--ease-out), background-color 240ms var(--ease-out);
+}
+
+.circle-form__submit .meridian__glyph-slot {
+  width: 1.9rem;
+  height: 1.9rem;
+  background: none;
+}
+
+.circle-form__submit:hover,
+.circle-form__submit:focus-visible {
+  color: var(--ink);
+}
+
+.circle-form__submit:hover .meridian__glyph,
+.circle-form__submit:focus-visible .meridian__glyph {
+  scale: 1.14;
+  filter: drop-shadow(0 0 6px rgb(232 235 247 / 0.55));
+}
+
+/* Two picked agents make a circle: the seed glyph kindles, ready to form it. */
+.circle-form__form:has(li:has(input:checked) ~ li:has(input:checked)) .circle-form__submit,
+.circle-form__form:has(.circle-form__member:has(input:checked) ~ .circle-form__member:has(input:checked)) .circle-form__submit {
+  color: var(--ink);
+}
+
+.circle-form__form:has(li:has(input:checked) ~ li:has(input:checked)) .circle-form__submit .meridian__glyph,
+.circle-form__form:has(.circle-form__member:has(input:checked) ~ .circle-form__member:has(input:checked)) .circle-form__submit .meridian__glyph {
+  filter: drop-shadow(0 0 6px rgb(232 235 247 / 0.55));
+}
+
+/* ---- Panoramic Two-Column Obsidian Glass Console for Circle Creation & Reshape ---- */
+
+.circle-form__dialog {
+  --sigil-hue: 40;
+}
+
+.circle-form:is([open], :target) .circle-form__dialog,
+.circles__row:has([data-circle-rename-form]:not([hidden])) .circle-form__dialog {
+  position: fixed;
+  inset: 0;
+  width: var(--mc-panel-width);
+  height: var(--mc-panel-height);
+  max-width: var(--mc-panel-width);
+  max-height: var(--mc-panel-height);
+  margin: var(--mc-panel-top) auto auto;
+  overflow: hidden;
+  z-index: 20;
+}
+
+.circle-form__dialog--edit:has([data-circle-rename-form][hidden]) {
+  display: none;
+}
+
+.cosmos[data-cosmos]:has(.circle-form:is([open], :target), [data-circle-rename-form]:not([hidden])) :is(.stream, .souffle, .constellation) {
+  opacity: 0;
+  visibility: hidden;
+  animation: none;
+  pointer-events: none;
+  transition:
+    opacity 240ms var(--ease-out),
+    visibility 240ms var(--ease-out);
+}
+
+.circle-form__dialog .circles__rename-form:not([hidden]) {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  justify-items: stretch;
+  gap: 0;
+  width: 100%;
+  max-width: none;
+  height: 100%;
+  max-height: none;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  box-shadow: none;
+  backdrop-filter: none;
+  overflow: hidden;
+  animation: none;
+}
+
+.circle-form__dialog .genesis__console.circle-form__form {
+  position: relative;
+  flex: 1 1 0%;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  justify-items: stretch;
+  gap: 0.55rem;
+  width: 100%;
+  max-width: none;
+  height: 100%;
+  max-height: none;
+  min-height: 0;
+  margin: 0;
+  padding: 0.5rem 0.85rem 0.85rem;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background:
+    linear-gradient(
+      180deg,
+      hsl(var(--sigil-hue, 200) 78% 60% / 0.1) 0%,
+      hsl(var(--sigil-hue, 200) 72% 52% / 0.02) 4.5rem,
+      transparent 9rem
+    ),
+    linear-gradient(180deg, rgb(9 11 18 / 0.74), rgb(5 6 11 / 0.8));
+  box-shadow: 0 28px 72px -16px rgb(0 0 0 / 0.68);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  overflow: hidden;
+  animation: none;
+}
+
+.circle-form__dialog .circle-form__close {
+  position: static;
+  width: 1.9rem;
+  height: 1.9rem;
+}
+
+.circle-form__count::after {
+  content: attr(data-circle-count);
+}
+
+.circle-form__identity-body,
+.circle-form__roster-body {
+  gap: 0.72rem;
+  padding: 0.55rem 0.2rem 0.25rem;
+  overflow-y: auto;
+  scrollbar-width: thin;
+}
+
+.circle-form__orbit-dial {
+  display: flex;
+  align-items: center;
+  gap: 0.9rem;
+  padding: 0.65rem 0.8rem;
+  border-radius: var(--radius-sm);
+  border: 1px solid rgb(232 235 247 / 0.1);
+  background: linear-gradient(135deg, rgb(14 17 28 / 0.72), rgb(8 10 18 / 0.54));
+}
+
+.circle-form__orbit-glyph {
+  width: 3.1rem;
+  height: 3.1rem;
+  background: radial-gradient(circle, hsl(40 85% 62% / 0.16) 0%, rgb(4 5 9 / 0.92) 55%, transparent 76%);
+}
+
+.circle-form__name-field {
+  flex: 1 1 auto;
+}
+
+.circle-form__dialog .circles__rename-input {
+  padding: 0.42rem 0.2rem;
+  font-size: 0.96rem;
+  font-weight: 500;
+}
+
+.circle-form__council {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 0.48rem;
+  min-height: 0;
+}
+
+.circle-form__council-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.circle-form__dialog .circle-form__hint {
+  text-align: left;
+  font-size: 0.72rem;
+}
+
+.circle-form__slots {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 0.38rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  overflow-y: auto;
+  scrollbar-width: thin;
+}
+
+.circle-form__slot {
+  display: flex;
+  align-items: center;
+  gap: 0.65rem;
+  padding: 0.38rem 0.62rem;
+  border-radius: var(--radius-sm);
+  border: 1px solid hsl(var(--sigil-hue, 200) 70% 62% / 0.24);
+  background: linear-gradient(
+    90deg,
+    hsl(var(--sigil-hue, 200) 72% 54% / 0.11),
+    rgb(12 15 24 / 0.55) 65%
+  );
+  color: var(--ink);
+}
+
+.circle-form__slot[hidden] {
+  display: none;
+}
+
+.circle-form__slot-dot {
+  flex: 0 0 auto;
+  width: 0.56rem;
+  height: 0.56rem;
+  border-radius: 50%;
+  background: hsl(var(--sigil-hue, 200) 78% 66%);
+  box-shadow: 0 0 8px hsl(var(--sigil-hue, 200) 78% 62%);
+}
+
+.circle-form__slot-info {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 0.1rem;
+  min-width: 0;
+}
+
+.circle-form__slot-name {
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.circle-form__slot-role {
+  font-size: 0.64rem;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: hsl(var(--sigil-hue, 200) 70% 76% / 0.82);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.circle-form__slot-lock {
+  flex: 0 0 auto;
+  padding: 0.14rem 0.48rem;
+  border-radius: var(--radius-pill);
+  border: 1px solid hsl(40 82% 64% / 0.35);
+  background: hsl(40 82% 54% / 0.12);
+  color: hsl(40 90% 80%);
+  font-size: 0.6rem;
+  font-weight: 500;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+}
+
+.circle-form__slot-remove {
+  flex: 0 0 auto;
+  display: grid;
+  place-items: center;
+  width: 1.45rem;
+  height: 1.45rem;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--ink-dim);
+  font-size: 0.78rem;
+  line-height: 1;
+  cursor: pointer;
+  transition:
+    color 160ms var(--ease-out),
+    background-color 160ms var(--ease-out),
+    border-color 160ms var(--ease-out);
+}
+
+.circle-form__slot-remove:hover,
+.circle-form__slot-remove:focus-visible {
+  color: var(--ink);
+  background: rgb(255 255 255 / 0.08);
+  border-color: rgb(255 255 255 / 0.2);
+}
+
+.circle-form__slot-empty {
+  padding: 0.55rem 0.7rem;
+  border-radius: var(--radius-sm);
+  border: 1px dashed rgb(232 235 247 / 0.16);
+  color: var(--ink-dim);
+  font-size: 0.74rem;
+  text-align: center;
+}
+
+.circle-form__slot-empty[hidden] {
+  display: none;
+}
+
+.circle-form__roster-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.circle-form__quick-btn {
+  padding: 0.2rem 0.62rem;
+  border-radius: var(--radius-pill);
+  border: 1px solid rgb(232 235 247 / 0.18);
+  background: rgb(255 255 255 / 0.04);
+  color: var(--ink-dim);
+  font-family: var(--font);
+  font-size: 0.68rem;
+  letter-spacing: 0.05em;
+  cursor: pointer;
+  transition:
+    color 180ms var(--ease-out),
+    border-color 180ms var(--ease-out),
+    background-color 180ms var(--ease-out);
+}
+
+.circle-form__quick-btn:hover,
+.circle-form__quick-btn:focus-visible {
+  color: var(--ink);
+  border-color: rgb(232 235 247 / 0.42);
+  background: rgb(255 255 255 / 0.09);
+}
+
+.circle-form__dialog .circle-form__members {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.62rem;
+  max-height: none;
+  padding: 0.1rem;
+  overflow-y: auto;
+}
+
+@media (max-width: 960px) {
+  .circle-form__dialog .circle-form__members {
+    grid-template-columns: 1fr;
+  }
+}
+
+.circle-form__dialog .circle-form__member {
+  display: flex;
+  align-items: center;
+  justify-items: stretch;
+  gap: 0.78rem;
+  padding: 0.65rem 0.85rem;
+  border-radius: var(--radius-sm);
+  border: 1px solid rgb(232 235 247 / 0.09);
+  background: rgb(10 13 22 / 0.56);
+  text-align: left;
+}
+
+.circle-form__dialog .circle-form__member:hover {
+  border-color: hsl(var(--sigil-hue, 200) 68% 64% / 0.34);
+  background: rgb(15 19 32 / 0.72);
+}
+
+.circle-form__dialog .circle-form__member:has(input:checked) {
+  border-color: hsl(var(--sigil-hue, 200) 76% 64% / 0.58);
+  background: linear-gradient(
+    135deg,
+    hsl(var(--sigil-hue, 200) 72% 52% / 0.14),
+    rgb(12 16 27 / 0.78) 72%
+  );
+  box-shadow:
+    inset 0 0 0 1px hsl(var(--sigil-hue, 200) 70% 62% / 0.28),
+    0 10px 24px -12px hsl(var(--sigil-hue, 200) 80% 52% / 0.35);
+}
+
+.circle-form__dialog .circle-form__sigil {
+  flex: 0 0 auto;
+  margin-top: 0;
+}
+
+.circle-form__dialog .circle-form__sigil .sigil__svg {
+  width: 2.85rem;
+  height: 2.85rem;
+}
+
+.circle-form__card-body {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 0.18rem;
+  min-width: 0;
+}
+
+.circle-form__card-name {
+  font-size: 0.84rem;
+  font-weight: 600;
+  color: var(--ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.circle-form__card-title {
+  margin: 0;
+  font-size: 0.72rem;
+  font-weight: 500;
+  color: hsl(var(--sigil-hue, 200) 68% 78% / 0.88);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.circle-form__dialog .circles__fade {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-items: start;
+  width: auto;
+  margin: 0;
+  padding: 0;
+  border-top: 0;
+}
+
+.circle-form__dialog .circle-form__submit {
+  margin-top: 0;
+}
+
+/* Inspection and execution tools (Browser -> Explorer -> Routines) anchor near the foot of the
+ * meridian above Sign out, separating Who/Where at the top from What/How at the bottom. */
+.circles__tools {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: var(--meridian-gap);
+  margin-top: auto;
+  padding-top: 1.5rem;
+}
+
+/* The eclipse closes the meridian thread at the very bottom: a quiet station to leave the session,
+ * separated from the tools trio by a 38px (2.375rem) breath along the starlight thread. */
+.circles__logout {
+  flex: 0 0 auto;
+  margin-top: 2.375rem;
+  padding-top: 0;
+}
+
+.circles__workspace,
+.circles__terminal,
+.circles__browser,
+.circles__routines,
+.circles__vault,
+.circles__permissions,
+.circles__logout-button {
+  width: fit-content;
+  border: 0;
+  background: none;
+  cursor: pointer;
+}
+
+.circles__workspace:is(:hover, :focus-visible, [data-meridian-hover]) .meridian__glyph,
+.circles__terminal:is(:hover, :focus-visible, [data-meridian-hover]) .meridian__glyph,
+.circles__routines:is(:hover, :focus-visible, [data-meridian-hover]) .meridian__glyph,
+.circles__vault:is(:hover, :focus-visible, [data-meridian-hover]) .meridian__glyph,
+.circles__permissions:is(:hover, :focus-visible, [data-meridian-hover]) .meridian__glyph,
+.circles__browser:is(:hover, :focus-visible, [data-meridian-hover]) .meridian__glyph,
+.circles__logout-button:is(:hover, :focus-visible, [data-meridian-hover]) .meridian__glyph {
+  color: var(--ink);
+  filter: drop-shadow(0 0 6px rgb(232 235 247 / 0.55));
+}
+
+.circles__tools .meridian__station[data-tool-open] {
+  color: var(--ink);
+  background: rgb(10 12 18 / 0.78);
+  box-shadow:
+    0 0 0 1px rgb(255 255 255 / 0.16),
+    inset 0 1px 0 0 rgb(255 255 255 / 0.06);
+  backdrop-filter: blur(10px);
+}
+
+.circles__tools .meridian__station[data-tool-open] .meridian__glyph {
+  color: var(--ink);
+  filter: drop-shadow(0 0 6px rgb(232 235 247 / 0.55));
+}
+
+.circles__tools .meridian__station[data-tool-state] {
+  --tool-glow: hsl(var(--sigil-hue, 200) 78% 68%);
+}
+
+.circles__tools .meridian__station[data-tool-state="scheduled"] {
+  color: color-mix(in oklab, var(--tool-glow) 42%, var(--ink));
+}
+
+.circles__tools .meridian__station[data-tool-state="scheduled"] .meridian__glyph {
+  color: color-mix(in oklab, var(--tool-glow) 68%, var(--ink));
+  filter: drop-shadow(0 0 5px hsl(var(--sigil-hue, 200) 78% 64% / 0.42));
+}
+
+.circles__tools .meridian__station[data-tool-state="busy"] {
+  color: var(--ink);
+}
+
+.circles__tools .meridian__station[data-tool-state="busy"] .meridian__glyph {
+  color: var(--tool-glow);
+  filter: drop-shadow(0 0 8px hsl(var(--sigil-hue, 200) 82% 66% / 0.72));
+}
+
+.circles__tools .meridian__station[data-tool-state]::after {
+  content: "";
+  flex: 0 0 auto;
+  width: 0.38rem;
+  height: 0.38rem;
+  margin-left: 0.15rem;
+  border-radius: 50%;
+  background: var(--tool-glow, var(--glow));
+  box-shadow: 0 0 7px var(--tool-glow, var(--glow));
+  opacity: 0.78;
+  pointer-events: none;
+}
+
+.circles__tools .meridian__station[data-tool-state="busy"]::after {
+  opacity: 1;
+  animation: mc-tool-bead-pulse 1.8s ease-in-out infinite;
+}
+
+.circles__tools .meridian__station[data-tool-state="attention"] {
+  --tool-glow: hsl(var(--sigil-hue, 38) 88% 68%);
+  color: var(--ink);
+}
+
+.circles__tools .meridian__station[data-tool-state="attention"] .meridian__glyph {
+  color: var(--tool-glow);
+  filter: drop-shadow(0 0 8px hsl(var(--sigil-hue, 38) 88% 64% / 0.78));
+}
+
+.circles__tools .meridian__station[data-tool-state="attention"]::after {
+  opacity: 1;
+  animation: mc-tool-bead-pulse 1.5s ease-in-out infinite;
+}
+
+.circles__workspace[data-tool-state="busy"] .meridian__glyph--workspace .glyph__ray {
+  transform-origin: 8px 8px;
+  animation: mc-tool-core-pulse 1.8s ease-in-out infinite;
+}
+
+.circles__workspace[data-tool-state="busy"] .meridian__glyph--workspace .glyph__halo {
+  opacity: 0.9;
+}
+
+.circles__terminal[data-tool-state="busy"] .meridian__glyph--terminal .glyph__horizon {
+  animation: mc-tool-bead-pulse 1.4s ease-in-out infinite;
+}
+
+.circles__terminal[data-tool-state="busy"] .meridian__glyph--terminal .glyph__halo {
+  opacity: 0.92;
+}
+
+.circles__browser[data-tool-state="busy"] .meridian__glyph--browser .glyph__ray {
+  transform-origin: 8px 8px;
+  animation: mc-browser-compass 2.4s ease-in-out infinite;
+}
+
+.circles__browser[data-tool-state="busy"] .meridian__glyph--browser .orbit__path {
+  opacity: 0.95;
+}
+
+.circles__routines[data-tool-state="scheduled"] .meridian__glyph--routines .orbit__path {
+  opacity: 0.85;
+}
+
+.circles__routines[data-tool-state="busy"] .meridian__glyph--routines .orbit__path {
+  opacity: 1;
+  animation: mc-orbit-flow 4s linear infinite;
+}
+
+@keyframes mc-tool-bead-pulse {
+  0%,
+  100% {
+    transform: scale(0.92);
+    opacity: 0.72;
+  }
+  50% {
+    transform: scale(1.22);
+    opacity: 1;
+  }
+}
+
+@keyframes mc-tool-core-pulse {
+  0%,
+  100% {
+    transform: scale(0.92) rotate(0deg);
+    opacity: 0.82;
+  }
+  50% {
+    transform: scale(1.16) rotate(45deg);
+    opacity: 1;
+  }
+}
+
+@keyframes mc-browser-compass {
+  0%,
+  100% {
+    transform: rotate(-16deg);
+  }
+  50% {
+    transform: rotate(22deg);
+  }
+}

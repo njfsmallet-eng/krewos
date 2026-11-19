@@ -1,0 +1,6 @@
+{
+  "type": "tool.start",
+  "call_id": "call-1",
+  "tool_name": "web_search",
+  "arguments": {}
+}

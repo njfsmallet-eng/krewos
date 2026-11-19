@@ -1,0 +1,11 @@
+{
+  "type": "message.user",
+  "thread_id": "thread-1",
+  "message_id": "turn-msg-7-0",
+  "body": "what is this?",
+  "created_at": "1791936000.000000000Z",
+  "attachments": [
+    { "id": "att_01JABCDEFGHJKMNPQRSTVWXYZ0", "mime": "image/png" },
+    { "id": "att_01JABCDEFGHJKMNPQRSTVWXYZ1", "mime": "image/jpeg" }
+  ]
+}

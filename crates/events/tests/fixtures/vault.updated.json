@@ -1,0 +1,6 @@
+{
+  "type": "vault.updated",
+  "scope": "agent:helios",
+  "status": "requested",
+  "thread_id": "thread-1"
+}

@@ -1,0 +1,1466 @@
+use krewos_events::Presence;
+use krewos_web::agents_model::AgentListItem;
+use krewos_web::bootstrap::{CosmosView, PresenceView, ShellBootstrap};
+use krewos_web::cosmos::cosmos_html;
+use krewos_web::persona::Persona;
+use krewos_web::shell_progressive::SHELL_JS_MODULES;
+use krewos_web::styles::APP_CSS_PARTS;
+use krewos_web::terminal::{
+    TerminalConsoleModel, TerminalExecRunView, TerminalTabView, UI_TERMINAL_PATH,
+    terminal_console_html,
+};
+use krewos_web::workspace::{WorkspaceConsoleModel, workspace_console_html};
+
+fn sample_bootstrap(view: CosmosView) -> ShellBootstrap {
+    let agent = |id: &str, name: &str| AgentListItem {
+        id: id.into(),
+        name: name.into(),
+        title: "Architect".into(),
+        description: "Builds systems".into(),
+        persona: Persona::derived_from_seed(id),
+    };
+    ShellBootstrap {
+        view,
+        agents: vec![agent("helios", "Helios"), agent("nyx", "Nyx")],
+        ..Default::default()
+    }
+}
+
+#[test]
+fn cosmos_renders_terminal_meridian_station_and_modal_dialog() {
+    let mut bootstrap = sample_bootstrap(CosmosView::Intimate("nyx".into()));
+    let nyx_hue = bootstrap.agent("nyx").unwrap().persona.hue().get();
+    bootstrap.presence.insert(
+        "nyx".into(),
+        PresenceView {
+            presence: Presence::Tool,
+            tool_name: Some("terminal".into()),
+        },
+    );
+
+    let html = cosmos_html(&bootstrap);
+
+    let browser_pos = html
+        .find("data-circles-browser")
+        .expect("Meridian must include Browser station");
+    let ws_pos = html
+        .find("data-circles-workspace")
+        .expect("Meridian must include Explorer station");
+    let routines_pos = html
+        .find("data-circles-routines")
+        .expect("Meridian must include Routines station");
+    let term_pos = html
+        .find("data-circles-terminal")
+        .expect("Meridian must include Terminal station");
+    let vault_pos = html
+        .find("data-circles-vault")
+        .expect("Meridian must include Vault station");
+
+    assert!(
+        browser_pos < ws_pos
+            && ws_pos < routines_pos
+            && routines_pos < term_pos
+            && term_pos < vault_pos,
+        "Meridian station order must be Browser, Explorer, Routines, Terminal, Vault"
+    );
+    assert!(
+        html.contains("meridian__glyph--terminal")
+            && html.contains("data-inscription=\"Terminal\""),
+        "Terminal station must render its astral prompt glyph and Terminal inscription"
+    );
+    assert_eq!(bootstrap.terminal_tool_hue(), Some(nyx_hue));
+
+    let term_tag_start = html[..term_pos].rfind('<').unwrap();
+    let term_tag_end = term_pos + html[term_pos..].find('>').unwrap();
+    let term_tag = &html[term_tag_start..term_tag_end];
+    assert!(term_tag.contains("data-tool-state=\"busy\""), "{term_tag}");
+    assert!(
+        term_tag.contains(&format!("--sigil-hue:{nyx_hue}")),
+        "{term_tag}"
+    );
+
+    assert!(
+        html.contains("data-terminal-dialog")
+            && html.contains(&format!("data-terminal-ui-path=\"{UI_TERMINAL_PATH}\""))
+            && html.contains("data-terminal-console")
+            && html.contains("data-terminal-agent=\"nyx\""),
+        "main.cosmos must include the Terminal dialog pre-selecting the intimate agent"
+    );
+
+    let ws_model = WorkspaceConsoleModel::from_bootstrap(&bootstrap);
+    let ws_html = workspace_console_html(&bootstrap, &ws_model);
+    assert!(
+        !ws_html.contains("data-workspace-open-terminal"),
+        "Explorer must not include the redundant Open in Terminal button"
+    );
+
+    bootstrap.presence.insert(
+        "nyx".into(),
+        PresenceView {
+            presence: Presence::Tool,
+            tool_name: Some("shell_exec".into()),
+        },
+    );
+    assert_eq!(
+        bootstrap.terminal_tool_hue(),
+        None,
+        "shell_exec must not light up the Meridian Terminal station"
+    );
+    assert_eq!(
+        bootstrap.workspace_tool_hue(),
+        None,
+        "shell_exec must not light up the Meridian Explorer station"
+    );
+
+    let circles_js = SHELL_JS_MODULES
+        .iter()
+        .find(|(name, _)| *name == "90_circles.js")
+        .map(|(_, src)| *src)
+        .expect("90_circles.js module");
+    assert!(
+        !circles_js.contains("shell_exec") && circles_js.contains("entry.name === \"terminal\""),
+        "90_circles.js must only light up the Terminal meridian station on the interactive `terminal` tool, never on `shell_exec`"
+    );
+}
+
+#[test]
+fn terminal_console_renders_pty_tabs_and_live_agent_activity_drawer() {
+    let bootstrap = sample_bootstrap(CosmosView::Field);
+    let model = TerminalConsoleModel {
+        selected_agent_id: "helios".into(),
+        enabled: true,
+        active_tab_id: "main".into(),
+        tabs: vec![
+            TerminalTabView {
+                id: "main".into(),
+                title: "main".into(),
+                cwd: String::new(),
+                running: true,
+                cols: 100,
+                rows: 30,
+                seq: 7,
+                buffer_b64: "aGVsaW9zOi93b3Jrc3BhY2UvaGVsaW9zICQgbHMK".into(),
+                screen_text: "helios:/workspace/helios $ ls\n".into(),
+            },
+            TerminalTabView {
+                id: "tab-2".into(),
+                title: "dev-server".into(),
+                cwd: "app".into(),
+                running: true,
+                cols: 100,
+                rows: 30,
+                seq: 3,
+                buffer_b64: String::new(),
+                screen_text: "Listening on :8080\n".into(),
+            },
+        ],
+        exec_runs: vec![
+            TerminalExecRunView {
+                exec_id: "exec-live-1".into(),
+                command: "brew install jq && jq --version".into(),
+                status: "running".into(),
+                exit_code: None,
+                duration_label: "running".into(),
+                stdout: "==> Downloading jq...\n".into(),
+                stderr: String::new(),
+            },
+            TerminalExecRunView {
+                exec_id: "exec-prev-0".into(),
+                command: "cargo test --workspace".into(),
+                status: "succeeded".into(),
+                exit_code: Some(0),
+                duration_label: "1.4s".into(),
+                stdout: "test result: ok.\n".into(),
+                stderr: String::new(),
+            },
+        ],
+        drawer_open: true,
+        notice: None,
+    };
+
+    let html = terminal_console_html(&bootstrap, &model);
+    assert!(
+        html.contains("<span class=\"genesis__eyebrow\">Terminal</span>")
+            && !html.contains("Terminal ·"),
+        "Terminal eyebrow must be 'Terminal' without agent suffix"
+    );
+    assert!(html.contains("data-terminal-tab=\"main\""));
+    assert!(html.contains("data-terminal-tab=\"tab-2\""));
+    assert!(
+        html.contains("<span class=\"terminal__tab-title\">1</span>")
+            && html.contains("<span class=\"terminal__tab-title\">2</span>")
+            && !html.contains("terminal__tab-dot")
+            && !html.contains("terminal__tab-prompt")
+            && !html.contains("terminal__tab-close")
+            && !html.contains("data-terminal-tab-close")
+            && !html.contains("dev-server")
+            && !html.contains("Double-click to rename tab")
+            && !html.contains("data-terminal-tab-rename-form"),
+        "Terminal tabs must use clean 1, 2 numbering in Sora without neon dots, >_ prefixes, close crosses, or manual tab renaming"
+    );
+    assert!(
+        html.contains("data-terminal-tab-new")
+            && html.contains(">+</button>")
+            && !html.contains("+ Shell"),
+        "New tab button must render a concise '+' label instead of '+ Shell'"
+    );
+    assert!(
+        !html.contains("data-terminal-cwd-badge")
+            && !html.contains("terminal__cwd-badge")
+            && !html.contains("Vault $ENV")
+            && !html.contains("terminal__status-meta"),
+        "Subbar must not render redundant /workspace/<agent> or Vault $ENV · Homebrew · PTY metadata"
+    );
+    assert!(
+        !html.contains("data-terminal-drawer-toggle")
+            && !html.contains("data-terminal-search-toggle")
+            && !html.contains("data-terminal-search-bar")
+            && !html.contains("data-terminal-search-input")
+            && !html.contains("data-terminal-search-prev")
+            && !html.contains("data-terminal-search-next")
+            && !html.contains("data-terminal-search-close")
+            && !html.contains("Find in scrollback")
+            && !html.contains("data-terminal-clear")
+            && !html.contains("data-terminal-ask-agent")
+            && html.contains("data-terminal-fullscreen-toggle")
+            && html.contains("console-fs-btn")
+            && html.contains("data-inscription=\"⤢ Expand\"")
+            && html.contains("data-inscription=\"⤡ Restore\"")
+            && html.contains("data-terminal-close"),
+        "Terminal must only keep Expand/Restore and Close header actions and must not render any Find in scrollback bar"
+    );
+    assert!(html.contains("data-terminal-viewport"));
+    assert!(html.contains("data-terminal-canvas"));
+    assert!(html.contains("data-terminal-key-sink"));
+    assert!(
+        html.contains("data-terminal-drawer")
+            && !html.contains("data-terminal-drawer hidden")
+            && html.contains("<span class=\"terminal__drawer-title\">⚡ Agent Activity</span>")
+            && html.contains(
+                "<span class=\"terminal__drawer-sub\">Live stream &amp; process control</span>"
+            )
+            && !html.contains("shell_exec"),
+        "Agent Activity drawer must always be visible without exposing internal shell_exec tool name"
+    );
+    assert!(html.contains("brew install jq &amp;&amp; jq --version"));
+    assert!(
+        !html.contains("data-terminal-exec-stdin-form")
+            && !html.contains("data-terminal-exec-stdin-input")
+            && !html.contains("Send stdin"),
+        "Agent Activity rows must not render any Send stdin input or button"
+    );
+    assert!(html.contains("data-terminal-exec-kill=\"exec-live-1\""));
+    assert!(html.contains("data-terminal-exec-rerun"));
+
+    let empty_model = TerminalConsoleModel::from_bootstrap(&bootstrap);
+    let empty_html = terminal_console_html(&bootstrap, &empty_model);
+    assert!(
+        !empty_html.contains("No commands recorded yet")
+            && !empty_html.contains("data-terminal-exec-empty")
+            && !empty_html.contains("terminal__exec-empty"),
+        "Empty Agent Activity drawer must not render the 'No commands recorded yet...' placeholder"
+    );
+
+    let term_js = SHELL_JS_MODULES
+        .iter()
+        .find(|(name, _)| *name == "96_terminal.js")
+        .map(|(_, src)| *src)
+        .expect("96_terminal.js module");
+    assert!(
+        !term_js.contains("consoleEl.replaceWith(next)")
+            && term_js.contains("copyAttributes(next, consoleEl)")
+            && term_js.contains("[data-terminal-chrome]")
+            && term_js.contains("[data-terminal-drawer]")
+            && term_js.contains("switchCosmosToAgent(preferredAgent)")
+            && term_js.contains("switchCosmosToAgent(nextAgent)"),
+        "refreshTerminal must patch chrome and drawer in place and switch the background Cosmos view on modal open and agent click"
+    );
+    assert!(
+        !term_js.contains("event.tabId")
+            && term_js.contains("curr.tabId === event.tab_id")
+            && term_js.contains("!sinkWasFocused")
+            && term_js.contains("isAuxiliaryTerminalInput(document.activeElement)")
+            && term_js.contains("if (key === \"d\") return \"\\x04\";")
+            && term_js.contains("handleTerminalTabExited")
+            && term_js.contains("terminalRefreshSeq")
+            && !term_js.contains("data-terminal-tab-close")
+            && !term_js.contains("closeActiveTerminalTab")
+            && term_js.contains("rowLastContentCol")
+            && term_js.contains("cellWInt")
+            && term_js.contains("14px \"Iosevka Term\"")
+            && term_js.contains("Math.max(6, measured.width || 7)")
+            && !term_js.contains("data-terminal-search")
+            && !term_js.contains("data-terminal-exec-stdin")
+            && !term_js.contains("recomputeSearchMatches")
+            && !term_js.contains("terminalSearchQuery")
+            && !term_js.contains("terminalSearchMatches")
+            && !term_js.contains("terminalSearchIndex"),
+        "96_terminal.js must match snake_case event.tab_id, send native EOF (\\x04) on Ctrl+D and close the tab or modal when the shell exits via handleTerminalTabExited, serialize refreshes with terminalRefreshSeq, capture printable keys directly when the dialog is open, clamp selections to non-empty cells, align cell fills to integer pixels, render in 14px Iosevka Term, and omit scrollback search"
+    );
+
+    let term_css = APP_CSS_PARTS
+        .iter()
+        .find(|(name, _)| *name == "79_terminal.css")
+        .map(|(_, src)| *src)
+        .expect("79_terminal.css");
+    assert!(
+        term_css.contains("font-family: var(--font-mono);")
+            && !term_css.contains("SFMono-Regular")
+            && !term_css.contains(".terminal__tab-close")
+            && !term_css.contains(".terminal__search-bar")
+            && !term_css.contains(".terminal__search-input")
+            && !term_css.contains(".terminal__exec-stdin")
+            && term_css.contains(".terminal__exec-head {\n  display: flex;\n  flex-direction: column;\n  align-items: stretch;")
+            && term_css.contains(".terminal__exec-meta {\n  display: flex;\n  align-items: flex-start;")
+            && term_css.contains(".terminal__exec-dot {\n  flex: 0 0 auto;\n  width: 0.44rem;\n  height: 0.44rem;\n  margin-top: 0.38rem;")
+            && term_css.contains(".terminal__exec-cmd {\n  color: var(--ink);\n  font-family: var(--font-mono);\n  font-size: 0.84rem;")
+            && term_css.contains("overflow-wrap: anywhere;\n  word-break: break-word;")
+            && !term_css.contains("word-break: break-all;")
+            && term_css.contains(".terminal__exec-duration {\n  margin-right: auto;")
+            && term_css.contains(".terminal__exec-output {")
+            && term_css.contains("font-size: 0.8125rem;"),
+        "79_terminal.css must use var(--font-mono) everywhere, omit scrollback search rules, stack exec command above status/actions bar, pin dot to first line, wrap commands at spaces first, and use readable 13px-14px sizes in Agent Activity"
+    );
+}
+
+#[test]
+fn terminal_exec_output_sticky_bottom_autoscroll_contract() {
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    let term_js = SHELL_JS_MODULES
+        .iter()
+        .find(|(name, _)| *name == "96_terminal.js")
+        .map(|(_, src)| *src)
+        .expect("96_terminal.js module");
+
+    assert!(
+        term_js.contains("terminalExecScrollState")
+            && term_js.contains("syncTerminalExecOutputs")
+            && term_js.contains("appendExecOutputChunk")
+            && term_js.contains("event.status === \"exec_output\""),
+        "96_terminal.js must implement sticky-bottom auto-scroll for Agent Activity command outputs and live exec_output chunk streaming"
+    );
+
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = r#"
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import vm from "node:vm";
+
+const src = fs.readFileSync(path.join(process.cwd(), "src/js/96_terminal.js"), "utf8");
+
+function makePre(execId, scrollHeight, clientHeight = 160) {
+  const listeners = new Map();
+  const codeNode = {
+    textContent: "line 1\n",
+    replaceChildren(str) {
+      this.textContent = String(str ?? "");
+    },
+    append(str) {
+      this.textContent += String(str ?? "");
+    },
+  };
+  return {
+    execId,
+    scrollTop: 0,
+    scrollHeight,
+    clientHeight,
+    getAttribute(attr) {
+      if (attr === "data-terminal-exec-output") return execId;
+      return null;
+    },
+    hasAttribute(attr) {
+      return false;
+    },
+    addEventListener(type, fn) {
+      listeners.set(type, fn);
+    },
+    triggerScroll(newTop) {
+      this.scrollTop = newTop;
+      const fn = listeners.get("scroll");
+      if (fn) fn({ currentTarget: this, target: this });
+    },
+    codeNode,
+  };
+}
+
+const copyButtons = new Map();
+let pres = [
+  makePre("exec-running", 500),
+  makePre("exec-done", 320),
+];
+const execList = { scrollTop: 0, scrollHeight: 600, clientHeight: 400 };
+const consoleEl = {
+  attrs: new Map([
+    ["data-terminal-agent", "helios"],
+    ["data-terminal-active-tab", "main"],
+  ]),
+  getAttribute(k) { return this.attrs.get(k) || ""; },
+  setAttribute(k, v) { this.attrs.set(k, String(v)); },
+  removeAttribute(k) { this.attrs.delete(k); },
+};
+
+const sandbox = {
+  console,
+  Map,
+  Set,
+  WeakSet,
+  Element: Object,
+  CSS: { escape: (s) => s },
+  TextDecoder,
+  TextEncoder,
+  Uint8Array,
+  atob: (b64) => Buffer.from(b64, "base64").toString("binary"),
+  btoa: (bin) => Buffer.from(bin, "binary").toString("base64"),
+  requestAnimationFrame: (cb) => { cb(); return 1; },
+  window: { addEventListener() {}, devicePixelRatio: 1 },
+  document: { addEventListener() {}, activeElement: null },
+  $: (sel, root) => {
+    if (sel === "[data-terminal-console]") return consoleEl;
+    if (sel === "[data-terminal-exec-list]") return execList;
+    if (sel === "code" && root && root.codeNode) return root.codeNode;
+    const mOut = sel.match(/\[data-terminal-exec-output="([^"]+)"\]/);
+    if (mOut) return pres.find((p) => p.execId === mOut[1]) || null;
+    const mCopy = sel.match(/\[data-terminal-exec-id="([^"]+)"\].*\[data-terminal-exec-copy\]/);
+    if (mCopy) return copyButtons.get(mCopy[1]) || null;
+    return null;
+  },
+  $$: (sel) => {
+    if (sel.includes("[data-terminal-exec-output]")) return pres;
+    return [];
+  },
+  onEvent() {},
+};
+
+vm.runInNewContext(
+  src + "\n;globalThis.__test = { syncTerminalExecOutputs, appendExecOutputChunk, resetTerminalExecScrollState };",
+  sandbox
+);
+
+const { syncTerminalExecOutputs, appendExecOutputChunk, resetTerminalExecScrollState } = sandbox.__test;
+
+// 1. Initial sync scrolls all command outputs (both running and finished) to bottom
+resetTerminalExecScrollState();
+syncTerminalExecOutputs(consoleEl);
+assert.equal(pres[0].scrollTop, 500, "running command output must start scrolled to bottom");
+assert.equal(pres[1].scrollTop, 320, "completed command output must start scrolled to bottom");
+
+// 2. Live exec_output chunk appends text and auto-scrolls while pinned
+pres[0].scrollHeight = 640;
+appendExecOutputChunk(
+  consoleEl,
+  "exec-running",
+  Buffer.from("line 2\n", "utf8").toString("base64")
+);
+assert.equal(pres[0].codeNode.textContent, "line 1\nline 2\n");
+assert.equal(pres[0].scrollTop, 640, "pinned output must follow new scrollHeight to bottom");
+
+// 3. User scrolls up manually -> unpins; subsequent updates preserve user's scrollTop
+pres[0].triggerScroll(120);
+pres[0].scrollHeight = 800;
+// Simulate DOM replacement during refreshTerminal creating new <pre> nodes for the same execIds
+pres = [
+  makePre("exec-running", 800),
+  makePre("exec-done", 320),
+];
+syncTerminalExecOutputs(consoleEl);
+assert.equal(pres[0].scrollTop, 120, "unpinned output must preserve manual scrollTop across refresh");
+assert.equal(pres[1].scrollTop, 320, "pinned output stays at bottom across refresh");
+
+// 4. User scrolls back to bottom -> re-pins; next update auto-scrolls to new bottom
+pres[0].triggerScroll(800 - 160); // distance from bottom = 0 <= slack
+pres[0].scrollHeight = 950;
+syncTerminalExecOutputs(consoleEl);
+assert.equal(pres[0].scrollTop, 950, "re-pinned output must auto-scroll to new bottom");
+"#;
+
+    let output = match Command::new("node")
+        .arg("--input-type=module")
+        .arg("-e")
+        .arg(script)
+        .current_dir(&manifest)
+        .output()
+    {
+        Ok(out) => out,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+        Err(err) => panic!("failed to run node: {err}"),
+    };
+    assert!(
+        output.status.success(),
+        "node harness failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn terminal_paste_normalizes_windows_crlf_line_endings() {
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    let term_js = SHELL_JS_MODULES
+        .iter()
+        .find(|(name, _)| *name == "96_terminal.js")
+        .map(|(_, src)| *src)
+        .expect("96_terminal.js module");
+
+    assert!(
+        term_js.contains("rawText.replace(/\\r\\n?/g, \"\\n\")")
+            && term_js.contains("String(rawText).replace(/\\r\\n/g, \"\\n\")"),
+        "96_terminal.js must normalize Windows CRLF line endings on paste and in sendPtyInput"
+    );
+
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = r#"
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import vm from "node:vm";
+
+const src = fs.readFileSync(path.join(process.cwd(), "src/js/96_terminal.js"), "utf8");
+
+const docListeners = new Map();
+const postedInputs = [];
+const dialogEl = { open: true, getAttribute: () => "/ui/terminal" };
+const consoleEl = {
+  attrs: new Map([
+    ["data-terminal-agent", "helios"],
+    ["data-terminal-active-tab", "main"],
+    ["data-terminal-active-input-path", "/api/agents/helios/terminal/tabs/main/input"],
+  ]),
+  getAttribute(k) { return this.attrs.get(k) || ""; },
+  setAttribute(k, v) { this.attrs.set(k, String(v)); },
+  removeAttribute(k) { this.attrs.delete(k); },
+};
+
+const sandbox = {
+  console,
+  Map,
+  Set,
+  WeakSet,
+  Element: class Element {},
+  HTMLTextAreaElement: class HTMLTextAreaElement {},
+  CSS: { escape: (s) => s },
+  TextDecoder,
+  TextEncoder,
+  Uint8Array,
+  atob: (b64) => Buffer.from(b64, "base64").toString("binary"),
+  btoa: (bin) => Buffer.from(bin, "binary").toString("base64"),
+  requestAnimationFrame: () => 1,
+  postJson: async (url, body) => {
+    postedInputs.push({
+      url,
+      decoded: Buffer.from(body.data_b64, "base64").toString("utf8"),
+    });
+    return { ok: true, json: {} };
+  },
+  window: { addEventListener() {}, devicePixelRatio: 1 },
+  document: {
+    activeElement: null,
+    addEventListener(type, fn) {
+      docListeners.set(type, fn);
+    },
+  },
+  $: (sel) => {
+    if (sel === "[data-terminal-dialog]") return dialogEl;
+    if (sel === "[data-terminal-console]") return consoleEl;
+    return null;
+  },
+  $$: () => [],
+  onEvent() {},
+};
+
+vm.runInNewContext(
+  src + "\n;wireTerminal(); globalThis.__test = { getOrSeedScreen, sendPtyInput };",
+  sandbox
+);
+
+const pasteHandler = docListeners.get("paste");
+assert.equal(typeof pasteHandler, "function", "wireTerminal must register a paste handler");
+
+// 1. Non-bracketed paste (e.g. `cat > test` reading from canonical PTY with ICRNL):
+// Windows clipboard text uses CRLF (\r\n); must be normalized to LF (\n) so PTY ICRNL
+// does not turn each \r\n into \n\n (an extra empty line between every line).
+let prevented = false;
+await pasteHandler({
+  clipboardData: {
+    getData(mime) {
+      return mime === "text/plain" ? "line 1\r\nline 2\r\nline 3\r\n" : "";
+    },
+  },
+  preventDefault() {
+    prevented = true;
+  },
+});
+assert.equal(prevented, true);
+assert.equal(postedInputs.length, 1);
+assert.equal(
+  postedInputs[0].decoded,
+  "line 1\nline 2\nline 3\n",
+  "Windows CRLF paste in non-bracketed mode (cat > test) must normalize \\r\\n to \\n"
+);
+
+// 2. Bracketed paste (interactive shell prompt with ?2004h enabled):
+const screen = sandbox.__test.getOrSeedScreen("helios", "main");
+screen.feedText("\x1b[?2004h");
+assert.equal(screen.bracketedPaste, true);
+
+await pasteHandler({
+  clipboardData: {
+    getData(mime) {
+      return mime === "text/plain" ? "alpha\r\nbeta\r\n" : "";
+    },
+  },
+  preventDefault() {},
+});
+assert.equal(postedInputs.length, 2);
+assert.equal(
+  postedInputs[1].decoded,
+  "\x1b[200~alpha\nbeta\n\x1b[201~",
+  "Windows CRLF paste in bracketed mode must normalize \\r\\n to \\n inside 200~/201~"
+);
+
+// 3. Single Enter key (\r) must remain \r while CRLF (\r\n) in sendPtyInput is normalized:
+await sandbox.__test.sendPtyInput("\r");
+assert.equal(postedInputs.length, 3);
+assert.equal(postedInputs[2].decoded, "\r", "Enter key \\r must remain untouched");
+"#;
+
+    let output = match Command::new("node")
+        .arg("--input-type=module")
+        .arg("-e")
+        .arg(script)
+        .current_dir(&manifest)
+        .output()
+    {
+        Ok(out) => out,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+        Err(err) => panic!("failed to run node: {err}"),
+    };
+    assert!(
+        output.status.success(),
+        "node harness failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn terminal_screen_seeding_prevents_double_prompt_during_pending_refresh() {
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = r#"
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import vm from "node:vm";
+
+const src = fs.readFileSync(path.join(process.cwd(), "src/js/96_terminal.js"), "utf8");
+
+let sseHandler = null;
+const tabGroupAttrs = new Map([
+  ["data-terminal-tab-id", "main"],
+  ["data-terminal-tab-seq", "5"],
+  ["data-terminal-tab-buffer", Buffer.from("~ $ ", "utf8").toString("base64")],
+]);
+const tabGroupEl = {
+  getAttribute(k) { return tabGroupAttrs.get(k) || ""; },
+  setAttribute(k, v) { tabGroupAttrs.set(k, String(v)); },
+};
+const consoleEl = {
+  attrs: new Map([
+    ["data-terminal-agent", "morgan"],
+    ["data-terminal-active-tab", "main"],
+    ["data-pending", ""],
+  ]),
+  getAttribute(k) { return this.attrs.get(k) || ""; },
+  hasAttribute(k) { return this.attrs.has(k); },
+  setAttribute(k, v) { this.attrs.set(k, String(v)); },
+  removeAttribute(k) { this.attrs.delete(k); },
+};
+
+const sandbox = {
+  console,
+  Map,
+  Set,
+  WeakSet,
+  Element: class Element {},
+  HTMLTextAreaElement: class HTMLTextAreaElement {},
+  CSS: { escape: (s) => s },
+  TextDecoder,
+  TextEncoder,
+  Uint8Array,
+  atob: (b64) => Buffer.from(b64, "base64").toString("binary"),
+  btoa: (bin) => Buffer.from(bin, "binary").toString("base64"),
+  requestAnimationFrame: () => 1,
+  window: { addEventListener() {}, devicePixelRatio: 1 },
+  document: { activeElement: null, addEventListener() {} },
+  $: (sel) => {
+    if (sel === "[data-terminal-console]") return consoleEl;
+    if (sel.includes("[data-terminal-tab-group]")) return tabGroupEl;
+    return null;
+  },
+  $$: () => [],
+  onEvent(name, fn) {
+    if (name === "terminal.updated") sseHandler = fn;
+  },
+};
+
+vm.runInNewContext(
+  src + "\n;wireTerminal(); globalThis.__test = { getOrSeedScreen, seedScreenFromBuffer };",
+  sandbox
+);
+
+assert.equal(typeof sseHandler, "function");
+
+// While consoleEl has `data-pending` (in-flight refresh), an incoming SSE pty_output event
+// for the newly selected agent must NOT seed from the previous agent's DOM tabGroup first
+// and then append the new prompt on top of it (which would produce `~ $ ~ $ `).
+sseHandler({
+  agent_id: "morgan",
+  status: "pty_output",
+  tab_id: "main",
+  seq: 6,
+  chunk_b64: Buffer.from("~ $ ", "utf8").toString("base64"),
+});
+
+const screen = sandbox.__test.getOrSeedScreen("morgan", "main");
+assert.equal(
+  screen.tailText(5),
+  "~ $",
+  "prompt must appear once (`~ $`), never duplicated (`~ $ ~ $`)"
+);
+"#;
+
+    let output = match Command::new("node")
+        .arg("--input-type=module")
+        .arg("-e")
+        .arg(script)
+        .current_dir(&manifest)
+        .output()
+    {
+        Ok(out) => out,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+        Err(err) => panic!("failed to run node: {err}"),
+    };
+    assert!(
+        output.status.success(),
+        "node harness failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn terminal_screen_reconciles_unseeded_sse_chunks_vault_respawn_and_stale_agent_dom() {
+    let bootstrap = sample_bootstrap(CosmosView::Field);
+    let model = TerminalConsoleModel {
+        selected_agent_id: "helios".into(),
+        enabled: true,
+        active_tab_id: "main".into(),
+        tabs: vec![TerminalTabView::default()],
+        exec_runs: Vec::new(),
+        drawer_open: true,
+        notice: None,
+    };
+    let html = terminal_console_html(&bootstrap, &model);
+    assert!(
+        html.contains("data-terminal-tab-agent=\"helios\""),
+        "SSR tab group must stamp data-terminal-tab-agent to prevent cross-agent buffer seeding"
+    );
+
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = r#"
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import vm from "node:vm";
+
+const src = fs.readFileSync(path.join(process.cwd(), "src/js/96_terminal.js"), "utf8");
+
+let sseHandler = null;
+const tabGroupAttrs = new Map([
+  ["data-terminal-tab-agent", "jamie"],
+  ["data-terminal-tab-id", "main"],
+  ["data-terminal-tab-seq", "5"],
+  ["data-terminal-tab-buffer", Buffer.from("\x1b[?2004h~ $ ", "utf8").toString("base64")],
+]);
+const tabGroupEl = {
+  getAttribute(k) { return tabGroupAttrs.get(k) || ""; },
+  setAttribute(k, v) { tabGroupAttrs.set(k, String(v)); },
+};
+const consoleEl = {
+  attrs: new Map([
+    ["data-terminal-agent", "casey"],
+    ["data-terminal-active-tab", "main"],
+  ]),
+  getAttribute(k) { return this.attrs.get(k) || ""; },
+  hasAttribute(k) { return this.attrs.has(k); },
+  setAttribute(k, v) { this.attrs.set(k, String(v)); },
+  removeAttribute(k) { this.attrs.delete(k); },
+};
+
+const sandbox = {
+  console,
+  Map,
+  Set,
+  WeakSet,
+  Element: class Element {},
+  HTMLTextAreaElement: class HTMLTextAreaElement {},
+  CSS: { escape: (s) => s },
+  TextDecoder,
+  TextEncoder,
+  Uint8Array,
+  atob: (b64) => Buffer.from(b64, "base64").toString("binary"),
+  btoa: (bin) => Buffer.from(bin, "binary").toString("base64"),
+  requestAnimationFrame: () => 1,
+  window: { addEventListener() {}, devicePixelRatio: 1 },
+  document: { activeElement: null, addEventListener() {} },
+  $: (sel) => {
+    if (sel === "[data-terminal-console]") return consoleEl;
+    if (sel.includes("[data-terminal-tab-group]")) return tabGroupEl;
+    return null;
+  },
+  $$: () => [],
+  onEvent(name, fn) {
+    if (name === "terminal.updated") sseHandler = fn;
+  },
+};
+
+vm.runInNewContext(
+  src + "\n;wireTerminal(); globalThis.__test = { getOrSeedScreen, seedScreenFromBuffer };",
+  sandbox
+);
+
+// 1. Even if `data-pending` is absent (e.g. after a failed refresh), a stale DOM tabGroup stamped
+//    for `jamie` must NEVER seed `casey`'s screen before `casey`'s SSE prompt arrives.
+sseHandler({
+  agent_id: "casey",
+  status: "pty_output",
+  tab_id: "main",
+  seq: 6,
+  chunk_b64: Buffer.from("\x1b[?2004h~ $ ", "utf8").toString("base64"),
+});
+let caseyScreen = sandbox.__test.getOrSeedScreen("casey", "main");
+assert.equal(
+  caseyScreen.tailText(5),
+  "~ $",
+  "casey must never inherit jamie's prompt and double into `~ $ ~ $`"
+);
+
+// 2. Suppose a browser reload happened when `riley`'s tab already had history up to seq=10,
+//    then an incremental SSE chunk seq=11 arrived while unseeded, and then `/ui/terminal`
+//    delivered the authoritative snapshot at seq=11 (or seq=10 while seq=11 already arrived).
+sseHandler({
+  agent_id: "riley",
+  status: "pty_output",
+  tab_id: "main",
+  seq: 11,
+  chunk_b64: Buffer.from("~ $ ", "utf8").toString("base64"),
+});
+// Server snapshot captured at seq=10 (`echo ok\r\n`), while SSE seq=11 (`~ $ `) already arrived:
+tabGroupAttrs.set("data-terminal-tab-agent", "riley");
+tabGroupAttrs.set("data-terminal-tab-seq", "10");
+tabGroupAttrs.set(
+  "data-terminal-tab-buffer",
+  Buffer.from("\x1b[?2004h~ $ echo ok\r\nok\r\n", "utf8").toString("base64")
+);
+consoleEl.setAttribute("data-terminal-agent", "riley");
+const rileyScreen = sandbox.__test.getOrSeedScreen("riley", "main");
+assert.equal(
+  rileyScreen.tailText(5),
+  "~ $ echo ok\nok\n~ $",
+  "unseeded screen must seed full snapshot at seq=10 and replay strictly newer SSE chunk seq=11 once"
+);
+assert.equal(rileyScreen.seq, 11);
+
+// 3. Vault secret respawn sequence (`\x1b[?2004h~ $ ` + `\r\x1b[2K` + `\x1b[?2004h~ $ `)
+//    renders a single `~ $` both via live SSE chunks and via full snapshot seeding.
+sseHandler({
+  agent_id: "casey",
+  status: "pty_output",
+  tab_id: "main",
+  seq: 7,
+  chunk_b64: Buffer.from("\r\x1b[2K", "utf8").toString("base64"),
+});
+sseHandler({
+  agent_id: "casey",
+  status: "pty_output",
+  tab_id: "main",
+  seq: 8,
+  chunk_b64: Buffer.from("\x1b[?2004h~ $ ", "utf8").toString("base64"),
+});
+caseyScreen = sandbox.__test.getOrSeedScreen("casey", "main");
+assert.equal(caseyScreen.tailText(5), "~ $", "live Vault respawn must not duplicate `~ $`");
+
+const seededRespawn = sandbox.__test.seedScreenFromBuffer(
+  "casey",
+  "main",
+  8,
+  Buffer.from("\x1b[?2004h~ $ \r\x1b[2K\x1b[?2004h~ $ ", "utf8").toString("base64")
+);
+assert.equal(seededRespawn.tailText(5), "~ $", "snapshot after Vault respawn must render `~ $` once");
+"#;
+
+    let output = match Command::new("node")
+        .arg("--input-type=module")
+        .arg("-e")
+        .arg(script)
+        .current_dir(&manifest)
+        .output()
+    {
+        Ok(out) => out,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+        Err(err) => panic!("failed to run node: {err}"),
+    };
+    assert!(
+        output.status.success(),
+        "node harness failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn terminal_windows_altgr_and_dead_key_tilde_sequences_send_expected_pty_input() {
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = r#"
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import vm from "node:vm";
+
+const src = fs.readFileSync(path.join(process.cwd(), "src/js/96_terminal.js"), "utf8");
+
+class Element {
+  matches() { return false; }
+  closest() { return null; }
+}
+class HTMLTextAreaElement extends Element {}
+
+const sinkEl = new HTMLTextAreaElement();
+sinkEl.value = "";
+sinkEl.focus = () => { sandbox.document.activeElement = sinkEl; };
+sinkEl.matches = (sel) => sel === "[data-terminal-key-sink]";
+
+const dialogEl = new Element();
+dialogEl.open = true;
+dialogEl.close = () => { dialogEl.open = false; };
+dialogEl.removeAttribute = (k) => { if (k === "open") dialogEl.open = false; };
+
+const tabGroupAttrs = new Map([
+  ["data-terminal-tab-id", "main"],
+  ["data-terminal-tab-seq", "1"],
+  ["data-terminal-tab-buffer", Buffer.from("~ $ ", "utf8").toString("base64")],
+]);
+const tabGroupEl = {
+  getAttribute(k) { return tabGroupAttrs.get(k) || ""; },
+  setAttribute(k, v) { tabGroupAttrs.set(k, String(v)); },
+};
+
+const consoleEl = {
+  attrs: new Map([
+    ["data-terminal-agent", "morgan"],
+    ["data-terminal-active-tab", "main"],
+    ["data-terminal-active-input-path", "/api/agents/morgan/terminal/tabs/main/input"],
+  ]),
+  getAttribute(k) { return this.attrs.get(k) || ""; },
+  hasAttribute(k) { return this.attrs.has(k); },
+  setAttribute(k, v) { this.attrs.set(k, String(v)); },
+  removeAttribute(k) { this.attrs.delete(k); },
+};
+
+const listeners = new Map();
+const sentInputs = [];
+
+const sandbox = {
+  console,
+  Map,
+  Set,
+  WeakSet,
+  Element,
+  HTMLTextAreaElement,
+  CSS: { escape: (s) => s },
+  TextDecoder,
+  TextEncoder,
+  Uint8Array,
+  setTimeout,
+  clearTimeout,
+  atob: (b64) => Buffer.from(b64, "base64").toString("binary"),
+  btoa: (bin) => Buffer.from(bin, "binary").toString("base64"),
+  requestAnimationFrame: () => 1,
+  window: { addEventListener() {}, devicePixelRatio: 1 },
+  document: {
+    activeElement: sinkEl,
+    addEventListener(type, fn) {
+      listeners.set(type, fn);
+    },
+  },
+  $: (sel) => {
+    if (sel === "[data-terminal-dialog]") return dialogEl;
+    if (sel === "[data-terminal-console]") return consoleEl;
+    if (sel === "[data-terminal-key-sink]") return sinkEl;
+    if (sel.includes("[data-terminal-tab-group]")) return tabGroupEl;
+    return null;
+  },
+  $$: () => [],
+  onEvent() {},
+  postJson: async (_path, body) => {
+    const decoded = Buffer.from(body.data_b64, "base64").toString("utf8");
+    sentInputs.push(decoded);
+    return { ok: true, json: {} };
+  },
+};
+
+vm.runInNewContext(src + "\n;wireTerminal();", sandbox);
+
+const onKeydown = listeners.get("keydown");
+const onInput = listeners.get("input");
+assert.equal(typeof onKeydown, "function");
+assert.equal(typeof onInput, "function");
+
+function makeKeyEvent(props) {
+  let defaultPrevented = false;
+  return {
+    key: "",
+    code: "",
+    ctrlKey: false,
+    altKey: false,
+    shiftKey: false,
+    metaKey: false,
+    isComposing: false,
+    keyCode: 0,
+    get defaultPrevented() { return defaultPrevented; },
+    preventDefault() { defaultPrevented = true; },
+    getModifierState(mod) {
+      if (mod === "AltGraph") return Boolean(this.ctrlKey && this.altKey);
+      return false;
+    },
+    ...props,
+  };
+}
+
+// 1. Windows AZERTY in Chromium: pressing AltGr + 2 dispatches `keydown` with `event.key === "é"`
+//    (or "Dead") and `ctrlKey: true, altKey: true`, followed by Space (`event.key === " "`).
+//    When `sink` is focused, `keydown` must NEVER call `preventDefault()` or send "é" / " ",
+//    allowing the native `<textarea data-terminal-key-sink>` `input` event to emit "~".
+sentInputs.length = 0;
+const altGr2First = makeKeyEvent({ key: "é", code: "Digit2", ctrlKey: true, altKey: true, keyCode: 50 });
+await onKeydown(altGr2First);
+assert.equal(altGr2First.defaultPrevented, false, "AltGr+2 keydown must not call preventDefault()");
+assert.deepEqual(sentInputs, [], "AltGr+2 keydown must never send 'é'");
+
+const spaceAfterDead = makeKeyEvent({ key: " ", code: "Space", ctrlKey: false, altKey: false, keyCode: 32 });
+await onKeydown(spaceAfterDead);
+assert.equal(
+  spaceAfterDead.defaultPrevented,
+  false,
+  "Space keydown when sink is focused must not call preventDefault() and cancel native WM_CHAR '~'"
+);
+sinkEl.value = "~";
+await onInput({ target: sinkEl, isComposing: false });
+assert.deepEqual(sentInputs, ["~"], "AltGr+2 then Space must send '~', never 'é' or ' '");
+
+// 2. Windows AZERTY repeated AltGr + 2 (`~~~~~~~~`): 8 presses of AltGr + 2 (4 pairs),
+//    where Chromium fires `keydown` with `key: "é", ctrlKey: true, altKey: true` on each press
+//    and Windows `TranslateMessage` emits `"~~"` into `sink` on every 2nd press.
+//    Must produce `"~~~~~~~~"` and NEVER `"éé~éé~éé~"`.
+sentInputs.length = 0;
+for (let pair = 0; pair < 4; pair += 1) {
+  const press1 = makeKeyEvent({ key: "é", code: "Digit2", ctrlKey: true, altKey: true, keyCode: 50 });
+  await onKeydown(press1);
+  assert.equal(press1.defaultPrevented, false);
+
+  const press2 = makeKeyEvent({ key: "é", code: "Digit2", ctrlKey: true, altKey: true, keyCode: 50 });
+  await onKeydown(press2);
+  assert.equal(press2.defaultPrevented, false);
+
+  sinkEl.value = "~~";
+  await onInput({ target: sinkEl, isComposing: false });
+}
+assert.equal(sentInputs.join(""), "~~~~~~~~", "8 presses of AltGr+2 must produce '~~~~~~~~', never 'éé~éé~éé~'");
+
+// 3. Windows AZERTY: AltGr + 2 followed by '/' (e.g. `cd ~/`) -> browser fires `input` with "~/"
+sentInputs.length = 0;
+await onKeydown(makeKeyEvent({ key: "Dead", code: "Digit2", ctrlKey: true, altKey: true, keyCode: 50 }));
+const slashAfterDead = makeKeyEvent({ key: "/", code: "Slash", ctrlKey: false, altKey: false, keyCode: 191 });
+await onKeydown(slashAfterDead);
+assert.equal(slashAfterDead.defaultPrevented, false);
+sinkEl.value = "~/";
+await onInput({ target: sinkEl, isComposing: false });
+assert.deepEqual(sentInputs, ["~/"], "AltGr+2 then '/' must send '~/'");
+
+// 4. AltGr + 7 producing backtick (`ctrlKey: true, altKey: true, key: "\`"`) must NOT close the terminal modal
+sentInputs.length = 0;
+const altGrBacktick = makeKeyEvent({ key: "`", code: "Digit7", ctrlKey: true, altKey: true });
+await onKeydown(altGrBacktick);
+assert.equal(dialogEl.open, true, "AltGr + ` must not trigger Ctrl+` modal close");
+sinkEl.value = "`";
+await onInput({ target: sinkEl, isComposing: false });
+assert.deepEqual(sentInputs, ["`"]);
+
+// 5. Fallback when `sink` was not yet focused before `keydown`: focuses `sink` and sends plain key
+sentInputs.length = 0;
+sandbox.document.activeElement = dialogEl;
+const unfocusedPlainKey = makeKeyEvent({ key: "a", code: "KeyA", ctrlKey: false, altKey: false });
+await onKeydown(unfocusedPlainKey);
+assert.equal(sandbox.document.activeElement, sinkEl, "keydown must focus sink when unfocused");
+assert.equal(unfocusedPlainKey.defaultPrevented, true);
+assert.deepEqual(sentInputs, ["a"]);
+"#;
+
+    let output = match Command::new("node")
+        .arg("--input-type=module")
+        .arg("-e")
+        .arg(script)
+        .current_dir(&manifest)
+        .output()
+    {
+        Ok(out) => out,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+        Err(err) => panic!("failed to run node: {err}"),
+    };
+    assert!(
+        output.status.success(),
+        "node harness failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn vt_screen_clamps_pathological_csi_repeat_counts_and_avoids_bare_css_escape() {
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    let term_js = SHELL_JS_MODULES
+        .iter()
+        .find(|(name, _)| *name == "96_terminal.js")
+        .map(|(_, src)| *src)
+        .expect("96_terminal.js");
+    assert!(
+        !term_js.contains("CSS.escape("),
+        "96_terminal.js must use cssEscape() from 10_core.js instead of bare CSS.escape()"
+    );
+
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = r#"
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import vm from "node:vm";
+
+const js96 = fs.readFileSync("src/js/96_terminal.js", "utf8");
+
+class Element {}
+class HTMLTextAreaElement extends Element {}
+
+const queriedSelectors = [];
+const sandbox = {
+  console,
+  Map,
+  Set,
+  WeakSet,
+  Element,
+  HTMLTextAreaElement,
+  CSS: undefined,
+  TextDecoder,
+  TextEncoder,
+  Uint8Array,
+  setTimeout,
+  clearTimeout,
+  atob: (b64) => Buffer.from(b64, "base64").toString("binary"),
+  btoa: (bin) => Buffer.from(bin, "binary").toString("base64"),
+  requestAnimationFrame: () => 1,
+  window: { addEventListener() {}, devicePixelRatio: 1 },
+  document: { activeElement: null, addEventListener() {} },
+  $: (sel) => {
+    queriedSelectors.push(sel);
+    return null;
+  },
+  $$: () => [],
+  onEvent() {},
+  postJson: async () => ({ ok: true, json: {} }),
+};
+
+const api = vm.runInNewContext(`${js96}\n;({ VtScreen, appendExecOutputChunk });`, sandbox);
+const vt = new api.VtScreen(120, 36);
+const start = Date.now();
+vt.feedText("hello\r\n");
+vt.feedText("\x1b[999999999S");
+vt.feedText("\x1b[999999999T");
+vt.feedText("\x1b[999999999L");
+vt.feedText("\x1b[999999999M");
+vt.feedText("\x1b[999999999@");
+const elapsedMs = Date.now() - start;
+assert.ok(elapsedMs < 500, `pathological CSI repeat took too long: ${elapsedMs}ms`);
+assert.equal(vt.grid.length, 36);
+assert.equal(vt.grid[0].length, 120);
+
+// Also verify selector escaping works when global `CSS` is undefined:
+api.appendExecOutputChunk({}, 'exec"quote\\1', "aGk=");
+assert.equal(queriedSelectors[0], '[data-terminal-exec-output="exec\\"quote\\\\1"]');
+"#;
+
+    let output = match Command::new("node")
+        .arg("--input-type=module")
+        .arg("-e")
+        .arg(script)
+        .current_dir(&manifest)
+        .output()
+    {
+        Ok(out) => out,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+        Err(err) => panic!("failed to run node: {err}"),
+    };
+    assert!(
+        output.status.success(),
+        "vt_screen CSI bounds harness failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn terminal_paste_chunks_large_payloads_under_server_input_cap() {
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = r#"
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import vm from "node:vm";
+
+const src = fs.readFileSync(path.join(process.cwd(), "src/js/96_terminal.js"), "utf8");
+
+const MAX_SERVER_INPUT_BYTES = 64 * 1024;
+const EXPECTED_CLIENT_CHUNK_MAX_BYTES = 32 * 1024;
+
+const docListeners = new Map();
+const postedInputs = [];
+const rejectedInputs = [];
+let postHook = null;
+
+const dialogEl = { open: true, getAttribute: () => "/ui/terminal" };
+const consoleEl = {
+  attrs: new Map([
+    ["data-terminal-agent", "helios"],
+    ["data-terminal-active-tab", "main"],
+    ["data-terminal-active-input-path", "/api/agents/helios/terminal/tabs/main/input"],
+  ]),
+  getAttribute(k) { return this.attrs.get(k) || ""; },
+  setAttribute(k, v) { this.attrs.set(k, String(v)); },
+  removeAttribute(k) { this.attrs.delete(k); },
+};
+
+const sandbox = {
+  console,
+  Map,
+  Set,
+  WeakSet,
+  Element: class Element {},
+  HTMLTextAreaElement: class HTMLTextAreaElement {},
+  CSS: { escape: (s) => s },
+  TextDecoder,
+  TextEncoder,
+  Uint8Array,
+  atob: (b64) => Buffer.from(b64, "base64").toString("binary"),
+  btoa: (bin) => Buffer.from(bin, "binary").toString("base64"),
+  requestAnimationFrame: () => 1,
+  postJson: async (url, body) => {
+    const rawBytes = Buffer.from(body.data_b64, "base64");
+    if (postHook) {
+      const hookReply = await postHook(url, rawBytes);
+      if (hookReply) return hookReply;
+    }
+    if (body.data_b64.length > MAX_SERVER_INPUT_BYTES * 2 || rawBytes.length > MAX_SERVER_INPUT_BYTES) {
+      rejectedInputs.push({ url, byteLength: rawBytes.length });
+      return {
+        ok: false,
+        status: 413,
+        json: { error: { code: "terminal_input_too_large" } },
+      };
+    }
+    postedInputs.push({
+      url,
+      rawBytes,
+      byteLength: rawBytes.length,
+      decoded: rawBytes.toString("utf8"),
+    });
+    return { ok: true, json: {} };
+  },
+  window: { addEventListener() {}, devicePixelRatio: 1 },
+  document: {
+    activeElement: null,
+    addEventListener(type, fn) {
+      docListeners.set(type, fn);
+    },
+  },
+  $: (sel) => {
+    if (sel === "[data-terminal-dialog]") return dialogEl;
+    if (sel === "[data-terminal-console]") return consoleEl;
+    return null;
+  },
+  $$: () => [],
+  onEvent() {},
+};
+
+vm.runInNewContext(
+  src + "\n;wireTerminal(); globalThis.__test = { getOrSeedScreen, sendPtyInput };",
+  sandbox
+);
+
+const pasteHandler = docListeners.get("paste");
+assert.equal(typeof pasteHandler, "function", "wireTerminal must register a paste handler");
+
+// Build a synthetic 23-cluster ~/.kube/config (> 180 KiB) with multi-byte UTF-8 characters
+// (4-byte surrogate-pair emoji 🔑, 3-byte box drawing ─, 2-byte é) straddling 32 KiB boundaries.
+const boundaryBlockA = "a".repeat(EXPECTED_CLIENT_CHUNK_MAX_BYTES - 2) + "🔑" + "\r\n"; // 4-byte char at offset 32766
+const boundaryBlockB = "b".repeat(EXPECTED_CLIENT_CHUNK_MAX_BYTES - 2) + "─" + "\r\n";  // 3-byte char at offset 32766
+const boundaryBlockC = "c".repeat(EXPECTED_CLIENT_CHUNK_MAX_BYTES - 1) + "é" + "\r\n";  // 2-byte char at offset 32767
+const clusters = [];
+for (let i = 1; i <= 23; i += 1) {
+  clusters.push(
+    `- cluster:\r\n` +
+    `    # région-eu-${i} ── clé 🔑\r\n` +
+    `    certificate-authority-data: ${"LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0t".repeat(120)}\r\n` +
+    `    server: https://k8s-cluster-${i}.internal.example:6443\r\n` +
+    `  name: cluster-${i}\r\n`
+  );
+}
+const rawKubeconfig =
+  `apiVersion: v1\r\nkind: Config\r\n# ${boundaryBlockA}# ${boundaryBlockB}# ${boundaryBlockC}clusters:\r\n` +
+  clusters.join("");
+const expectedKubeconfig = rawKubeconfig.replace(/\r\n?/g, "\n");
+assert.ok(
+  Buffer.byteLength(expectedKubeconfig, "utf8") > 180 * 1024,
+  "synthetic 23-cluster kubeconfig must exceed 180 KiB"
+);
+
+// 1. Non-bracketed paste (`cat > ~/.kube/config`):
+await pasteHandler({
+  clipboardData: {
+    getData(mime) {
+      return mime === "text/plain" ? rawKubeconfig : "";
+    },
+  },
+  preventDefault() {},
+});
+
+assert.equal(rejectedInputs.length, 0, "no chunk may exceed the 64 KiB server input cap");
+assert.ok(postedInputs.length >= 6, `expected >= 6 chunks, got ${postedInputs.length}`);
+for (const [idx, item] of postedInputs.entries()) {
+  assert.ok(
+    item.byteLength > 0 && item.byteLength <= EXPECTED_CLIENT_CHUNK_MAX_BYTES,
+    `chunk ${idx} byteLength ${item.byteLength} exceeded ${EXPECTED_CLIENT_CHUNK_MAX_BYTES}`
+  );
+  assert.equal(
+    item.decoded.includes("\uFFFD"),
+    false,
+    `chunk ${idx} corrupted a multi-byte UTF-8 sequence across chunk boundary`
+  );
+}
+const reassembled = Buffer.concat(postedInputs.map((p) => p.rawBytes)).toString("utf8");
+assert.equal(reassembled, expectedKubeconfig, "concatenated chunks must match kubeconfig byte-for-byte");
+
+// 2. Bracketed paste (?2004h) > 96 KiB:
+postedInputs.length = 0;
+const screen = sandbox.__test.getOrSeedScreen("helios", "main");
+screen.feedText("\x1b[?2004h");
+assert.equal(screen.bracketedPaste, true);
+
+const bracketedBody = ("cluster-entry-🔑-é-─-" + "x".repeat(90) + "\r\n").repeat(950);
+const expectedBracketedBody = bracketedBody.replace(/\r\n?/g, "\n");
+await pasteHandler({
+  clipboardData: {
+    getData(mime) {
+      return mime === "text/plain" ? bracketedBody : "";
+    },
+  },
+  preventDefault() {},
+});
+
+assert.equal(rejectedInputs.length, 0);
+assert.ok(postedInputs.length >= 3, `expected >= 3 chunks in bracketed mode, got ${postedInputs.length}`);
+for (const item of postedInputs) {
+  assert.ok(item.byteLength <= EXPECTED_CLIENT_CHUNK_MAX_BYTES);
+  assert.equal(item.decoded.includes("\uFFFD"), false);
+}
+assert.ok(postedInputs[0].decoded.startsWith("\x1b[200~"), "first chunk must open bracketed paste");
+assert.ok(
+  postedInputs[postedInputs.length - 1].decoded.endsWith("\x1b[201~"),
+  "last chunk must close bracketed paste"
+);
+assert.equal(
+  Buffer.concat(postedInputs.map((p) => p.rawBytes)).toString("utf8"),
+  `\x1b[200~${expectedBracketedBody}\x1b[201~`
+);
+
+// 3. FIFO ordering when Ctrl+D (\x04) is pressed while chunk 1 is in flight:
+postedInputs.length = 0;
+screen.feedText("\x1b[?2004l");
+let injectedEof = false;
+postHook = async () => {
+  if (!injectedEof) {
+    injectedEof = true;
+    // Enqueue Ctrl+D while chunk 1's HTTP request is still awaiting completion.
+    void sandbox.__test.sendPtyInput("\x04");
+  }
+  return null;
+};
+const fifoBody = "z".repeat(70 * 1024) + "\n";
+await sandbox.__test.sendPtyInput(fifoBody);
+postHook = null;
+
+assert.ok(postedInputs.length >= 3);
+assert.equal(
+  Buffer.concat(postedInputs.map((p) => p.rawBytes)).toString("utf8"),
+  fifoBody + "\x04",
+  "concurrent Ctrl+D must be flushed strictly after all paste chunks"
+);
+
+// 4. Failed chunk aborts remaining queued chunks of that paste instead of writing partial tail:
+postedInputs.length = 0;
+let callCount = 0;
+postHook = async () => {
+  callCount += 1;
+  if (callCount === 1) {
+    return { ok: false, status: 503, json: { error: { code: "store_busy" } } };
+  }
+  return null;
+};
+await sandbox.__test.sendPtyInput("q".repeat(80 * 1024));
+postHook = null;
+assert.equal(callCount, 1, "failed chunk must abort remaining queued paste chunks");
+assert.equal(postedInputs.length, 0);
+"#;
+
+    let output = match Command::new("node")
+        .arg("--input-type=module")
+        .arg("-e")
+        .arg(script)
+        .current_dir(&manifest)
+        .output()
+    {
+        Ok(out) => out,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+        Err(err) => panic!("failed to run node: {err}"),
+    };
+    assert!(
+        output.status.success(),
+        "terminal paste chunking node harness failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

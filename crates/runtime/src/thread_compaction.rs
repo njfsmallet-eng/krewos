@@ -1,0 +1,606 @@
+//! Thread compaction (summary + watermark) without deleting raw messages.
+
+use crate::agent_loop::{ByokCredentials, OneTurnLlmBackend, StubByokProvider};
+use crate::agent_memory::agent_memory_system_content;
+use crate::compile_turn_messages::{COMPILED_MESSAGES_MAX_CHARS, THREAD_HISTORY_MAX_MESSAGES};
+use crate::openai_compat::{ChatCompletionMessage, OpenAiCompatError};
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+use crate::agent_identity::GROUP_CANAL_USER_SPEAKER_LABEL;
+use crate::store::{
+    MAX_LLM_CONTEXT_MESSAGES, Message, MessageRole, SqliteStore, ThreadCompactionState, ThreadKind,
+};
+
+/// Recent transcript rows kept after the watermark for LLM compile.
+pub const THREAD_COMPACTION_TAIL_MESSAGES: usize = 16;
+
+/// Prefix for deterministic stub summaries (integration tests).
+pub const STUB_COMPACTION_SUMMARY_PREFIX: &str = "krewos-stub-thread-summary:";
+
+/// Whether the full store transcript (+ current user) would exceed soft caps.
+pub fn thread_would_exceed_soft_caps(
+    skill_instructions: Option<&str>,
+    agent_memory: Option<&str>,
+    thread_history: &[Message],
+    current_user_text: &str,
+) -> bool {
+    let mut transcript: Vec<ChatCompletionMessage> = thread_history
+        .iter()
+        .filter_map(|row| {
+            let body = row.body.trim();
+            if body.is_empty() {
+                return None;
+            }
+            Some(ChatCompletionMessage::system_user(
+                row.role.as_str(),
+                body.to_string(),
+            ))
+        })
+        .collect();
+    let current = current_user_text.trim();
+    if !current.is_empty() {
+        let already_last = transcript
+            .last()
+            .is_some_and(|m| m.role == "user" && m.content.trim() == current);
+        if !already_last {
+            transcript.push(ChatCompletionMessage::system_user(
+                "user",
+                current.to_string(),
+            ));
+        }
+    }
+    transcript.len() > THREAD_HISTORY_MAX_MESSAGES
+        || skill_instructions.map(str::len).unwrap_or(0)
+            + agent_memory
+                .filter(|m| !m.trim().is_empty())
+                .map(|m| agent_memory_system_content(m).len())
+                .unwrap_or(0)
+            + transcript.iter().map(|m| m.content.len()).sum::<usize>()
+            > COMPILED_MESSAGES_MAX_CHARS
+}
+
+/// Messages strictly after `summary_through_id` in store order (empty when watermark missing/unknown).
+pub fn messages_after_watermark(
+    thread_history: &[Message],
+    summary_through_id: Option<&str>,
+) -> Vec<Message> {
+    let Some(through_id) = summary_through_id.filter(|id| !id.trim().is_empty()) else {
+        return thread_history.to_vec();
+    };
+    let Some(idx) = thread_history.iter().position(|m| m.id == through_id) else {
+        return thread_history.to_vec();
+    };
+    thread_history[idx + 1..].to_vec()
+}
+
+/// Group turns: drop user rows persisted after `current_user_message_id` (later queued turns).
+///
+/// Group POSTs persist the user row immediately while agent work waits in the per-thread queue, so
+/// The store can already hold the next turn's user line. Assistant rows of the running turn
+/// Sort before it and are kept. Unknown id → history unchanged.
+pub fn history_through_current_user_turn(
+    thread_history: Vec<Message>,
+    current_user_message_id: &str,
+) -> Vec<Message> {
+    let Some(idx) = thread_history
+        .iter()
+        .position(|m| m.id == current_user_message_id)
+    else {
+        return thread_history;
+    };
+    thread_history
+        .into_iter()
+        .enumerate()
+        .filter(|(i, m)| *i <= idx || m.role != MessageRole::User)
+        .map(|(_, m)| m)
+        .collect()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompactionPlan {
+    pub new_summary_through_id: String,
+    pub messages_to_summarize: Vec<Message>,
+    pub prior_summary: Option<String>,
+    /// Watermark the plan was built from; apply is skipped when it moved meanwhile.
+    pub base_summary_through_id: Option<String>,
+    /// Group canals: member id → display name for summary speaker labels (empty for DMs).
+    pub speaker_names: HashMap<String, String>,
+}
+
+/// Build a compaction plan when soft caps would be exceeded and a prefix can be summarized.
+pub(crate) fn causal_compaction_state(
+    history: &[Message],
+    state: ThreadCompactionState,
+) -> ThreadCompactionState {
+    if state
+        .summary_through_id
+        .as_ref()
+        .is_some_and(|id| history.iter().any(|row| &row.id == id))
+    {
+        state
+    } else {
+        ThreadCompactionState::default()
+    }
+}
+
+/// Pin the current input and exclude queued inputs from summarization.
+pub(crate) fn plan_thread_compaction_at_turn(
+    history: &[Message],
+    state: &ThreadCompactionState,
+    current_id: &str,
+) -> Option<CompactionPlan> {
+    let current_index = history.iter().position(|row| row.id == current_id)?;
+    let causal = history_through_current_user_turn(history.to_vec(), current_id);
+    let state = causal_compaction_state(&causal, state.clone());
+    let mut plan = plan_thread_compaction(&causal, &state)?;
+    plan.messages_to_summarize.retain(|row| {
+        history[..current_index]
+            .iter()
+            .any(|older| older.id == row.id)
+    });
+    plan.new_summary_through_id = plan.messages_to_summarize.last()?.id.clone();
+    Some(plan)
+}
+
+pub(crate) struct TurnCompactionRequest<'a> {
+    pub skill_instructions: Option<&'a str>,
+    pub agent_memory: Option<&'a str>,
+    pub current_user_text: &'a str,
+    pub current_user_message_id: &'a str,
+}
+
+pub(crate) fn plan_thread_compaction_at_turn_in_store(
+    store: &SqliteStore,
+    thread_id: &str,
+    input: &TurnCompactionRequest<'_>,
+) -> Option<CompactionPlan> {
+    let state = store.get_thread_compaction(thread_id).ok()?;
+    let watermark = (!state.summary.trim().is_empty())
+        .then_some(state.summary_through_id.as_deref())
+        .flatten();
+    let mut history = store
+        .list_messages_for_thread_from_watermark(thread_id, watermark, MAX_LLM_CONTEXT_MESSAGES)
+        .ok()?;
+    if watermark.is_some()
+        && !history
+            .iter()
+            .any(|m| m.id == input.current_user_message_id)
+    {
+        history = store
+            .list_messages_for_thread_from_watermark(thread_id, None, MAX_LLM_CONTEXT_MESSAGES)
+            .ok()?;
+    }
+    let causal = history_through_current_user_turn(history.clone(), input.current_user_message_id);
+    let total_messages = store.count_messages_for_thread(thread_id).unwrap_or(0) as usize;
+    let exceeds_caps = (watermark.is_some() && total_messages > THREAD_HISTORY_MAX_MESSAGES)
+        || thread_would_exceed_soft_caps(
+            input.skill_instructions,
+            input.agent_memory,
+            &causal,
+            input.current_user_text,
+        );
+    if !exceeds_caps {
+        return None;
+    }
+    let mut plan = plan_thread_compaction_at_turn(&history, &state, input.current_user_message_id)?;
+    plan.base_summary_through_id = state.summary_through_id;
+    plan.speaker_names = group_speaker_names(store, thread_id);
+    Some(plan)
+}
+
+/// Build a compaction plan when soft caps would be exceeded and a prefix can be summarized.
+pub fn plan_thread_compaction(
+    thread_history: &[Message],
+    compaction: &ThreadCompactionState,
+) -> Option<CompactionPlan> {
+    if thread_history.len() <= THREAD_COMPACTION_TAIL_MESSAGES {
+        return None;
+    }
+    let tail_start = thread_history.len() - THREAD_COMPACTION_TAIL_MESSAGES;
+    let new_through_id = thread_history[tail_start - 1].id.clone();
+
+    let after_watermark =
+        messages_after_watermark(thread_history, compaction.summary_through_id.as_deref());
+    if after_watermark.is_empty() {
+        return None;
+    }
+    let tail_first_id = thread_history[tail_start].id.clone();
+    let messages_to_summarize: Vec<Message> = after_watermark
+        .iter()
+        .take_while(|m| m.id != tail_first_id)
+        .cloned()
+        .collect();
+    if messages_to_summarize.is_empty() {
+        return None;
+    }
+    if compaction
+        .summary_through_id
+        .as_deref()
+        .is_some_and(|id| id == new_through_id)
+    {
+        return None;
+    }
+
+    Some(CompactionPlan {
+        new_summary_through_id: new_through_id,
+        messages_to_summarize,
+        prior_summary: (!compaction.summary.trim().is_empty()).then(|| compaction.summary.clone()),
+        base_summary_through_id: compaction.summary_through_id.clone(),
+        speaker_names: HashMap::new(),
+    })
+}
+
+/// One line per row. With `speaker_names` (group canal), rows are labelled `User` / member name.
+fn format_messages_for_summary(
+    messages: &[Message],
+    speaker_names: &HashMap<String, String>,
+) -> String {
+    let mut out = String::new();
+    for msg in messages {
+        let speaker = msg.agent_id.as_ref().and_then(|id| speaker_names.get(id));
+        let label = match (msg.role, speaker) {
+            (MessageRole::User, _) if !speaker_names.is_empty() => GROUP_CANAL_USER_SPEAKER_LABEL,
+            (MessageRole::Assistant, Some(name)) => name.as_str(),
+            (MessageRole::User | MessageRole::Assistant | MessageRole::System, _) => {
+                msg.role.as_str()
+            }
+        };
+        out.push_str(label);
+        out.push_str(": ");
+        out.push_str(msg.body.trim());
+        out.push('\n');
+    }
+    out
+}
+
+fn summarization_chat_messages(
+    prior_summary: Option<&str>,
+    batch: &[Message],
+    speaker_names: &HashMap<String, String>,
+) -> Vec<ChatCompletionMessage> {
+    let mut user_body = String::from(
+        "Summarize the conversation excerpt below for future context. \
+Be concise; preserve facts, decisions, and open questions. \
+Reply with summary text only.\n\n",
+    );
+    if let Some(prior) = prior_summary.filter(|s| !s.trim().is_empty()) {
+        user_body.push_str("Prior summary:\n");
+        user_body.push_str(prior.trim());
+        user_body.push_str("\n\nNew messages:\n");
+    }
+    user_body.push_str(&format_messages_for_summary(batch, speaker_names));
+    vec![
+        ChatCompletionMessage::system_user(
+            "system",
+            "You compress chat transcripts into durable summaries.",
+        ),
+        ChatCompletionMessage::system_user("user", user_body),
+    ]
+}
+
+/// Run summarization LLM (stub or OpenAI-compat). Fail-soft: returns `None` on any error.
+pub fn summarize_for_compaction(
+    llm: &OneTurnLlmBackend,
+    byok: &ByokCredentials,
+    plan: &CompactionPlan,
+) -> Option<String> {
+    match llm {
+        OneTurnLlmBackend::Stub(provider) => Some(stub_compaction_summary(
+            provider,
+            &plan.messages_to_summarize,
+        )),
+        OneTurnLlmBackend::OpenAiCompatible(provider) => {
+            let api_key = byok.api_key().to_string();
+            let provider = provider.clone();
+            let messages = summarization_chat_messages(
+                plan.prior_summary.as_deref(),
+                &plan.messages_to_summarize,
+                &plan.speaker_names,
+            );
+            let result =
+                std::thread::spawn(move || provider.complete_one_turn(&api_key, &messages)).join();
+            match result {
+                Ok(Ok(chunks)) => {
+                    let joined = chunks.join("");
+                    let trimmed = joined.trim();
+                    if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(trimmed.to_string())
+                    }
+                }
+                Ok(Err(OpenAiCompatError::UpstreamFailed { .. })) | Err(_) => None,
+            }
+        }
+    }
+}
+
+fn stub_compaction_summary(_provider: &StubByokProvider, batch: &[Message]) -> String {
+    format!("{}{}", STUB_COMPACTION_SUMMARY_PREFIX, batch.len())
+}
+
+/// Read-only half of compaction: build a plan when soft caps would be exceeded.
+pub fn plan_thread_compaction_in_store(
+    store: &SqliteStore,
+    thread_id: &str,
+    skill_instructions: Option<&str>,
+    agent_memory: Option<&str>,
+    current_user_text: &str,
+) -> Option<CompactionPlan> {
+    let compaction = store.get_thread_compaction(thread_id).unwrap_or_default();
+    let watermark = (!compaction.summary.trim().is_empty())
+        .then_some(compaction.summary_through_id.as_deref())
+        .flatten();
+    let thread_history = store
+        .list_messages_for_thread_from_watermark(thread_id, watermark, MAX_LLM_CONTEXT_MESSAGES)
+        .unwrap_or_default();
+    let total_messages = store.count_messages_for_thread(thread_id).unwrap_or(0) as usize;
+    let exceeds_caps = (watermark.is_some() && total_messages > THREAD_HISTORY_MAX_MESSAGES)
+        || thread_would_exceed_soft_caps(
+            skill_instructions,
+            agent_memory,
+            &thread_history,
+            current_user_text,
+        );
+    if !exceeds_caps {
+        return None;
+    }
+    let mut plan = plan_thread_compaction(&thread_history, &compaction)?;
+    plan.speaker_names = group_speaker_names(store, thread_id);
+    Some(plan)
+}
+
+/// Member id → name for group canals; empty for DMs or on lookup failure (fail-soft).
+fn group_speaker_names(store: &SqliteStore, thread_id: &str) -> HashMap<String, String> {
+    let is_group = store
+        .get_thread(thread_id)
+        .is_ok_and(|thread| thread.kind == ThreadKind::Group);
+    if !is_group {
+        return HashMap::new();
+    }
+    store
+        .list_thread_members(thread_id)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|id| store.get_agent(&id).ok().map(|agent| (id, agent.name)))
+        .collect()
+}
+
+/// Write half of compaction (compare-and-set): only applies when the stored watermark still
+/// Equals the plan's base, so a concurrent compaction is never overwritten by a stale summary.
+pub fn apply_thread_compaction(
+    store: &SqliteStore,
+    thread_id: &str,
+    plan: &CompactionPlan,
+    summary_text: &str,
+) -> bool {
+    let current = store.get_thread_compaction(thread_id).unwrap_or_default();
+    if current.summary_through_id != plan.base_summary_through_id {
+        return false;
+    }
+    store
+        .update_thread_compaction(thread_id, summary_text, &plan.new_summary_through_id)
+        .is_ok()
+}
+
+/// Plan under the store lock, summarize with the lock released, then apply under the lock.
+/// Fail-soft: returns the applied summary, or `None` when nothing was written.
+pub fn compact_thread_with(
+    store: &Mutex<SqliteStore>,
+    thread_id: &str,
+    skill_instructions: Option<&str>,
+    agent_memory: Option<&str>,
+    current_user_text: &str,
+    summarize: impl FnOnce(&CompactionPlan) -> Option<String>,
+) -> Option<String> {
+    let plan = {
+        let guard = store.lock().ok()?;
+        plan_thread_compaction_in_store(
+            &guard,
+            thread_id,
+            skill_instructions,
+            agent_memory,
+            current_user_text,
+        )?
+    };
+    let summary_text = summarize(&plan)?;
+    let guard = store.lock().ok()?;
+    apply_thread_compaction(&guard, thread_id, &plan, &summary_text).then_some(summary_text)
+}
+
+/// Apply compaction to SQLite when needed. Never propagates errors (fail-soft).
+/// Returns the new summary text when compaction was applied successfully.
+pub fn try_compact_thread_in_store(
+    store: &Mutex<SqliteStore>,
+    thread_id: &str,
+    skill_instructions: Option<&str>,
+    agent_memory: Option<&str>,
+    current_user_text: &str,
+    llm: &OneTurnLlmBackend,
+    byok: &ByokCredentials,
+) -> Option<String> {
+    compact_thread_with(
+        store,
+        thread_id,
+        skill_instructions,
+        agent_memory,
+        current_user_text,
+        |plan| summarize_for_compaction(llm, byok, plan),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::MessageRole;
+
+    fn msg(id: &str, body: &str) -> Message {
+        Message {
+            id: id.into(),
+            thread_id: "t".into(),
+            role: MessageRole::User,
+            body: body.into(),
+            created_at: "2026-01-01T00:00:00Z".into(),
+            agent_id: None,
+            turn_status: None,
+        }
+    }
+
+    #[test]
+    fn watermark_splits_tail() {
+        let history: Vec<Message> = (0..20)
+            .map(|i| msg(&format!("m{i}"), &format!("b{i}")))
+            .collect();
+        let tail = messages_after_watermark(&history, Some("m3"));
+        assert_eq!(tail.len(), 16);
+        assert_eq!(tail[0].id, "m4");
+    }
+
+    #[test]
+    fn plan_requires_more_than_tail_rows() {
+        let history: Vec<Message> = (0..10).map(|i| msg(&format!("m{i}"), "x")).collect();
+        let compaction = ThreadCompactionState::default();
+        assert!(plan_thread_compaction(&history, &compaction).is_none());
+    }
+
+    #[test]
+    fn causal_plan_never_summarizes_queued_user_messages_or_the_current_input() {
+        let history: Vec<Message> = (0..70)
+            .map(|i| msg(&format!("m{i}"), &format!("request {i}")))
+            .collect();
+        let plan =
+            plan_thread_compaction_at_turn(&history, &ThreadCompactionState::default(), "m20")
+                .expect("older prefix");
+        assert!(
+            plan.messages_to_summarize
+                .iter()
+                .all(|row| row.id[1..].parse::<usize>().expect("id") < 20)
+        );
+        assert_eq!(plan.new_summary_through_id, "m4");
+        assert!(
+            plan_thread_compaction_at_turn(&history, &ThreadCompactionState::default(), "m0")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_future_summary_cannot_be_used_by_an_earlier_turn() {
+        let history: Vec<Message> = (0..5).map(|i| msg(&format!("m{i}"), "body")).collect();
+        let future = ThreadCompactionState {
+            summary: "future request".into(),
+            summary_through_id: Some("m9".into()),
+        };
+        assert_eq!(
+            causal_compaction_state(&history, future),
+            ThreadCompactionState::default()
+        );
+    }
+}
+
+#[cfg(test)]
+mod lock_scope_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    fn temp_store_path() -> std::path::PathBuf {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "krewos-{}-lock-scope-{}-{n}",
+            module_path!().replace("::", "-"),
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        dir.join("store.sqlite")
+    }
+
+    fn store_with_long_thread() -> (Mutex<SqliteStore>, String) {
+        let store = SqliteStore::open(temp_store_path()).expect("open");
+        store.migrate().expect("migrate");
+        let agent = store.create_agent("Compact").expect("agent");
+        let thread = store.create_thread(&agent.id).expect("thread");
+        for i in 0..20 {
+            store
+                .append_turn_messages(&thread.id, &format!("user-{i}"), &format!("reply-{i}"))
+                .expect("append");
+        }
+        (Mutex::new(store), thread.id)
+    }
+
+    #[test]
+    fn summarizer_runs_without_holding_the_store_lock() {
+        let (store, thread_id) = store_with_long_thread();
+        let mut lock_was_free = false;
+        let applied = compact_thread_with(&store, &thread_id, None, None, "next", |_plan| {
+            lock_was_free = store.try_lock().is_ok();
+            Some("summary".into())
+        });
+        assert!(
+            lock_was_free,
+            "summarization must not run under the store lock"
+        );
+        assert_eq!(applied.as_deref(), Some("summary"));
+    }
+
+    #[test]
+    fn apply_is_skipped_when_the_watermark_moved_during_summarization() {
+        let (store, thread_id) = store_with_long_thread();
+        let applied = compact_thread_with(&store, &thread_id, None, None, "next", |plan| {
+            let guard = store.lock().expect("lock");
+            guard
+                .update_thread_compaction(&thread_id, "concurrent", &plan.new_summary_through_id)
+                .expect("concurrent compaction");
+            Some("stale".into())
+        });
+        assert!(applied.is_none(), "stale summary must not overwrite");
+        let guard = store.lock().expect("lock");
+        let state = guard.get_thread_compaction(&thread_id).expect("state");
+        assert_eq!(state.summary, "concurrent");
+    }
+}
+
+#[cfg(test)]
+mod speaker_name_tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn row(role: MessageRole, agent_id: Option<&str>, body: &str) -> Message {
+        Message {
+            id: format!("m-{body}"),
+            thread_id: "g".into(),
+            role,
+            body: body.into(),
+            created_at: "1.000000000Z".into(),
+            agent_id: agent_id.map(str::to_string),
+            turn_status: None,
+        }
+    }
+
+    #[test]
+    fn group_summary_input_labels_speakers_by_name() {
+        let names = HashMap::from([("j1".to_string(), "Jordan".to_string())]);
+        let text = format_messages_for_summary(
+            &[
+                row(MessageRole::User, None, "ship it?"),
+                row(MessageRole::Assistant, Some("j1"), "yes"),
+                row(MessageRole::Assistant, Some("unknown"), "maybe"),
+            ],
+            &names,
+        );
+        assert_eq!(text, "User: ship it?\nJordan: yes\nassistant: maybe\n");
+    }
+
+    #[test]
+    fn dm_summary_input_keeps_role_labels() {
+        let text = format_messages_for_summary(
+            &[
+                row(MessageRole::User, None, "hi"),
+                row(MessageRole::Assistant, Some("a1"), "hello"),
+            ],
+            &HashMap::new(),
+        );
+        assert_eq!(text, "user: hi\nassistant: hello\n");
+    }
+}

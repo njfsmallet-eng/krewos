@@ -1,0 +1,8 @@
+{
+  "type": "message.delta",
+  "conversation_id": "nova",
+  "message_id": "msg-1",
+  "parent_message_id": "",
+  "delta": "Hel",
+  "thread_id": "circle-1"
+}

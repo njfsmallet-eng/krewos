@@ -1,0 +1,5 @@
+{
+  "type": "message.user_removed",
+  "thread_id": "thread-1",
+  "message_id": "turn-msg-7-0"
+}

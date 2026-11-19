@@ -1,0 +1,7 @@
+{
+  "type": "message.user",
+  "thread_id": "thread-1",
+  "message_id": "turn-msg-8-0",
+  "body": "hello",
+  "created_at": "1791936000.000000000Z"
+}

@@ -1,0 +1,312 @@
+/* Vault Console (`<dialog data-vault-dialog>`) and Inline Stream Secret Request Card (`.vault-card`). */
+.vault__dialog:not([open]) {
+  display: none;
+}
+
+.vault__dialog:modal {
+  width: var(--mc-panel-width);
+  height: var(--mc-panel-height);
+  max-width: var(--mc-panel-width);
+  max-height: var(--mc-panel-height);
+  margin: var(--mc-panel-top) auto auto;
+  overflow: hidden;
+  transition:
+    width 220ms var(--ease-out),
+    height 220ms var(--ease-out),
+    max-width 220ms var(--ease-out),
+    max-height 220ms var(--ease-out),
+    margin 220ms var(--ease-out);
+}
+
+.vault__dialog[data-vault-fullscreen="true"]:modal {
+  width: calc(100vw - 1.5rem);
+  height: calc(100dvh - 1.5rem);
+  max-width: calc(100vw - 1.5rem);
+  max-height: calc(100dvh - 1.5rem);
+  margin: 0.75rem auto auto;
+}
+
+.vault__dialog[data-vault-fullscreen="true"] .vault__console {
+  border-radius: var(--radius);
+}
+
+.vault__console .inscription__plain,
+.vault-card .inscription__plain {
+  opacity: 1;
+  clip-path: none;
+}
+
+.vault__console .inscription::before,
+.vault-card .inscription::before {
+  display: none;
+  opacity: 0;
+}
+
+.vault__entry {
+  cursor: pointer;
+}
+
+.vault__status-dot {
+  background: hsl(165 76% 56%);
+  box-shadow: 0 0 8px hsl(165 76% 52% / 0.65);
+}
+
+.vault__env-badge {
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+.vault__masked-value {
+  letter-spacing: 0.12em;
+  color: hsl(165 70% 68% / 0.85);
+}
+
+.vault__form {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.vault__form .routines__form-body {
+  justify-content: flex-start;
+  gap: 1.15rem;
+}
+
+.vault__form .routines__field {
+  flex: 0 0 auto;
+}
+
+.vault__form :is(.routines__input, .routines__textarea),
+.vault-card .vault-card__input {
+  padding: 0.42rem 0.15rem;
+  border: 0;
+  border-bottom: 1px solid rgb(232 235 247 / 0.14);
+  border-radius: 0;
+  background: transparent;
+}
+
+.vault__form :is(.routines__input, .routines__textarea):focus,
+.vault__form :is(.routines__input, .routines__textarea):focus-visible,
+.vault-card .vault-card__input:focus,
+.vault-card .vault-card__input:focus-visible {
+  outline: none;
+  border-bottom-color: hsl(var(--sigil-hue, 200) 75% 68% / 0.82);
+  box-shadow: 0 8px 18px -10px hsl(var(--sigil-hue, 200) 75% 60% / 0.3);
+}
+
+.vault__description-input {
+  min-height: 3.1rem;
+  line-height: 1.45;
+}
+
+.vault__form-head {
+  padding: 0.35rem 0.25rem 0.55rem;
+  border-bottom: 0;
+  background: linear-gradient(
+      90deg,
+      rgb(232 235 247 / 0.12),
+      rgb(232 235 247 / 0.06) 65%,
+      transparent
+    )
+    bottom / 100% 1px no-repeat;
+}
+
+.vault__secret-input-row {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+/* Monospace bullet-mask font (600/1000 UPM) so masked Vault inputs never use
+ * WebKit CSS password masking properties, which WebKit's `isPasswordFieldForAutofill()`
+ * treats as a password field and pairs with the preceding `Path` input. */
+@font-face {
+  font-family: "KrewosVaultMask";
+  src: url("data:font/ttf;base64,AAEAAAAKAIAAAwAgT1MvMlhY3SYAAACsAAAAYGNtYXAC0QLcAAABDAAAAbpnbHlmCiQKIAAAAsgAAABsaGVhZGF2Q1EAAAM0AAAANmhoZWEFegI4AAADbAAAACRobXR4BLABSgAAA5AAAAAIbG9jYQA2ABsAAAOYAAAABm1heHAABAAJAAADoAAAACBuYW1ls535hAAAA8AAAAGAcG9zdP+fADMAAAVAAAAAIAAEAlgBkAAFAAACWAKKAAAAjAJYAooAAAHgADIBBAAAAgAFCQAAAAAAAIAAAAMAAAAAAAAAAAAAAABLUkVXAEAAIAD/AyD/OAAAAyAAyAAAAAEAAAAAAfQCvAAAACAAAQAAAAIAAAADAAAAFAADAAEAAAAUAAQBpgAAAAYABAABAAIAfgD///8AAAAgAKD//wAAAAAAAQAGAMIAAAABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAAABAKUArwGzAb0ABwAAAQABAAEAAQAApQAAAIcAhwAAAAD/ef95ATYAhwAAAAD/ef95AAAAAAABAKUArwGzAb0ABwAAAQABAAEAAQAApQAAAIcAhwAAAAD/ef95ATYAhwAAAAD/ef95AAAAAAABAAAAAQAAnM4z9V8PPPUACwPoAAAAAAAAAAAAAAAAAAAAAAClAK8BswG9AAAACAACAAAAAAAAAAEAAAMg/zgAAAJYAKUApQGzAAEAAAAAAAAAAAAAAAAAAAACAlgApQJYAKUAAAAbADYAAAABAAAAAgAIAAEAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAADACWAAEAAAAAAAEADwAAAAEAAAAAAAIABwAPAAEAAAAAAAMADwAWAAEAAAAAAAQADwAlAAEAAAAAAAUACwA0AAEAAAAAAAYADwA/AAMAAQQJAAEAHgBOAAMAAQQJAAIADgBsAAMAAQQJAAMAHgB6AAMAAQQJAAQAHgCYAAMAAQQJAAUAFgC2AAMAAQQJAAYAHgDMS3Jld29zVmF1bHRNYXNrUmVndWxhcktyZXdvc1ZhdWx0TWFza0tyZXdvc1ZhdWx0TWFza1ZlcnNpb24gMS4wS3Jld29zVmF1bHRNYXNrAEsAcgBlAHcAbwBzAFYAYQB1AGwAdABNAGEAcwBrAFIAZQBnAHUAbABhAHIASwByAGUAdwBvAHMAVgBhAHUAbAB0AE0AYQBzAGsASwByAGUAdwBvAHMAVgBhAHUAbAB0AE0AYQBzAGsAVgBlAHIAcwBpAG8AbgAgADEALgAwAEsAcgBlAHcAbwBzAFYAYQB1AGwAdABNAGEAcwBrAAMAAAAAAAD/nAAyAAAAAQAAAAAAAAAAAAAAAAAAAAA=")
+    format("truetype");
+  font-weight: 400;
+  font-style: normal;
+}
+
+.vault__secret-input,
+.vault-card__input {
+  flex: 1 1 0%;
+  width: auto;
+  min-width: 0;
+  font-family: var(--font-mono);
+}
+
+.vault__secret-input[data-vault-masked="true"],
+.vault-card__input[data-vault-masked="true"] {
+  font-family: "KrewosVaultMask", var(--font-mono);
+}
+
+.vault__secret-input::placeholder,
+.vault-card__input::placeholder {
+  font-family: var(--font-mono);
+  letter-spacing: normal;
+}
+
+.vault__form input::-webkit-contacts-auto-fill-button,
+.vault__form input::-webkit-credentials-auto-fill-button,
+.vault-card input::-webkit-contacts-auto-fill-button,
+.vault-card input::-webkit-credentials-auto-fill-button {
+  visibility: hidden;
+  display: none;
+  pointer-events: none;
+  width: 0;
+  height: 0;
+  margin: 0;
+}
+
+.vault__reveal-btn {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
+.vault__console .routines__action,
+.vault-card .routines__action {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.vault__reveal-btn[data-chosen] {
+  color: var(--ink);
+  border-color: hsl(var(--sigil-hue, 200) 78% 66% / 0.34);
+  background: hsl(var(--sigil-hue, 200) 75% 58% / 0.14);
+}
+
+/* Inline Stream Secret Request Card (`.vault-card`) */
+.vault-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  padding: 1rem 1.15rem;
+  border: 0;
+  border-radius: calc(var(--radius) * 1.05);
+  background:
+    radial-gradient(
+      120% 90% at 0% 0%,
+      hsl(var(--sigil-hue, 200) 78% 60% / 0.1) 0%,
+      transparent 70%
+    ),
+    linear-gradient(180deg, rgb(10 13 22 / 0.68), rgb(6 8 14 / 0.78));
+  box-shadow: 0 18px 42px -16px rgb(0 0 0 / 0.65);
+  backdrop-filter: blur(16px);
+}
+
+.vault-card::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 1px;
+  background: linear-gradient(
+    90deg,
+    transparent,
+    hsl(var(--sigil-hue, 200) 75% 72% / 0.38) 2%,
+    hsl(var(--sigil-hue, 200) 75% 72% / 0.38) 98%,
+    transparent
+  );
+  pointer-events: none;
+}
+
+.vault-card[hidden] {
+  display: none;
+}
+
+.vault-card[data-pending] {
+  opacity: 0.68;
+  pointer-events: none;
+}
+
+.vault-card__header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.vault-card__badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0.18rem 0.6rem 0.18rem 0.35rem;
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: hsl(var(--sigil-hue, 200) 75% 56% / 0.12);
+  color: var(--ink);
+  font-size: 0.72rem;
+}
+
+.vault-card__badge .meridian__glyph-slot {
+  width: 1.25rem;
+  height: 1.25rem;
+}
+
+.vault-card__prompt {
+  margin: 0;
+  color: var(--ink);
+  font-size: 0.86rem;
+  line-height: 1.45;
+}
+
+.vault-card__form {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+
+.vault-card__items {
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+}
+
+.vault-card__item {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  padding: 0.45rem 0.15rem;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+
+.vault-card__item-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.42rem;
+}
+
+.vault-card__item-label {
+  font-size: 0.8rem;
+  font-weight: 500;
+  color: var(--ink);
+}
+
+.vault-card__item-desc {
+  margin: 0;
+  font-size: 0.73rem;
+  color: var(--ink-dim);
+}
+
+.vault-card__controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 0.65rem;
+}
+
+.vault-card__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+}

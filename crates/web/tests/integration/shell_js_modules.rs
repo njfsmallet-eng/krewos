@@ -1,0 +1,901 @@
+//! Structural rules of the browser bundle: the script animates and patches server facts, it
+//! never invents them.
+//!
+//! The bundle is plain JavaScript checked by token rules here (tests stay 100% Rust); each rule
+//! names the module that owns a capability so a new module cannot quietly take it over.
+
+use std::collections::BTreeSet;
+
+use krewos_events::Presence;
+use krewos_web::agents_model::AgentListItem;
+use krewos_web::bootstrap::{
+    CircleSummary, ComposerSkillView, CosmosView, DraftView, LiveTurnView, MessageAttachmentView,
+    PermissionApprovalCardView, PresenceView, ShellBootstrap, TranscriptRole, TranscriptRow,
+    UiNotice, VaultRequestItemView, VaultSecretRequestView, WhisperView, WorkspaceEditPillView,
+};
+use krewos_web::cosmos::cosmos_html;
+use krewos_web::persona::{Hue, Persona};
+use krewos_web::shell_progressive::{SHELL_JS_MODULES, SHELL_PROGRESSIVE_JS};
+
+fn module(name: &str) -> &'static str {
+    SHELL_JS_MODULES
+        .iter()
+        .find(|(file, _)| file.starts_with(name))
+        .map(|(_, src)| *src)
+        .unwrap_or_else(|| panic!("module {name}"))
+}
+
+/// Modules containing `needle`, by file name.
+fn owners(needle: &str) -> Vec<&'static str> {
+    SHELL_JS_MODULES
+        .iter()
+        .filter(|(_, src)| src.contains(needle))
+        .map(|(file, _)| *file)
+        .collect()
+}
+
+#[test]
+fn bundle_is_the_ordered_concatenation_of_its_modules() {
+    let names: Vec<&str> = SHELL_JS_MODULES.iter().map(|(n, _)| *n).collect();
+    let mut sorted = names.clone();
+    sorted.sort_unstable();
+    assert_eq!(names, sorted);
+    assert_eq!(names.first(), Some(&"00_prelude.js"));
+    assert_eq!(names.last(), Some(&"99_boot.js"));
+    let joined: String = SHELL_JS_MODULES.iter().map(|(_, src)| *src).collect();
+    assert!(
+        SHELL_PROGRESSIVE_JS.len() < joined.len(),
+        "served bundle must be smaller than raw concatenated source modules"
+    );
+    assert!(SHELL_PROGRESSIVE_JS.starts_with("(function () {"));
+    assert!(SHELL_PROGRESSIVE_JS.trim_end().ends_with("})();"));
+    assert!(
+        SHELL_PROGRESSIVE_JS.contains("Waiting for output…"),
+        "build.rs bundler must preserve multi-byte UTF-8 string literals without mojibake"
+    );
+}
+
+#[test]
+fn served_bundle_obfuscates_glsl_shaders_and_uniforms() {
+    for secret_shader_token in [
+        "SKY_VERTEX",
+        "SKY_FRAGMENT",
+        "BODY_VERTEX",
+        "BODY_FRAGMENT",
+        "ASTEROID_VERTEX",
+        "ASTEROID_FRAGMENT",
+        "PETROVA_VERTEX",
+        "PETROVA_FRAGMENT",
+        "uWarmth",
+        "uBodyType",
+        "uPetrovaContactA",
+        "uPetrovaContactB",
+        "uPlanetDirAngle",
+        "aOrbit",
+        "vWakeVis",
+        "vLocalAlbedo",
+        "continentBase",
+        "craterRim",
+        "craterBowl",
+        "greatSpot",
+        "zonalProfile",
+        "polarHood",
+        "sigmaCassini",
+        "attenMacro",
+        "troposphericGlow",
+    ] {
+        assert!(
+            !SHELL_PROGRESSIVE_JS.contains(secret_shader_token),
+            "served SHELL_PROGRESSIVE_JS leaked shader identifier: {secret_shader_token}"
+        );
+    }
+    assert!(
+        SHELL_PROGRESSIVE_JS.contains("const _S0=\"")
+            && SHELL_PROGRESSIVE_JS.contains("const _S17=\"")
+            && SHELL_PROGRESSIVE_JS.contains("_u0")
+            && SHELL_PROGRESSIVE_JS.contains("_v0"),
+        "served SHELL_PROGRESSIVE_JS must contain obfuscated shader constants and uniform/varying identifiers"
+    );
+
+    // Also verify via Node's V8 parser (`vm.Script`) that the minified/obfuscated bundle is 100% valid JS.
+    if let Ok(mut child) = std::process::Command::new("node")
+        .arg("-e")
+        .arg("const fs=require('fs'),vm=require('vm');new vm.Script(fs.readFileSync(0,'utf8'));")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+    {
+        use std::io::Write;
+        child
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(SHELL_PROGRESSIVE_JS.as_bytes())
+            .expect("write bundle");
+        let out = child.wait_with_output().expect("wait node");
+        assert!(
+            out.status.success(),
+            "obfuscated SHELL_PROGRESSIVE_JS failed V8 syntax validation:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[test]
+fn prelude_opens_the_scope_that_boot_closes() {
+    assert!(module("00_prelude").contains("(function () {"));
+    assert!(module("00_prelude").contains("\"use strict\";"));
+    assert!(module("99_boot").trim_end().ends_with("})();"));
+    for (open, close) in [('{', '}'), ('(', ')'), ('[', ']')] {
+        assert_eq!(
+            SHELL_PROGRESSIVE_JS.matches(open).count(),
+            SHELL_PROGRESSIVE_JS.matches(close).count(),
+            "{open}{close} balanced"
+        );
+    }
+}
+
+#[test]
+fn network_and_event_source_each_have_one_owner() {
+    assert_eq!(owners("fetch("), ["20_api.js"]);
+    assert_eq!(owners("EventSource"), ["30_events.js"]);
+    assert_eq!(
+        owners("innerHTML"),
+        ["20_api.js"],
+        "HTML only from /ui/* responses"
+    );
+    for forbidden in [
+        "eval(",
+        "new Function",
+        "document.write",
+        "outerHTML",
+        "insertAdjacentHTML",
+    ] {
+        assert!(owners(forbidden).is_empty(), "{forbidden}");
+    }
+    assert!(
+        !SHELL_PROGRESSIVE_JS.contains("http://") && !SHELL_PROGRESSIVE_JS.contains("https://"),
+        "no external origins"
+    );
+}
+
+#[test]
+fn script_never_spells_a_presence_state() {
+    for presence in Presence::ALL {
+        let state = presence.as_str();
+        for quoted in [
+            format!("\"{state}\""),
+            format!("'{state}'"),
+            format!("`{state}`"),
+        ] {
+            assert!(
+                !SHELL_PROGRESSIVE_JS.contains(&quoted),
+                "presence literal {quoted}: labels and states come from the server"
+            );
+        }
+    }
+    for raw_event in ["agent.status", "tool.start", "tool.refused"] {
+        assert!(
+            !SHELL_PROGRESSIVE_JS.contains(raw_event),
+            "{raw_event}: only presence.changed drives state"
+        );
+    }
+}
+
+#[test]
+fn presence_is_written_by_one_module_without_timers() {
+    assert_eq!(owners("data-agent-state"), ["40_presence.js"]);
+    let presence = module("40_presence");
+    for timer in ["setTimeout", "setInterval", "requestAnimationFrame"] {
+        assert!(!presence.contains(timer), "{timer} in presence");
+    }
+    assert!(presence.contains("presence.changed"));
+}
+
+#[test]
+fn conversation_transcript_pins_to_end_when_a_view_loads() {
+    // Behavior is driven in tests/stream_pin_harness.mjs; here, who pins and when.
+    let stream = module("70_stream");
+    assert!(stream.contains("function pinStream"));
+    assert!(stream.contains("ResizeObserver"));
+    let nav = module("60_constellation");
+    assert!(nav.contains("pinStream()"));
+    assert!(nav.contains("\"intimate\"") && nav.contains("\"circle\""));
+    assert!(module("99_boot").contains("pinStream()"));
+    assert!(
+        module("80_souffle").contains("pinStream()"),
+        "sending pins the end"
+    );
+    assert_eq!(
+        owners("data-stream-scrolled"),
+        ["70_stream.js"],
+        "one module marks the stream as scrolled"
+    );
+    assert_eq!(
+        owners("data-stream-latest"),
+        ["70_stream.js"],
+        "one module owns the jump-to-latest control"
+    );
+    assert_eq!(
+        owners("data-utterance-copy"),
+        ["70_stream.js"],
+        "one module owns the utterance copy control"
+    );
+    assert_eq!(
+        owners("data-utterance-markdown"),
+        ["70_stream.js"],
+        "one module reads the utterance markdown for copying"
+    );
+}
+
+#[test]
+fn switching_to_a_conversation_focuses_the_composer_message_at_the_end_of_any_draft() {
+    let core = module("10_core");
+    assert!(
+        core.contains("function focusComposerMessage()")
+            && core.contains("setSelectionRange(end, end)"),
+        "10_core.js must define focusComposerMessage() and place the caret at the end of any draft"
+    );
+    assert!(
+        module("99_boot").contains("focusComposerMessage()"),
+        "boot must focus the composer when loading a conversation view"
+    );
+    assert!(
+        module("60_constellation").contains("focusComposerMessage()"),
+        "navigation must focus the composer when entering or refreshing a conversation view"
+    );
+    for panel_module in [
+        "72_lightbox",
+        "85_genesis",
+        "90_circles",
+        "92_workspace",
+        "93_browser",
+        "94_routines",
+        "95_vault",
+        "96_terminal",
+        "97_permissions",
+    ] {
+        let src = module(panel_module);
+        assert!(
+            src.contains("focusComposerMessage"),
+            "{panel_module} must restore focus to the conversation composer when closing"
+        );
+    }
+}
+
+#[test]
+fn field_view_takes_no_deltas() {
+    // The field shows no transcript, so a streamed draft there would vanish once persisted.
+    let stream = module("70_stream");
+    let body = |name: &str| {
+        stream
+            .split(&format!("function {name}("))
+            .nth(1)
+            .and_then(|rest| rest.split("\n  }\n").next())
+            .unwrap_or_else(|| panic!("{name}"))
+    };
+    assert!(
+        body("deltaBelongsHere").contains("belongsHere(event.conversation_id, event.thread_id)")
+    );
+    let guard = body("belongsHere");
+    assert!(guard.contains("if (!agent) return false;"), "{guard}");
+}
+
+#[test]
+fn murmurs_are_refreshed_with_the_stream_and_stay_open() {
+    assert!(
+        owners("refreshWhispers").is_empty(),
+        "no separate whisper lane"
+    );
+    assert!(
+        owners("data-whisper-notes").is_empty(),
+        "no separate whisper lane"
+    );
+    assert_eq!(owners("data-murmur-id"), ["70_stream.js"]);
+    let stream = module("70_stream");
+    assert!(
+        stream.contains("to_agent_id"),
+        "a sent whisper refreshes the stream"
+    );
+    assert!(
+        stream.contains("[data-murmur][open]"),
+        "murmurs the user opened stay open across refreshes"
+    );
+}
+
+#[test]
+fn identity_and_whispers_are_never_authored_by_the_script() {
+    assert!(owners("data-agent-title").is_empty());
+    assert!(owners("data-agent-description").is_empty());
+    assert!(owners("createElementNS").is_empty(), "no client-built SVG");
+    assert!(
+        owners("\"path\"").is_empty(),
+        "filaments only come from the server"
+    );
+    let writers: BTreeSet<&str> = owners("textContent =").into_iter().collect();
+    let allowed: BTreeSet<&str> = [
+        "40_presence.js",
+        "70_stream.js",
+        "78_composer_attachments.js",
+        "80_souffle.js",
+    ]
+    .into();
+    assert!(
+        writers.is_subset(&allowed),
+        "text is written only for the live announcer, server deltas, and the user's own message: {writers:?}"
+    );
+    assert!(owners(".append(document.createTextNode").is_empty());
+    assert!(
+        !module("80_souffle").contains("data-assistant"),
+        "the souffle previews only the user's own words"
+    );
+}
+
+/// Every `data-*` name in the bundle.
+fn data_attributes(js: &str) -> BTreeSet<String> {
+    let mut found = BTreeSet::new();
+    let bytes = js.as_bytes();
+    let mut at = 0;
+    while let Some(offset) = js[at..].find("data-") {
+        let start = at + offset;
+        let mut end = start + "data-".len();
+        while end < bytes.len() && (bytes[end].is_ascii_lowercase() || bytes[end] == b'-') {
+            end += 1;
+        }
+        let name = js[start..end].trim_end_matches('-');
+        if name.len() > "data-".len() {
+            found.insert(name.to_string());
+        }
+        at = end;
+    }
+    found
+}
+
+/// Attributes the script itself sets for motion or its own preview; never facts.
+const SCRIPT_OWNED: &[&str] = &[
+    "data-beat",
+    "data-chosen",
+    "data-gazed",
+    "data-glow",
+    "data-scripted",
+    "data-lit",
+    "data-pending",
+    "data-uploading",
+    "data-dropping",
+    "data-composer-sending",
+    "data-composer-notice",
+    "data-stream-scrolled",
+    "data-loading-older",
+    "data-ready",
+    "data-dragging",
+    "data-circle-drop",
+    "data-label-hidden",
+    "data-behind-camera",
+    "data-settled",
+    "data-copied",
+    "data-tool-open",
+    "data-optimized",
+    "data-meridian-hover",
+    "data-meridian-pointer",
+    "data-window-blurred",
+];
+
+fn rich_bootstrap() -> ShellBootstrap {
+    let agent = |id: &str, name: &str| AgentListItem {
+        id: id.into(),
+        name: name.into(),
+        title: "t".into(),
+        description: "d".into(),
+        persona: Persona::derived_from_seed(id),
+    };
+    let mut presence = std::collections::BTreeMap::new();
+    presence.insert(
+        "nova".to_string(),
+        PresenceView {
+            presence: Presence::Tool,
+            tool_name: Some("memory_write".into()),
+        },
+    );
+    ShellBootstrap {
+        view: CosmosView::Circle("t1".into()),
+        agents: vec![agent("nova", "Nova"), agent("rook", "Rook")],
+        presence,
+        live: vec![
+            LiveTurnView {
+                agent_id: "nova".into(),
+                draft: None,
+                tool_name: Some("memory_write".into()),
+            },
+            LiveTurnView {
+                agent_id: "rook".into(),
+                draft: Some(DraftView {
+                    message_id: "m2".into(),
+                    text: "Half".into(),
+                }),
+                tool_name: None,
+            },
+        ],
+        circles: vec![CircleSummary {
+            id: "t1".into(),
+            title: String::new(),
+            member_ids: vec!["nova".into(), "rook".into()],
+        }],
+        transcript: vec![
+            TranscriptRow {
+                id: "m0".into(),
+                role: TranscriptRole::User,
+                body: "hi".into(),
+                agent_id: None,
+                created_at: "0.000000000Z".into(),
+                turn_status: None,
+                attachments: vec![MessageAttachmentView {
+                    id: "att_m0".into(),
+                    mime: "image/png".into(),
+                }],
+            },
+            TranscriptRow {
+                id: "m1".into(),
+                role: TranscriptRole::Assistant,
+                body: "yo".into(),
+                agent_id: Some("nova".into()),
+                created_at: "0.000000000Z".into(),
+                turn_status: None,
+                attachments: Vec::new(),
+            },
+            TranscriptRow {
+                id: "m-upstream".into(),
+                role: TranscriptRole::User,
+                body: "lost".into(),
+                agent_id: None,
+                created_at: "2.000000000Z".into(),
+                turn_status: Some("upstream_failed".into()),
+                attachments: Vec::new(),
+            },
+        ],
+        whispers: vec![WhisperView {
+            id: "w1".into(),
+            from_agent_id: "nova".into(),
+            to_agent_id: "rook".into(),
+            body: "psst".into(),
+            created_at: "0.0Z".into(),
+        }],
+        notice: Some(UiNotice::TurnRejected),
+        event_cursor: 0,
+        older_cursor: Some("m0".into()),
+        skills: vec![ComposerSkillView {
+            id: "env-setup".into(),
+            description: "Configure pod".into(),
+            member_names: vec!["Nova".into()],
+        }],
+        active_routines_count: 1,
+        running_routines_count: 0,
+        routines_hue: Hue::try_from(42).ok(),
+        pending_secret_requests: vec![VaultSecretRequestView {
+            id: "vreq_1".into(),
+            agent_id: "nova".into(),
+            prompt: Some("Please provide API key".into()),
+            items: vec![VaultRequestItemView {
+                name: "STRIPE_API_KEY".into(),
+                label: "Stripe Key".into(),
+                description: Some("Read-only key".into()),
+                required: true,
+            }],
+        }],
+        vault_secrets_count: 1,
+        pending_vault_requests_count: 1,
+        vault_hue: Hue::try_from(42).ok(),
+        active_thread_id: Some("t1".into()),
+        pending_approval_requests: vec![PermissionApprovalCardView {
+            id: "preq_1".into(),
+            agent_id: "nova".into(),
+            thread_id: "t1".into(),
+            tool_name: "shell_exec".into(),
+            vector: "shell".into(),
+            risk_tier: "tier2_external".into(),
+            rule_id: "baseline.shell.external".into(),
+            reason: "External network command requires approval".into(),
+            arguments_pretty: "{\"command\":\"gh pr list\"}".into(),
+            description: Some("List open pull requests".into()),
+            impact: "read_only".into(),
+            diff_preview: Some("@@ -1 +1 @@\n+line".into()),
+            origin_label: Some("Rook → Nova".into()),
+            suggested_matcher: Some("gh *".into()),
+        }],
+        pending_approvals_count: 1,
+        permissions_hue: Hue::try_from(42).ok(),
+        recent_workspace_edits: vec![WorkspaceEditPillView {
+            id: "wedit_1".into(),
+            agent_id: "nova".into(),
+            path: "notes/plan.md".into(),
+            operation: "modified".into(),
+            added_lines: 3,
+            removed_lines: 1,
+            after_rev: "rev_1".into(),
+            reversible: true,
+            reverted: false,
+            diff_preview: "@@ -1 +1,3 @@\n+updated".into(),
+            created_at: "1790880852.500000000Z".into(),
+        }],
+    }
+}
+
+#[test]
+fn every_data_attribute_the_script_reads_is_rendered_by_the_server() {
+    let mut intimate = ShellBootstrap {
+        view: CosmosView::Intimate("nova".into()),
+        ..rich_bootstrap()
+    };
+    intimate.live[0].tool_name = Some("shell_exec".into());
+    let field = ShellBootstrap {
+        view: CosmosView::Field,
+        ..rich_bootstrap()
+    };
+    let html = cosmos_html(&rich_bootstrap())
+        + &cosmos_html(&intimate)
+        + &cosmos_html(&field)
+        + &cosmos_html(&ShellBootstrap::default());
+    let missing: Vec<String> = data_attributes(SHELL_PROGRESSIVE_JS)
+        .into_iter()
+        .filter(|name| !SCRIPT_OWNED.contains(&name.as_str()))
+        .filter(|name| {
+            // `name=` for valued attributes; `name ` / `name>` / `name/` for bare markers.
+            ["=", " ", ">", "/"]
+                .iter()
+                .all(|end| !html.contains(&format!("{name}{end}")))
+        })
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "script reads attributes SSR never renders: {missing:?}"
+    );
+}
+
+#[test]
+fn script_owned_motion_attributes_have_css() {
+    let css = krewos_web::styles::APP_CSS;
+    for name in [
+        "data-beat",
+        "data-gazed",
+        "data-glow",
+        "data-pending",
+        "data-ready",
+        "data-dragging",
+        "data-label-hidden",
+        "data-behind-camera",
+        "data-copied",
+    ] {
+        assert!(css.contains(&format!("[{name}")), "{name} styled");
+    }
+}
+
+#[test]
+fn reduced_motion_is_honoured_by_the_script() {
+    assert!(module("10_core").contains("prefers-reduced-motion"));
+    assert!(module("60_constellation").contains("reducedMotion"));
+    assert!(module("50_sigil").contains("reducedMotion"));
+    assert!(module("62_orrery").contains("reducedMotion"));
+    assert!(module("70_stream").contains("reducedMotion"));
+}
+
+#[test]
+fn the_sky_is_loaded_by_one_module_from_the_path_the_server_names() {
+    assert_eq!(owners("import("), ["62_orrery.js"]);
+    assert_eq!(owners("WebGLRenderer"), ["62_orrery.js"]);
+    let orrery = module("62_orrery");
+    assert!(orrery.contains("getAttribute(\"data-three-module\")"));
+    assert!(
+        orrery.contains("getContext(\"webgl2\")"),
+        "no WebGL2, no download"
+    );
+    assert!(
+        !orrery.contains("/vendor/"),
+        "the module path is a server fact, not a script literal"
+    );
+    assert!(
+        orrery.contains("webglcontextlost"),
+        "a lost GPU falls back to the flat view"
+    );
+}
+
+#[test]
+fn an_agent_at_work_is_a_server_line_the_stream_re_reads() {
+    // Behavior is driven in tests/stream_harness.mjs; here, who owns the live line.
+    assert!(
+        !module("40_presence").contains("tool_name"),
+        "the sigil only moves; the tool is named in the stream"
+    );
+    assert_eq!(owners("data-live-agent"), ["70_stream.js"]);
+    let stream = module("70_stream");
+    assert!(stream.contains("presence.changed"));
+    assert!(
+        !stream.contains("tool_name"),
+        "the script never names the tool"
+    );
+    assert!(
+        !SHELL_PROGRESSIVE_JS.contains("data-tool-run"),
+        "tool runs live on the agent's live line"
+    );
+}
+
+#[test]
+fn the_sky_draws_in_the_theme_ink_and_never_adds_light() {
+    let orrery = module("62_orrery");
+    assert!(
+        !orrery.contains("AdditiveBlending"),
+        "additive glows read as flashy: the sky veils the night, it never adds light"
+    );
+    assert!(orrery.contains("THREE.NormalBlending"));
+    assert!(orrery.contains("premultipliedAlpha: true"));
+    assert!(
+        orrery.contains("getPropertyValue(\"--ink\")"),
+        "lines are drawn in the cosmos ink token"
+    );
+    assert!(
+        krewos_web::styles::APP_CSS.contains("--ink:"),
+        "the token the sky reads exists"
+    );
+}
+
+#[test]
+fn ringed_celestial_bodies_preserve_ansae_and_front_ring_contrast_in_conversation_views() {
+    let orrery = module("62_orrery");
+    assert!(
+        orrery.contains("float maxPlanetR = hasRing ? 1.68")
+            && orrery.contains("float ringEdgeMask = 1.0 - smoothstep(1.62, 1.68, r2d);")
+            && orrery.contains("float atmoEdgeMask = 1.0 - smoothstep(1.38, 1.54, r2d);"),
+        "ringed planets must use a 1.68 billboard bound and separate atmospheric edge masking so outer ring ansae are never clipped"
+    );
+    assert!(
+        orrery.contains("pow(max(-cosScatter, 0.0), 1.4)")
+            && orrery.contains("vec3 frontRingHdr = mix(ringCol * 0.38, ringCol, ringPattern);")
+            && orrery.contains("diskCol = mix(diskCol, frontRingHdr, ringOcc * sphereAlpha);"),
+        "front rings in studio-lit conversation views must include opposition backscatter and ringlet contrast over the planet disc"
+    );
+}
+
+#[test]
+fn cosmos_orrery_enforces_adaptive_supersampling_analytic_ring_lod_and_crisp_label_anchoring() {
+    let orrery = module("62_orrery");
+    let constellation = module("60_constellation");
+    let css = krewos_web::styles::APP_CSS;
+
+    // 1. DPR cap at 1.5 without 1x supersampling, antialias: false, dynamic dprScale governor & physical-pixel skyCacheTarget
+    assert!(
+        orrery.contains("antialias: false")
+            && orrery.contains("Math.min(window.devicePixelRatio || 1, 1.5)")
+            && orrery.contains("dprScale")
+            && orrery.contains("Math.round(width * dpr)")
+            && orrery.contains("Math.round(height * dpr)"),
+        "62_orrery.js must disable hardware MSAA, cap base DPR at 1.5 with dynamic dprScale governor, and size skyCacheTarget in physical device pixels"
+    );
+
+    // 2. Analytic frequency band-limiting (LOD) + 4-tap RGSS sub-pixel anti-aliasing on planetary rings
+    for token in [
+        "dpDx",
+        "dpDy",
+        "attenMacro",
+        "attenMed",
+        "attenFine",
+        "sigmaCassini",
+        "rgssOffset",
+    ] {
+        assert!(
+            orrery.contains(token),
+            "BODY_FRAGMENT in 62_orrery.js missing analytic ring LOD / 4-tap RGSS token: {token}"
+        );
+    }
+
+    // 3. Pre-filtered Gaussian orbit lines & isotropic Euclidean limb / surface detail LOD
+    assert!(
+        orrery.contains("exp(-uLine * uLine * 2.35)")
+            && orrery.contains("float aaWidth = max(drPx * 1.78, 0.006);")
+            && orrery.contains("detailLod"),
+        "62_orrery.js must use Gaussian pre-filtered orbit lines and distance-adaptive surface detailLod"
+    );
+
+    // 4. Even-integer --star-px and integer label offsets + antialiased Sora typography
+    assert!(
+        constellation.contains("Math.round(seen.px / 2) * 2")
+            && constellation.contains("Math.round(shiftX)")
+            && css.contains("--label-ring-gap: 5px;")
+            && css.contains("-webkit-font-smoothing: antialiased;")
+            && css.contains("text-rendering: geometricPrecision;"),
+        "60_constellation.js and 20_cosmos.css must snap --star-px to even integers and apply crisp font smoothing"
+    );
+}
+
+#[test]
+fn telluric_celestial_bodies_render_multi_biome_continents_craters_polar_ice_and_volcanic_rifts() {
+    let orrery = module("62_orrery");
+    for token in [
+        "uniform float uWarmth;",
+        "rockyTilt",
+        "continentBase",
+        "craterRim",
+        "craterBowl",
+        "polarIce",
+        "alpineSnow",
+        "cloudShadow",
+        "cloudGrad",
+        "lavaGlow",
+    ] {
+        assert!(
+            orrery.contains(token),
+            "telluric world shader in 62_orrery.js missing expected token: {token}"
+        );
+    }
+    assert!(
+        !orrery.contains("float snow = smoothstep(0.64, 0.90, elev + abs(q.y) * 0.22)"),
+        "telluric worlds must not place blotchy snow spots on equatorial ridges"
+    );
+}
+
+#[test]
+fn gas_giant_celestial_bodies_render_asymmetric_bands_great_vortex_polar_hood_and_3d_cloud_relief()
+{
+    let orrery = module("62_orrery");
+    for token in [
+        "gasSeedShift",
+        "zonalProfile",
+        "festoon",
+        "greatSpot",
+        "spotWall",
+        "spotWake",
+        "pearlOval",
+        "polarHood",
+        "polarVortex",
+        "nPertGas",
+        "gasReliefGrad",
+        "cirrusSpec",
+        "troposphericGlow",
+    ] {
+        assert!(
+            orrery.contains(token),
+            "gas giant shader in 62_orrery.js missing expected token: {token}"
+        );
+    }
+    assert!(
+        !orrery.contains(
+            "float diskHazeWeight = isRocky ? (0.26 + 0.92 * fresnel) : (0.76 + 0.48 * fresnel);"
+        ),
+        "gas giants must not flood the disc centre with 0.76 jittered atmospheric haze"
+    );
+}
+
+#[test]
+fn login_sky_measures_untransformed_card_layout_and_tracks_card_resizes() {
+    let orrery = module("62_orrery");
+    assert!(
+        orrery.contains("function measureLoginCard(")
+            && orrery.contains("el.offsetHeight")
+            && orrery.contains("el.offsetTop")
+            && orrery.contains("measureLoginCard($(\".login__card\"))"),
+        "62_orrery.js must read .login__card's untransformed CSS layout box so mc-birth scale: 0.6 never pulls the login Sun downward"
+    );
+    assert!(
+        orrery.contains("ro.observe(loginCardTarget)") && orrery.contains("document.fonts"),
+        "62_orrery.js must observe .login__card and font readiness so webfont swaps or login alerts keep the Sun aligned"
+    );
+}
+
+#[test]
+fn approval_card_command_grows_to_full_height_and_flags_operator_edits() {
+    let permissions = module("97_permissions");
+    let body = |name: &str| {
+        permissions
+            .split(&format!("function {name}("))
+            .nth(1)
+            .and_then(|rest| rest.split("\n  }\n").next())
+            .unwrap_or_else(|| panic!("{name}"))
+    };
+    assert!(
+        permissions.contains("CSS.supports(\"field-sizing\", \"content\")"),
+        "native field-sizing is preferred over JS sizing"
+    );
+    let fit = body("fitApprovalArgs");
+    assert!(
+        fit.contains("scrollHeight") && fit.contains("style.height"),
+        "fallback grows the textarea to its content height: {fit}"
+    );
+    let sync = body("syncApprovalImpactBadge");
+    assert!(
+        sync.contains("data-permission-initial-args")
+            && sync.contains("editedBadge.hidden = !edited")
+            && sync.contains("originalBadge.hidden = edited"),
+        "editing the command swaps the impact badge for `Edited`: {sync}"
+    );
+    let changed = body("onApprovalArgsChanged");
+    assert!(
+        changed.contains("fitApprovalArgs(argsEl)")
+            && changed.contains("syncApprovalGrantButtonVisibility(card)")
+            && changed.contains("syncApprovalImpactBadge(card)"),
+        "{changed}"
+    );
+    assert!(
+        permissions.contains("MutationObserver") && permissions.contains("fitAllApprovalArgs()"),
+        "cards inserted by stream refreshes are sized on arrival"
+    );
+    // Editing still flows to the approve API.
+    assert!(permissions.contains("edited_command: editedCommand"));
+}
+
+#[test]
+fn enter_approves_once_from_the_card_and_arriving_cards_take_an_idle_keyboard() {
+    let permissions = module("97_permissions");
+    let body = |name: &str| {
+        permissions
+            .split(&format!("function {name}("))
+            .nth(1)
+            .and_then(|rest| rest.split("\n  }\n").next())
+            .unwrap_or_else(|| panic!("{name}"))
+    };
+    let keydown = body("onApprovalArgsKeydown");
+    assert!(
+        keydown.contains("event.key !== \"Enter\"")
+            && keydown.contains("event.shiftKey")
+            && keydown.contains("event.isComposing")
+            && keydown.contains("[data-permission-approval-args]")
+            && keydown.contains("event.preventDefault()")
+            && keydown.contains("resolveApprovalCard(approveOnceBtn, \"once\")"),
+        "Enter in the command approves once, Shift+Enter and IME composition keep typing: {keydown}"
+    );
+    assert!(permissions.contains("document.addEventListener(\"keydown\", onApprovalArgsKeydown)"));
+
+    let arrive = body("focusArrivingApprovalCard");
+    assert!(
+        arrive.contains("autoFocusedApprovals.has(id)")
+            && arrive.contains("isWindowReadyForApprovalFocus()")
+            && arrive.contains("composer.value.trim() !== \"\"")
+            && arrive.contains("isOperatorTypingElsewhere(active, composer)")
+            && arrive.contains("modalOpen()")
+            && arrive.contains("autoFocusedApprovals.add(id)")
+            && arrive.contains("approveOnceBtn.focus("),
+        "a new card takes focus once while the window is active (recording id only when focused), never while the operator is typing elsewhere: {arrive}"
+    );
+    let core = module("10_core");
+    assert!(
+        core.contains("pendingApprovalApproveButton()"),
+        "focusComposerMessage() must defer to a waiting Approve once card while the composer is empty"
+    );
+
+    let resolve = body("resolveApprovalCard");
+    assert!(
+        resolve.contains("const hadFocus = card.contains(document.activeElement)")
+            && resolve.contains("focusComposerMessage()"),
+        "resolving an approval card hands focus to the next waiting card or back to the composer"
+    );
+}
+
+#[test]
+fn constellation_morph_invalidates_orbit_cache_and_reprojects_synchronously() {
+    let constellation = module("60_constellation");
+    let morph_body = constellation
+        .split("function morphConstellation(")
+        .nth(1)
+        .and_then(|rest| rest.split("\n  }\n").next())
+        .expect("morphConstellation in 60_constellation.js");
+    assert!(
+        morph_body.contains("invalidateOrbitPlacement()")
+            && morph_body.contains("labelWidths.delete(existing)"),
+        "morphConstellation must invalidate placeOrbits memoization and cached label widths when overwriting .star inline styles: {morph_body}"
+    );
+
+    let nav_body = constellation
+        .split("async function navigate(")
+        .nth(1)
+        .and_then(|rest| rest.split("\n  }\n").next())
+        .expect("navigate in 60_constellation.js");
+    assert!(
+        nav_body.contains("placeOrbits(orbitSeconds,") && nav_body.contains("sky.paint("),
+        "navigate() must synchronously paint and re-project star coordinates so error notices (showRejection) and unfocused refreshes never strand agent labels at SSR --y: 50%: {nav_body}"
+    );
+
+    let orrery = module("62_orrery");
+    assert!(
+        orrery.contains("if (!(dt > 0))")
+            && orrery.contains("return { value, vel };")
+            && orrery.contains("scratch.z > 1"),
+        "62_orrery.js must preserve spring continuity when dt == 0 and guard behind-camera NDC inversion (scratch.z > 1)"
+    );
+}

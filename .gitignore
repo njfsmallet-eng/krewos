@@ -1,0 +1,29 @@
+# Rust
+/target/
+
+# Local environment and secrets
+.env
+.env.*
+!.env.example
+
+# SQLite runtime data (local only; never commit)
+data/
+# Per-agent MEMORY.md files (Slice 3; also covered by data/)
+data/agents/
+*.db
+
+# Legacy JS artifacts (if any local experiments)
+node_modules/
+build/
+
+# Logs and caches
+*.log
+.turbo
+__pycache__/
+*.py[cod]
+
+# Editor / OS
+.DS_Store
+.idea/
+.vscode/*
+!.vscode/extensions.json

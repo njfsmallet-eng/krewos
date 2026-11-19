@@ -1,0 +1,6 @@
+{
+  "type": "tool.end",
+  "call_id": "call-1",
+  "ok": true,
+  "result": { "summary": "done" }
+}

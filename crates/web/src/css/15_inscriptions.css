@@ -1,0 +1,39 @@
+/* Inscriptions and typography: Sora carries all station labels, agent names, and prose across
+ * the observatory — wide, geometric, and immediately legible at rest. */
+@font-face {
+  font-family: "Sora";
+  src: url("/fonts/sora.ttf") format("truetype");
+  font-weight: 100 800;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Iosevka Term";
+  src: url("/fonts/iosevka-term.ttf") format("truetype");
+  font-weight: 100 800;
+  font-display: swap;
+}
+
+.inscription {
+  display: inline-grid;
+  grid-template-columns: minmax(0, max-content);
+  min-width: 0;
+  max-width: 100%;
+  vertical-align: middle;
+}
+
+.inscription::before {
+  display: none;
+  opacity: 0;
+}
+
+.inscription__plain {
+  grid-area: 1 / 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: inherit;
+  opacity: 1;
+  clip-path: none;
+}

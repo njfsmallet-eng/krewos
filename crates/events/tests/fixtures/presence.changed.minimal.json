@@ -1,0 +1,5 @@
+{
+  "type": "presence.changed",
+  "agent_id": "iris",
+  "presence": "dreaming"
+}

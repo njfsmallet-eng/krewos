@@ -1,0 +1,8 @@
+{
+  "type": "tool.refused",
+  "call_id": "call-1",
+  "tool_name": "bash",
+  "reason": "denied",
+  "rule_id": "gateway.fail_closed",
+  "agent_id": "nova"
+}

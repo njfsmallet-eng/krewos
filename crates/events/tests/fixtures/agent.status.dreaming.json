@@ -1,0 +1,6 @@
+{
+  "type": "agent.status",
+  "state": "dreaming",
+  "detail": "memory_consolidation",
+  "agent_id": "nova"
+}

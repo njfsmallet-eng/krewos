@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_TERM_COLOR: always
+      # Faster dev-profile links on GHA (CI env only; local dev unchanged).
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_DEV_SPLIT_DEBUGINFO: "off"
+      # bfd for all dev-profile steps so clippy artifacts are reused by `cargo test` (avoids double link + ENOSPC).
+      RUSTFLAGS: "-C link-arg=-fuse-ld=bfd"
+      # No provider secrets in this env: live LLM tests are #[ignore] and never run here.
+    # TDD gate: every step must pass; no continue-on-error or skipped test runs.
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v2-ci-verify-j1-bfd-nodebug
+          shared-key: verify-dev-bfd
+
+      - name: Check for secrets and forbidden env files
+        run: bash scripts/check-secrets.sh
+
+      - name: Secret check self-test
+        run: bash scripts/tests/check-secrets.sh
+
+      - name: Format
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets --all-features -- -D warnings
+
+      - name: Clippy (no features)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Prune temporary debug directories before tests
+        run: rm -rf target/debug/incremental target/debug/tmp
+
+      - name: Test (required — failing tests block merge)
+        run: cargo test --workspace --all-targets --all-features
+      # No separate `cargo build --all`: `--all-targets` already compiles libs, bins, tests, benches, and examples.

@@ -1,0 +1,5 @@
+{
+  "type": "agent.status",
+  "state": "running",
+  "detail": "planning next step"
+}

@@ -1,0 +1,816 @@
+/* The stream: a thread of light the conversation is strung on. Each agent's utterance is a
+ * station marked by a bead of its sigil hue; the user's words hang on the other side. */
+.stream {
+  --stream-gap: 1.5rem;
+  --thread-x: 0.65rem;
+  display: flex;
+  flex-direction: column;
+  gap: var(--stream-gap);
+  max-width: 44rem;
+  width: 100%;
+  margin: 0 auto;
+}
+
+/* Scroll container: utterances must keep their height (default flex-shrink clips them). */
+.stream > * {
+  flex-shrink: 0;
+}
+
+.stream[data-stream-empty="true"] {
+  display: none;
+}
+
+/* Once earlier lines scroll out of view, the top of the stream dissolves toward the stage
+ * instead of cutting them off; the script marks that state (`data-stream-scrolled`). */
+@property --stream-fade {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+
+.stream {
+  mask-image: linear-gradient(to bottom, transparent, #000 var(--stream-fade));
+  transition: --stream-fade 320ms var(--ease-out);
+}
+
+.stream:not([data-stream-scrolled]) {
+  mask-image: none;
+}
+
+.stream[data-stream-scrolled] {
+  --stream-fade: 2.5rem;
+}
+
+/* While pinned to the latest lines, disable browser scroll anchoring so content-visibility: auto
+ * intrinsic-size resolution on historical messages cannot pull scrollTop upward. Unpinned readers
+ * keep default overflow-anchor: auto for stable upward scrolling through history. */
+.stream[data-stream-pinned] {
+  overflow-anchor: none;
+}
+
+/* A thin top band under the fade: dissolves lines smoothly without a per-frame backdrop-filter pass. */
+.stream[data-stream-scrolled]::before {
+  content: "";
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  flex-shrink: 0;
+  height: 2rem;
+  margin-bottom: calc(-2rem - var(--stream-gap));
+  mask-image: linear-gradient(to bottom, #000, transparent);
+  pointer-events: none;
+}
+
+.stream__history {
+  display: flex;
+  justify-content: center;
+  padding: 0.25rem 0 0.35rem;
+}
+
+.stream__older {
+  font-size: 0.78rem;
+  letter-spacing: 0.04em;
+  color: var(--ink-dim);
+  text-decoration: none;
+  padding: 0.3rem 0.85rem;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  transition:
+    color 160ms var(--ease-out),
+    border-color 160ms var(--ease-out),
+    opacity 160ms var(--ease-out);
+}
+
+.stream__older:hover,
+.stream__older:focus-visible {
+  color: var(--ink);
+  border-color: var(--ink-dim);
+}
+
+.stream[data-loading-older] .stream__older {
+  opacity: 0.5;
+  pointer-events: none;
+}
+
+.utterance {
+  position: relative;
+  padding: 0.1rem 0 0.1rem calc(var(--thread-x) * 2 + 0.75rem);
+  align-self: stretch;
+}
+
+/* The thread runs through every utterance and across the gap to the next one. */
+.utterance::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: calc(-1 * var(--stream-gap));
+  left: var(--thread-x);
+  width: 1px;
+  translate: -50% 0;
+  background: var(--line);
+  pointer-events: none;
+}
+
+.utterance:first-child::before {
+  top: 0.6rem;
+}
+
+.utterance:last-child::before {
+  bottom: 0;
+  background: linear-gradient(to bottom, var(--line), transparent);
+}
+
+/* Only lines entering live animate; a refresh patches lines in place and replays nothing. */
+.stream .utterance[data-pending],
+.stream .utterance[data-live-agent] {
+  animation: mc-utterance-in 350ms var(--ease-out) both;
+}
+
+@keyframes mc-utterance-in {
+  from {
+    opacity: 0;
+    transform: translateY(0.35rem);
+  }
+
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+/* The speaker's bead: its sigil hue, glowing on the thread. */
+.utterance--agent::after {
+  content: "";
+  position: absolute;
+  top: 0.34rem;
+  left: var(--thread-x);
+  width: 0.5rem;
+  height: 0.5rem;
+  translate: -50% 0;
+  border-radius: 50%;
+  background: hsl(var(--sigil-hue, 200) 68% 62%);
+  box-shadow:
+    0 0 0 3px var(--void),
+    0 0 8px hsl(var(--sigil-hue, 200) 68% 58% / 0.55);
+}
+
+/* The user's pole-star diamond on the thread: austere starlight silver. */
+.utterance--user::after {
+  content: "";
+  position: absolute;
+  top: 0.38rem;
+  left: var(--thread-x);
+  width: 0.46rem;
+  height: 0.46rem;
+  translate: -50% 0;
+  rotate: 45deg;
+  border-radius: 1px;
+  background: var(--ink-dim);
+  box-shadow: 0 0 0 3px var(--void);
+}
+
+/* At work (thinking, a tool, speaking): the active thread segment and speaker bead come alive. */
+.utterance--live::before {
+  background: linear-gradient(
+    to bottom,
+    hsl(var(--sigil-hue, 200) 68% 62% / 0.65),
+    var(--line) 75%,
+    transparent
+  );
+}
+
+.utterance--live::after {
+  animation: mc-bead-breathe 1.6s ease-in-out infinite;
+}
+
+.utterance--live[data-live-phase="thinking"]::after {
+  animation-duration: 1.35s;
+}
+
+.utterance--live[data-live-phase="tool"]::after {
+  box-shadow:
+    0 0 0 2px var(--void),
+    0 0 0 3.5px hsl(var(--sigil-hue, 200) 70% 62% / 0.45),
+    0 0 12px hsl(var(--sigil-hue, 200) 75% 62% / 0.65);
+  animation-duration: 1.1s;
+}
+
+.utterance--live[data-live-phase="speaking"]::after {
+  animation-duration: 0.95s;
+}
+
+@keyframes mc-bead-breathe {
+  50% {
+    scale: 1.35;
+    box-shadow: 0 0 0 3px var(--void), 0 0 16px hsl(var(--sigil-hue, 200) 70% 60%);
+  }
+}
+
+.utterance[data-settled] {
+  animation: mc-utterance-settle 380ms var(--ease-out);
+}
+
+@keyframes mc-utterance-settle {
+  0% {
+    filter: drop-shadow(0 0 10px hsl(var(--sigil-hue, 200) 65% 60% / 0.28));
+  }
+  100% {
+    filter: none;
+  }
+}
+
+/* The tool is named in mono where the reply will land; a thought holds the same line, so the
+ * live line keeps its height from one phase to the next. */
+.utterance__tool,
+.utterance__thinking {
+  margin: 0;
+  min-height: 1.5em;
+  font-size: 0.8rem;
+  line-height: 1.5;
+  color: var(--ink-dim);
+}
+
+.utterance__tool-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  padding: 0.08rem 0.55rem;
+  border-radius: 999px;
+  border: 1px solid hsl(var(--sigil-hue, 200) 55% 62% / 0.28);
+  background: linear-gradient(
+    105deg,
+    hsl(var(--sigil-hue, 200) 45% 20% / 0.32) 0%,
+    hsl(var(--sigil-hue, 200) 65% 58% / 0.22) 50%,
+    hsl(var(--sigil-hue, 200) 45% 20% / 0.32) 100%
+  );
+  background-size: 200% 100%;
+  font-family: var(--font-mono);
+  font-size: 0.76rem;
+  color: var(--ink);
+  animation: mc-tool-scan 2.1s linear infinite;
+}
+
+.utterance__tool-name::before {
+  content: "";
+  width: 0.36rem;
+  height: 0.36rem;
+  border-radius: 50%;
+  background: hsl(var(--sigil-hue, 200) 75% 68%);
+  box-shadow: 0 0 6px hsl(var(--sigil-hue, 200) 75% 64%);
+}
+
+.utterance__tool-name[data-tool-console] {
+  cursor: pointer;
+  transition:
+    border-color 160ms ease,
+    box-shadow 160ms ease;
+}
+
+.utterance__tool-name[data-tool-console]:hover {
+  border-color: hsl(var(--sigil-hue, 200) 70% 70% / 0.56);
+  box-shadow: 0 0 12px hsl(var(--sigil-hue, 200) 70% 62% / 0.24);
+}
+
+@keyframes mc-tool-scan {
+  to {
+    background-position: -200% 0;
+  }
+}
+
+.utterance__thinking {
+  display: flex;
+  align-items: center;
+}
+
+.utterance__thinking::before {
+  content: "";
+  display: inline-block;
+  width: 3.6rem;
+  height: 2px;
+  border-radius: 999px;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    hsl(var(--sigil-hue, 200) 70% 62% / 0.25) 22%,
+    hsl(var(--sigil-hue, 200) 82% 76% / 0.95) 50%,
+    hsl(var(--sigil-hue, 200) 70% 62% / 0.25) 78%,
+    transparent 100%
+  );
+  background-size: 200% 100%;
+  box-shadow: 0 0 10px hsl(var(--sigil-hue, 200) 75% 64% / 0.42);
+  animation: mc-thinking 1.6s ease-in-out infinite;
+}
+
+@keyframes mc-thinking {
+  0% {
+    background-position: 120% 0;
+    opacity: 0.55;
+    scale: 0.92 1;
+  }
+  50% {
+    background-position: 0% 0;
+    opacity: 1;
+    scale: 1.06 1;
+  }
+  100% {
+    background-position: -120% 0;
+    opacity: 0.55;
+    scale: 0.92 1;
+  }
+}
+
+.utterance--live[data-live-phase="speaking"] .utterance__text:empty::after,
+.utterance--live[data-live-phase="speaking"] .utterance__text > :last-child:not(ul, ol, pre, blockquote, table, hr)::after,
+.utterance--live[data-live-phase="speaking"] .utterance__text > :is(ul, ol):last-child > li:last-child::after,
+.utterance--live[data-live-phase="speaking"] .utterance__text > pre:last-child > code::after,
+.utterance--live[data-live-phase="speaking"] .utterance__text > blockquote:last-child > :last-child::after {
+  content: "▍";
+  display: inline-block;
+  margin-left: 0.14rem;
+  color: hsl(var(--sigil-hue, 200) 68% var(--hue-ink-l));
+  text-shadow: 0 0 8px hsl(var(--sigil-hue, 200) 72% 62% / 0.55);
+  animation: mc-cursor-pulse 0.95s ease-in-out infinite;
+}
+
+@keyframes mc-cursor-pulse {
+  50% {
+    opacity: 0.38;
+  }
+}
+
+/* The user's words are a station on the same thread of light, marked by a pole-star diamond. */
+.utterance--user {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 0.28rem;
+  max-width: 100%;
+}
+
+.utterance--user > .utterance__speaker.sr-only {
+  position: static;
+  width: auto;
+  height: auto;
+  padding: 0;
+  margin: 0;
+  overflow: visible;
+  clip: auto;
+  clip-path: none;
+  white-space: nowrap;
+  border: 0;
+  font-size: 0.74rem;
+  font-weight: 600;
+  letter-spacing: 0.07em;
+  line-height: 1.25;
+  text-transform: uppercase;
+  color: var(--ink-dim);
+}
+
+/* Images as a small mosaic whose tiles are sized before they load, so nothing jumps. */
+.utterance__attachments {
+  --tile: 7rem;
+  display: grid;
+  grid-template-columns: repeat(var(--cols, 3), var(--tile));
+  gap: 0.35rem;
+  max-width: min(100%, 22rem);
+}
+
+.utterance__attachments[data-attachment-count="1"] {
+  --cols: 1;
+  --tile: min(18rem, 70vw);
+}
+
+.utterance__attachments[data-attachment-count="2"],
+.utterance__attachments[data-attachment-count="4"] {
+  --cols: 2;
+  --tile: 8.5rem;
+}
+
+.utterance__attachment-link {
+  display: block;
+  aspect-ratio: 1;
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+  background: var(--void-2);
+  box-shadow: 0 0 0 1px var(--line);
+  cursor: zoom-in;
+  transition: box-shadow 240ms var(--ease-out);
+}
+
+.utterance__attachments[data-attachment-count="1"] .utterance__attachment-link {
+  aspect-ratio: 4 / 3;
+}
+
+.utterance__attachment-link:hover,
+.utterance__attachment-link:focus-visible {
+  box-shadow: 0 0 0 1px rgb(255 255 255 / 0.28);
+}
+
+.utterance__attachment-img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  transition: scale 420ms var(--ease-out);
+}
+
+.utterance__attachment-link:hover .utterance__attachment-img {
+  scale: 1.04;
+}
+
+.utterance--user .utterance__text {
+  padding: 0.05rem 0 0.2rem;
+  border-radius: 0;
+  background: none;
+  box-shadow: none;
+  color: var(--ink);
+}
+
+.utterance--user.utterance--failed .utterance__text,
+.utterance--user.utterance--failed .utterance__attachments {
+  opacity: 0.72;
+}
+
+.utterance--user.utterance--failed .utterance__text {
+  box-shadow:
+    inset 2px 0 0 0 var(--danger),
+    0 0 0 1px color-mix(in srgb, var(--danger) 32%, var(--line));
+}
+
+.utterance__failed {
+  display: block;
+  margin: 0;
+  font-size: 0.65rem;
+  font-weight: 500;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  color: var(--danger);
+  text-align: left;
+}
+
+/* The lightbox: one image held up against the dimmed cosmos. */
+.lightbox:modal {
+  position: fixed;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  width: 100vw;
+  height: 100dvh;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--ink);
+}
+
+.lightbox::backdrop {
+  background: radial-gradient(
+    circle at 50% 45%,
+    color-mix(in srgb, var(--void) 70%, transparent),
+    color-mix(in srgb, var(--void) 94%, transparent)
+  );
+  backdrop-filter: blur(8px);
+}
+
+.lightbox__image {
+  max-width: min(92vw, 80rem);
+  max-height: 86dvh;
+  border-radius: var(--radius);
+  object-fit: contain;
+  box-shadow: 0 0 0 1px var(--line), 0 1.5rem 5rem color-mix(in srgb, var(--void) 80%, transparent);
+  animation: mc-lightbox-in 320ms var(--ease-out);
+}
+
+.lightbox__step,
+.lightbox__close {
+  position: fixed;
+  display: grid;
+  place-items: center;
+  width: 2.75rem;
+  height: 2.75rem;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 50%;
+  background: var(--panel);
+  color: var(--ink-dim);
+  font-size: 1.5rem;
+  line-height: 1;
+  cursor: pointer;
+  backdrop-filter: blur(6px);
+  transition: color 240ms var(--ease-out), border-color 240ms var(--ease-out);
+}
+
+.lightbox__step:hover,
+.lightbox__step:focus-visible,
+.lightbox__close:hover,
+.lightbox__close:focus-visible {
+  color: var(--ink);
+  border-color: rgb(255 255 255 / 0.28);
+}
+
+.lightbox__close {
+  top: 1.25rem;
+  right: 1.25rem;
+}
+
+.lightbox__step {
+  top: 50%;
+  translate: 0 -50%;
+}
+
+.lightbox__step--prev {
+  left: 1.25rem;
+}
+
+.lightbox__step--next {
+  right: 1.25rem;
+}
+
+.lightbox__step[hidden] {
+  display: none;
+}
+
+@keyframes mc-lightbox-in {
+  from {
+    scale: 0.96;
+    opacity: 0;
+  }
+}
+
+.utterance__speaker {
+  margin: 0 0 0.28rem;
+  font-size: 0.74rem;
+  font-weight: 600;
+  letter-spacing: 0.07em;
+  line-height: 1.25;
+  text-transform: uppercase;
+  color: hsl(var(--sigil-hue, 200) 36% 75%);
+}
+
+.utterance__speaker.inscription::before {
+  color: hsl(var(--sigil-hue, 200) 36% 75%);
+  opacity: 0;
+}
+
+.utterance__speaker > .inscription__plain {
+  color: inherit;
+  opacity: 1;
+  clip-path: none;
+}
+
+.utterance__text {
+  margin: 0;
+  font-size: 0.96rem;
+  line-height: 1.64;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.utterance--agent .utterance__text {
+  padding: 0.05rem 0 0.2rem;
+  border-radius: 0;
+  background: none;
+  box-shadow: none;
+  color: var(--ink);
+}
+
+/* Settled historical turns skip offscreen body layout/paint without paint-clipping the station's
+ * inter-message thread (`::before`), glowing bead (`::after`), or hover footer (`.utterance__actions`).
+ * Keep the latest 6 stream items eager so the initial bottom viewport (including a message right
+ * before a trailing workspace edit pill or murmur) lays out at its true height without reflow. */
+.stream > article[data-chat-turn]:not([data-live-agent]):not([data-pending]):not(:nth-last-child(-n + 6)):not(.utterance--failed) > .utterance__text {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 72px;
+}
+
+/* Agent replies and live drafts are rendered Markdown: their blocks carry the spacing, not the source. */
+.utterance__text--markdown {
+  white-space: normal;
+}
+
+.utterance__text--markdown > :first-child {
+  margin-top: 0;
+}
+
+.utterance__text--markdown > :last-child,
+.utterance__text--markdown :is(blockquote, li) > :last-child {
+  margin-bottom: 0;
+}
+
+.utterance__text--markdown :is(p, ul, ol, blockquote, pre, table) {
+  margin: 0 0 0.65rem;
+}
+
+.utterance__text--markdown :is(h1, h2, h3, h4, h5, h6) {
+  margin: 0.95rem 0 0.45rem;
+  font-size: 1.02rem;
+  font-weight: 600;
+  line-height: 1.32;
+}
+
+.utterance__text--markdown h1 {
+  font-size: 1.24rem;
+}
+
+.utterance__text--markdown h2 {
+  font-size: 1.12rem;
+}
+
+.utterance__text--markdown :is(ul, ol) {
+  padding-left: 1.45rem;
+}
+
+.utterance__text--markdown li + li {
+  margin-top: 0.2rem;
+}
+
+.utterance__text--markdown a {
+  color: var(--glow);
+  text-underline-offset: 0.15em;
+}
+
+.utterance__text--markdown code {
+  padding: 0.1rem 0.35rem;
+  border-radius: 4px;
+  background: var(--glow-soft);
+  font-family: var(--font-mono);
+  font-size: 0.88em;
+}
+
+.utterance__text--markdown pre {
+  padding: 0.75rem 0.95rem;
+  overflow-x: auto;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--void) 78%, var(--void-2));
+}
+
+.utterance__text--markdown pre code {
+  padding: 0;
+  background: none;
+  white-space: pre;
+  overflow-wrap: normal;
+}
+
+.utterance__text--markdown blockquote {
+  padding-left: 0.9rem;
+  border-left: 2px solid hsl(var(--sigil-hue, 200) 65% 58% / 0.65);
+  color: var(--ink-dim);
+}
+
+.utterance__text--markdown table {
+  display: block;
+  max-width: 100%;
+  overflow-x: auto;
+  border-collapse: collapse;
+}
+
+.utterance__text--markdown :is(th, td) {
+  padding: 0.35rem 0.7rem;
+  border: 1px solid var(--line);
+  text-align: left;
+}
+
+.utterance__text--markdown hr {
+  margin: 0.85rem 0;
+  border: 0;
+  border-top: 1px solid var(--line);
+}
+
+/* The user's own words, shown until the server stream includes them. */
+.utterance[data-pending] {
+  opacity: 0.7;
+}
+
+/* Foot of a stored utterance: a discreet copy glyph and UTC timestamp revealed on hover or focus.
+ * The copy glyph turns into a checkmark lit in the speaker's sigil hue once copied. Positioned
+ * inside the uniform inter-message gap so agent replies and user messages share the exact same
+ * vertical rhythm. */
+.utterance__actions {
+  position: absolute;
+  top: calc(100% - 0.1rem);
+  left: calc(var(--thread-x) * 2 + 0.75rem);
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.utterance__copy {
+  display: inline-grid;
+  place-items: center;
+  width: 1.45rem;
+  height: 1.45rem;
+  margin-left: -0.2rem;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: none;
+  color: var(--ink-dim);
+  opacity: 0;
+  pointer-events: none;
+  cursor: pointer;
+  transition:
+    opacity 360ms ease-in-out,
+    color 280ms ease-in-out,
+    filter 360ms ease-in-out,
+    background-color 240ms ease-in-out;
+}
+
+.utterance:hover .utterance__copy,
+.utterance:focus-within .utterance__copy,
+.utterance--agent:hover .utterance__copy,
+.utterance--agent:focus-within .utterance__copy,
+.utterance--user:hover .utterance__copy,
+.utterance--user:focus-within .utterance__copy,
+.utterance__copy:focus-visible {
+  opacity: 0.72;
+  pointer-events: auto;
+}
+
+.utterance__time {
+  font-size: 0.7rem;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  letter-spacing: 0.02em;
+  color: var(--ink-dim);
+  white-space: nowrap;
+  opacity: 0;
+  pointer-events: none;
+  user-select: none;
+  transition: opacity 360ms ease-in-out;
+}
+
+.utterance:hover .utterance__time,
+.utterance:focus-within .utterance__time,
+.utterance--agent:hover .utterance__time,
+.utterance--agent:focus-within .utterance__time,
+.utterance--user:hover .utterance__time,
+.utterance--user:focus-within .utterance__time {
+  opacity: 0.68;
+}
+
+@media (hover: none) {
+  .utterance__copy {
+    opacity: 0.65;
+    pointer-events: auto;
+  }
+
+  .utterance__time {
+    opacity: 0.58;
+  }
+}
+
+.utterance__copy:hover,
+.utterance__copy:focus-visible {
+  opacity: 1;
+  color: var(--ink);
+  background: rgb(255 255 255 / 0.06);
+}
+
+.utterance__copy .meridian__glyph-slot {
+  width: 1.05rem;
+  height: 1.05rem;
+  background: none;
+}
+
+.glyph__sheet,
+.glyph__sheet-back,
+.glyph__check {
+  stroke-width: 1.55;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  transition: opacity 320ms ease-in-out;
+}
+
+.glyph__sheet-back {
+  opacity: 0.72;
+}
+
+.glyph__check {
+  opacity: 0;
+}
+
+.utterance__copy[data-copied] {
+  opacity: 1;
+  pointer-events: auto;
+  color: hsl(var(--sigil-hue, 200) 76% 72%);
+  filter: drop-shadow(0 0 6px hsl(var(--sigil-hue, 200) 75% 62% / 0.45));
+  animation: mc-copied-hold 1.5s linear;
+}
+
+.utterance__copy[data-copied] :is(.glyph__sheet, .glyph__sheet-back) {
+  opacity: 0;
+}
+
+.utterance__copy[data-copied] .glyph__check {
+  opacity: 1;
+}
+
+@keyframes mc-copied-hold {
+  from,
+  to {
+    outline-offset: 3px;
+  }
+}

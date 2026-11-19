@@ -1,0 +1,19 @@
+[package]
+name = "krewos-web"
+description = "KrewOS Leptos UI"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+leptos = { workspace = true, features = ["ssr"] }
+leptos_meta = { workspace = true, features = ["ssr"] }
+leptos_router = { workspace = true, features = ["ssr"] }
+krewos-events = { path = "../events" }
+krewos-domain = { path = "../domain" }
+pulldown-cmark = { version = "0.13.4", default-features = false, features = ["html"] }
+reactive_graph = "0.1"
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }

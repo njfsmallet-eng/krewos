@@ -1,0 +1,495 @@
+/* The cosmos: hub (circles) pinned in a left column; field, stream, souffle, and genesis in the workspace. */
+.cosmos {
+  display: grid;
+  grid-template-columns: var(--mc-hub-width) minmax(0, 1fr);
+  grid-template-rows: auto minmax(22rem, 58vh) auto auto auto auto;
+  gap: var(--mc-hub-gap);
+  max-width: none;
+  margin: 0;
+  box-sizing: border-box;
+  min-height: 100dvh;
+  padding: 1rem 1.25rem 2rem;
+  --mc-hub-width: min(14rem, 34vw);
+  --mc-hub-gap: 1rem;
+}
+
+.cosmos .circles {
+  grid-column: 1;
+  grid-row: 1 / -1;
+  align-self: stretch;
+  justify-self: start;
+  width: 100%;
+  max-width: var(--mc-hub-width);
+  min-width: 0;
+  position: sticky;
+  top: 1rem;
+  max-height: calc(100dvh - 2rem);
+  overflow: visible;
+  z-index: 10;
+}
+
+.cosmos > :not(.circles) {
+  grid-column: 2;
+  min-width: 0;
+}
+
+/* Column 2 starts after the left Meridian hub + gap; shifting by half of both puts the banner's
+ * horizontal centre on the page/planet axis across every view without sliding under the hub. */
+.cosmos > .notice {
+  grid-row: 1;
+  justify-self: center;
+  max-width: min(40rem, calc(100% - var(--mc-hub-width) - var(--mc-hub-gap)));
+  translate: calc(-0.5 * (var(--mc-hub-width) + var(--mc-hub-gap))) 0;
+}
+
+/* The field view is the constellation: it takes every pixel the folded rows leave free. */
+.cosmos[data-crew-empty="false"][data-view="field"] {
+  grid-template-rows: auto minmax(22rem, 1fr) auto auto auto auto;
+  align-content: stretch;
+}
+
+/* Circles no longer consume row 1 in column 2 — pin workspace rows like the pre-hub stack. */
+.cosmos[data-crew-empty="false"][data-view="field"] > .notice {
+  grid-row: 1;
+}
+
+.cosmos[data-crew-empty="false"][data-view="field"] > .field {
+  grid-row: 2;
+  /* Sigils are absolutely positioned; the row track must define field height. */
+  align-self: stretch;
+  min-height: 22rem;
+}
+
+/* The workspace column starts after the hub and the gap, so its centre sits right of the page
+ * centre by half of both. Giving that width back on the right puts the layers' 50% (the sun)
+ * on the page's 50%, and nothing slides under the hub. */
+.cosmos[data-crew-empty="false"][data-view="field"] > .field > :is(.threads, .constellation) {
+  right: auto;
+  width: calc(100% - var(--mc-hub-width) - var(--mc-hub-gap));
+}
+
+.cosmos[data-crew-empty="false"][data-view="field"] > .stream {
+  grid-row: 3;
+}
+
+.cosmos[data-crew-empty="false"][data-view="field"] > .souffle {
+  grid-row: 4;
+}
+
+.cosmos[data-crew-empty="false"][data-view="field"] > .genesis {
+  grid-row: 5;
+}
+
+/* First visit: no agents yet — genesis is the focus, not an empty stage; hub stays in place. */
+.cosmos[data-crew-empty="true"] {
+  grid-template-rows: auto 1fr;
+  align-content: stretch;
+}
+
+.cosmos[data-crew-empty="true"] > .notice {
+  grid-row: 1;
+}
+
+.cosmos[data-crew-empty="true"] .field {
+  display: none;
+}
+
+.cosmos[data-crew-empty="true"] .genesis {
+  grid-row: 2;
+  align-self: center;
+  box-sizing: border-box;
+  margin-left: max(
+    0px,
+    calc((100% - var(--mc-hub-width) - var(--mc-hub-gap) - 44rem) / 2)
+  );
+  margin-right: 0;
+}
+
+.field {
+  position: relative;
+  z-index: 0;
+  overflow: hidden;
+  border-radius: calc(var(--radius) * 2);
+  isolation: isolate;
+}
+
+/* Circle threads: a dotted line through each circle's members, faint until its orbit is pointed
+ * at in the meridian. The layer stretches with the field; strokes keep their width. */
+.threads {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+  pointer-events: none;
+  transform: translate(var(--cam-x), var(--cam-y)) scale(var(--cam-scale));
+  transition: transform 700ms var(--ease-out);
+}
+
+.thread {
+  display: none;
+  fill: none;
+  stroke: var(--glow);
+  stroke-width: 1;
+  stroke-linecap: round;
+  stroke-dasharray: 1 6;
+  vector-effect: non-scaling-stroke;
+  opacity: 0.3;
+  transition: opacity 420ms var(--ease-out), stroke-width 420ms var(--ease-out);
+}
+
+.thread[data-lit] {
+  opacity: 0.95;
+  stroke-width: 1.5;
+  stroke-dasharray: 3 5;
+  filter: drop-shadow(0 0 4px var(--glow));
+  animation: mc-thread-flow 2.4s linear infinite;
+}
+
+@keyframes mc-thread-flow {
+  to {
+    stroke-dashoffset: -16;
+  }
+}
+
+.constellation {
+  position: absolute;
+  inset: 0;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  transform: translate(var(--cam-x), var(--cam-y)) scale(var(--cam-scale));
+  transition: transform 700ms var(--ease-out);
+}
+
+.star {
+  position: absolute;
+  left: calc(var(--x) * 1%);
+  top: calc(var(--y) * 1%);
+  transform: translate(-50%, -50%);
+  display: grid;
+  justify-items: center;
+  width: max-content;
+  max-width: 15rem;
+  text-align: center;
+  transition: opacity 500ms var(--ease-out), filter 500ms var(--ease-out),
+    left 700ms var(--ease-out), top 700ms var(--ease-out), transform 700ms var(--ease-out);
+  animation: mc-birth 900ms var(--ease-out) both;
+}
+
+/* The transparent canvas the script may paint under the sigils: corona, rings, halos, dust.
+ * No backdrop: the page shows through. It never draws a body; it fades in on its first frame
+ * and replaces the flat ring tracks. */
+.orrery {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 560ms var(--ease-out);
+}
+
+.orrery[data-ready] {
+  opacity: 1;
+}
+
+.field .orbit-track,
+.field .thread,
+.field:has(> .orrery[data-ready]) .orbit-track,
+.field:has(> .orrery[data-ready]) .thread {
+  display: none;
+}
+
+/* Never flash simplified 2D cartoon sigils in the cosmos field: 3D raymarched bodies own the stage,
+ * and while WebGL wakes, a subtle atmospheric ember halo holds each agent's exact seat. */
+.field .sigil__svg {
+  opacity: 0;
+  filter: none;
+}
+
+.field:has(> .orrery[data-ready]) .sigil__svg {
+  opacity: 0;
+  filter: none;
+}
+
+.field:not(:has(> .orrery[data-ready])) .sigil__art::before {
+  content: "";
+  position: absolute;
+  inset: 14%;
+  border-radius: 50%;
+  background: radial-gradient(
+    circle at 38% 34%,
+    hsl(var(--sigil-hue, 200) 58% 68% / 0.34),
+    hsl(var(--sigil-hue, 200) 48% 36% / 0.14) 54%,
+    transparent 74%
+  );
+  box-shadow:
+    inset 0 0 0 1px hsl(var(--sigil-hue, 200) 64% 72% / 0.24),
+    0 0 18px -4px hsl(var(--sigil-hue, 200) 68% 60% / 0.22);
+  animation: mc-ember-pulse 1.8s var(--ease-out) infinite alternate;
+  pointer-events: none;
+}
+
+@keyframes mc-ember-pulse {
+  from {
+    opacity: 0.45;
+    scale: 0.96;
+  }
+  to {
+    opacity: 0.92;
+    scale: 1.03;
+  }
+}
+
+.field .star[data-rings] .sigil__art::after,
+.field:has(> .orrery[data-ready]) .star[data-rings] .sigil__art::after {
+  display: none;
+}
+
+/* Agent names and titles always read in plain Sora across all views (field, intimate, circle). */
+.star .inscription::before {
+  display: none;
+  opacity: 0;
+}
+
+.star .inscription > .inscription__plain {
+  color: inherit;
+  opacity: 1;
+  clip-path: none;
+  transition: none;
+}
+
+.field:has(> .orrery[data-ready]) .constellation {
+  pointer-events: none;
+}
+
+.field:has(> .orrery[data-ready]) .star {
+  pointer-events: auto;
+}
+
+.star :is(.sigil__name, .sigil__title),
+.field:has(> .orrery[data-ready]) .star :is(.sigil__name, .sigil__title) {
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: geometricPrecision;
+  text-shadow:
+    0 1px 2px var(--void),
+    0 0 5px var(--void),
+    0 2px 10px var(--void),
+    0 0 16px var(--void);
+}
+
+.cosmos:has(.orrery[data-ready]) > .field,
+.cosmos[data-crew-empty="true"]:has(.orrery) > .field {
+  display: block;
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  width: 100vw;
+  height: 100dvh;
+  max-height: none;
+  margin: 0;
+  border-radius: 0;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.cosmos:has(.orrery[data-ready]) > .field > :is(.threads, .constellation),
+.cosmos[data-crew-empty="true"]:has(.orrery) > .field > :is(.threads, .constellation) {
+  left: calc(var(--mc-hub-width) + var(--mc-hub-gap));
+  right: calc(var(--mc-hub-width) + var(--mc-hub-gap));
+  width: auto;
+  height: 100%;
+}
+
+.cosmos:has(.orrery[data-ready]) > :not(.field) {
+  position: relative;
+  z-index: 2;
+}
+
+/* In the field, `--x` / `--y` pin the body's centre; transform pulls the sigil onto it. The body
+ * is `--star-px` when the script projects it through the sky's camera, else the server's rest
+ * size `--body-px`, a little smaller on the far side. `--orbit-pin` is the painted body's offset
+ * from the sigil box centre, as a fraction of the body. */
+.cosmos:has(.orrery[data-ready]) .star {
+  --body: var(--star-px, calc(var(--body-px, 96px) * (0.72 + 0.28 * var(--orbit-depth, 0.5))));
+  --sigil-anchor-y: calc(var(--body) / 2);
+  transform: translate(-50%, calc(-1 * var(--sigil-anchor-y) - var(--body) * var(--orbit-pin, 0)));
+  transition-property: opacity, filter;
+}
+
+.cosmos[data-view="field"] .star {
+  --body: var(--star-px, calc(var(--body-px) * (0.72 + 0.28 * var(--orbit-depth, 0.5))));
+  --sigil-anchor-y: calc(var(--body) / 2);
+  transform: translate(-50%, calc(-1 * var(--sigil-anchor-y) - var(--body) * var(--orbit-pin, 0)));
+}
+
+/* The field is a stylised orrery: the sun at the centre, every other agent on one of a few
+ * concentric rings seen from above. Each ring turns as one with its bodies evenly spread, so no
+ * two ever collide. The server sets the rest pose and the ring elements; the script turns the
+ * rings (see 60_constellation.js), and paints the sky when WebGL is there (62_orrery.js).
+ * Near side low, in front and bright; far side high, behind and dim. A hovered or focused
+ * star holds the clock. `[data-rings]` draws a hoop on some ranks; it names no one. */
+.cosmos[data-view="field"] .sigil__art,
+.cosmos:has(.orrery[data-ready]) .sigil__art {
+  position: relative;
+}
+
+.cosmos[data-view="field"] .sigil__art .sigil__svg,
+.cosmos:has(.orrery[data-ready]) .sigil__art .sigil__svg {
+  width: var(--body);
+  height: var(--body);
+}
+
+.cosmos[data-view="field"] .star[data-rings] .sigil__art::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 108%;
+  height: 32%;
+  border: 1.5px solid hsl(var(--sigil-hue, 42) 62% 72% / 0.9);
+  border-radius: 50%;
+  transform: translate(-50%, -50%) rotate(-22deg);
+  pointer-events: none;
+}
+
+.cosmos[data-view="field"] .star[data-orbit] {
+  z-index: calc(1 + 100 * var(--orbit-depth, 0.5));
+  opacity: calc(0.44 + 0.56 * var(--orbit-depth, 0.5));
+  transform-origin: 50% var(--sigil-anchor-y);
+  transform: translate(-50%, calc(-1 * var(--sigil-anchor-y) - var(--body) * var(--orbit-pin, 0)));
+}
+
+/* Once script or WebGL drives `--label-alpha`, keep parent `.star[data-orbit]` at opacity 1 so
+ * parent and child opacities never multiply and wash out the label's dark void shadow over the dust disc. */
+html[data-scripted] .cosmos[data-view="field"] .star[data-orbit],
+.cosmos[data-view="field"]:has(.orrery[data-ready]) .star[data-orbit] {
+  opacity: 1;
+}
+
+.cosmos[data-view="field"] .star[data-orbit][data-rings] {
+  --label-ring-gap: 5px;
+}
+
+.cosmos[data-view="field"] .star[data-orbit] :is(.sigil__name, .sigil__title) {
+  opacity: var(--label-alpha, 1);
+  transform: translate(
+    var(--label-shift-x, 0px),
+    calc(var(--label-shift-y, 0px) + var(--label-ring-gap, 0px))
+  );
+}
+
+.cosmos[data-view="field"] .star[data-orbit]:is(:hover, :focus-within) :is(.sigil__name, .sigil__title) {
+  opacity: 1;
+}
+
+.cosmos[data-view="field"] .star:is(:hover, :focus-within) {
+  z-index: 200;
+  opacity: 1;
+}
+
+/* The script writes `--x` / `--y` / `--orbit-depth` every frame. A position transition would lag. */
+html[data-scripted] .cosmos[data-view="field"] .star {
+  transition-property: opacity, filter;
+}
+
+/* The crew's sun holds still at the centre, halfway in depth: the near side passes in front of
+ * it, the far side behind. */
+.cosmos[data-view="field"] .star[data-sun] {
+  z-index: 51;
+}
+
+/* A crowded field names only the stars whose label fits (see `cullLabels`). */
+.cosmos[data-view="field"] .star :is(.sigil__name, .sigil__title) {
+  transition: opacity 320ms var(--ease-out);
+}
+
+.cosmos[data-view="field"] .star[data-label-hidden] :is(.sigil__name, .sigil__title) {
+  opacity: 0;
+}
+
+.cosmos[data-view="field"] .star[data-label-hidden]:is(:hover, :focus-within) :is(.sigil__name, .sigil__title) {
+  opacity: 1;
+}
+
+.orbit-track {
+  fill: none;
+  stroke: hsl(var(--sigil-hue, 42) 62% 72% / 0.5);
+  stroke-width: 1.2;
+  stroke-dasharray: 2 6;
+  stroke-linecap: round;
+  vector-effect: non-scaling-stroke;
+  opacity: 0.85;
+  transition: opacity 420ms var(--ease-out), stroke-width 420ms var(--ease-out),
+    stroke 420ms var(--ease-out);
+}
+
+.orbit-track[data-lit] {
+  opacity: 0.95;
+  stroke-width: 1.5;
+  stroke: hsl(var(--sigil-hue, 42) 68% 78% / 0.82);
+  filter: drop-shadow(0 0 5px hsl(var(--sigil-hue, 42) 70% 60% / 0.55));
+  animation: mc-thread-flow 2.4s linear infinite;
+}
+
+.star[data-in-view="false"] {
+  opacity: 0.22;
+  filter: blur(1px) saturate(0.4);
+}
+
+.cosmos .field .star[data-behind-camera],
+.cosmos .field:has(> .orrery[data-ready]) .star[data-behind-camera] {
+  visibility: hidden;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.cosmos[data-view="intimate"] .star[data-in-view="false"] .sigil__title {
+  display: none;
+}
+
+.sigil {
+  display: grid;
+  justify-items: center;
+  gap: 0.25rem;
+  text-decoration: none;
+  border-radius: var(--radius);
+  outline-offset: 4px;
+}
+
+.sigil__art {
+  display: block;
+  line-height: 0;
+}
+
+.sigil__name {
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+.sigil__title {
+  margin: 0;
+  color: var(--ink-dim);
+  font-size: 0.8rem;
+}
+
+.cosmos[data-view="field"] .star .sigil__title {
+  color: #c6d4ec;
+  color: color-mix(in srgb, var(--ink) 74%, var(--glow) 26%);
+  font-weight: 450;
+  letter-spacing: 0.015em;
+}
+
+@keyframes mc-birth {
+  from {
+    opacity: 0;
+    scale: 0.6;
+  }
+  to {
+    opacity: 1;
+    scale: 1;
+  }
+}

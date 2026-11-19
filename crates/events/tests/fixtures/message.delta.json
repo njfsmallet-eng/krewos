@@ -1,0 +1,7 @@
+{
+  "type": "message.delta",
+  "conversation_id": "conv-1",
+  "message_id": "msg-1",
+  "delta": "hello",
+  "parent_message_id": "msg-0"
+}

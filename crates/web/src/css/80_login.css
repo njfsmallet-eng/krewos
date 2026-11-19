@@ -1,0 +1,208 @@
+/* The threshold into the cosmos: 3D zenith sun, obsidian glass station, Sora labels, dark fields. */
+.login {
+  position: relative;
+  display: grid;
+  align-content: center;
+  justify-items: center;
+  min-height: 100dvh;
+  margin: 0;
+  padding: 2rem 1.25rem;
+  box-sizing: border-box;
+  overflow: hidden;
+}
+
+.login__sky.field {
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  width: 100vw;
+  height: 100dvh;
+  margin: 0;
+  border-radius: 0;
+  pointer-events: none;
+}
+
+.login__card {
+  position: relative;
+  z-index: 2;
+  display: grid;
+  justify-items: center;
+  gap: 1.25rem;
+  width: min(22rem, 100%);
+  margin-top: calc(3.25rem * var(--mc-phi) * var(--mc-phi));
+  padding: 1.75rem 1.75rem 1.65rem;
+  border: 1px solid rgb(255 255 255 / 0.08);
+  border-radius: calc(var(--radius) * 1.5);
+  background: linear-gradient(
+    180deg,
+    rgb(12 15 24 / 0.84) 0%,
+    rgb(7 9 16 / 0.92) 100%
+  );
+  box-shadow:
+    inset 0 1px 0 0 rgb(255 255 255 / 0.08),
+    0 32px 80px -16px rgb(0 0 0 / 0.88),
+    0 0 48px -18px hsl(var(--sigil-hue, 180) 78% 54% / 0.14);
+  backdrop-filter: blur(24px) saturate(135%);
+  animation: mc-birth 640ms var(--ease-out) both;
+}
+
+.login__card::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 14%;
+  right: 14%;
+  height: 1px;
+  background: linear-gradient(
+    to right,
+    transparent,
+    hsl(var(--sigil-hue, 180) 84% 68% / 0.38),
+    transparent
+  );
+  pointer-events: none;
+}
+
+.login .inscription__plain {
+  color: inherit;
+  opacity: 1;
+  clip-path: none;
+  transition: none;
+}
+
+.login .inscription::before {
+  display: none;
+  opacity: 0;
+}
+
+.login__header {
+  display: grid;
+  justify-items: center;
+  text-align: center;
+}
+
+.login__title {
+  margin: 0;
+  font-size: 1.25rem;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--ink);
+}
+
+.login__error {
+  width: 100%;
+  margin: 0;
+  padding: 0.55rem 0.9rem;
+  box-sizing: border-box;
+  border: 1px solid rgb(255 138 138 / 0.45);
+  border-radius: var(--radius-sm);
+  background: rgb(255 138 138 / 0.08);
+  color: var(--danger);
+  font-size: 0.82rem;
+  text-align: center;
+}
+
+.login__form {
+  display: grid;
+  justify-items: stretch;
+  gap: 0.72rem;
+  width: 100%;
+}
+
+.login__field {
+  display: block;
+  width: 100%;
+}
+
+.login__field input {
+  box-sizing: border-box;
+  width: 100%;
+  padding: 0.68rem 0.9rem;
+  border: 1px solid rgb(255 255 255 / 0.1);
+  border-radius: var(--radius-sm);
+  background: rgb(5 7 13 / 0.72);
+  box-shadow: inset 0 1px 2px rgb(0 0 0 / 0.45);
+  color: var(--ink);
+  font-family: var(--font);
+  font-size: 0.88rem;
+  text-align: left;
+  transition:
+    border-color 220ms var(--ease-out),
+    box-shadow 220ms var(--ease-out),
+    background-color 220ms var(--ease-out);
+}
+
+.login__field input::placeholder {
+  font-family: var(--font);
+  letter-spacing: 0.01em;
+  color: var(--ink-dim);
+  opacity: 0.58;
+}
+
+.login__field input:focus::placeholder {
+  font-family: var(--font);
+  letter-spacing: 0.01em;
+  opacity: 0.42;
+}
+
+.login__field input:-webkit-autofill,
+.login__field input:-webkit-autofill:hover,
+.login__field input:-webkit-autofill:focus {
+  -webkit-text-fill-color: var(--ink);
+  caret-color: var(--ink);
+  border: 1px solid rgb(255 255 255 / 0.1);
+  border-radius: var(--radius-sm);
+  box-shadow: 0 0 0 1000px rgb(6 8 15) inset;
+  transition: background-color 9999s ease-out 0s;
+}
+
+.login__field input:focus,
+.login__field input:focus-visible {
+  outline: none;
+  background: rgb(7 10 18 / 0.88);
+  border-color: rgb(255 255 255 / 0.28);
+  box-shadow:
+    0 0 0 3px rgb(255 255 255 / 0.05),
+    inset 0 1px 2px rgb(0 0 0 / 0.45);
+}
+
+.login__field input[aria-invalid="true"] {
+  border-color: var(--danger);
+  box-shadow: 0 0 0 3px rgb(255 138 138 / 0.14);
+  animation: mc-shiver 360ms var(--ease-out);
+}
+
+.login__submit {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  margin-top: 0.25rem;
+  padding: 0.68rem 1.2rem;
+  border: 1px solid rgb(255 255 255 / 0.14);
+  border-radius: var(--radius-sm);
+  background: rgb(255 255 255 / 0.06);
+  box-shadow:
+    inset 0 1px 0 0 rgb(255 255 255 / 0.08),
+    0 10px 24px -8px rgb(0 0 0 / 0.78);
+  color: var(--ink);
+  font-family: var(--font);
+  font-size: 0.88rem;
+  font-weight: 500;
+  letter-spacing: 0.01em;
+  cursor: pointer;
+  transition:
+    color 220ms var(--ease-out),
+    background-color 220ms var(--ease-out),
+    border-color 220ms var(--ease-out),
+    box-shadow 220ms var(--ease-out);
+}
+
+.login__submit:hover,
+.login__submit:focus-visible {
+  color: var(--ink);
+  background: rgb(255 255 255 / 0.11);
+  border-color: rgb(255 255 255 / 0.28);
+  box-shadow:
+    inset 0 1px 0 0 rgb(255 255 255 / 0.14),
+    0 14px 32px -8px rgb(0 0 0 / 0.85);
+}

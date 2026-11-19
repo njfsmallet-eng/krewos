@@ -1,0 +1,6 @@
+{
+  "type": "turn.accepted",
+  "thread_id": "thread-1",
+  "turn_id": "turn-42",
+  "queue_position": 0
+}

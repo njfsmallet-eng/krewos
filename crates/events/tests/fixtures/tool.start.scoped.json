@@ -1,0 +1,8 @@
+{
+  "type": "tool.start",
+  "call_id": "call-1",
+  "tool_name": "memory_write",
+  "arguments": {},
+  "agent_id": "nova",
+  "thread_id": "thread-1"
+}

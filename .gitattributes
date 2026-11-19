@@ -1,0 +1,12 @@
+# Enforce LF line endings across all text files on every OS (including Windows checkouts)
+# so container entrypoints, shell scripts, and include_str! assets never pick up CRLF (\r\n).
+* text=auto eol=lf
+*.ttf binary
+*.woff binary
+*.woff2 binary
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.webp binary
+*.ico binary
+

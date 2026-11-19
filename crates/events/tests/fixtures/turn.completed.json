@@ -1,0 +1,6 @@
+{
+  "type": "turn.completed",
+  "thread_id": "thread-1",
+  "turn_id": "turn-42",
+  "http_outcome": "completed"
+}

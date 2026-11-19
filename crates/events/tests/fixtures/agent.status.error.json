@@ -1,0 +1,7 @@
+{
+  "type": "agent.status",
+  "state": "error",
+  "detail": "agent_not_found",
+  "agent_id": "nova",
+  "thread_id": "thread-1"
+}

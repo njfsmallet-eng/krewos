@@ -1,0 +1,7 @@
+{
+  "type": "permissions.updated",
+  "scope": "agent:helios",
+  "status": "approval_requested",
+  "thread_id": "thread-1",
+  "approval_id": "appr-1"
+}

@@ -1,0 +1,6 @@
+{
+  "type": "presence.changed",
+  "agent_id": "helios",
+  "thread_id": "thread-1",
+  "presence": "awaiting_approval"
+}

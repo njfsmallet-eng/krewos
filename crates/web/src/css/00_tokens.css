@@ -1,0 +1,33 @@
+/* Design tokens: the cosmos has one theme, and it is night. */
+:root {
+  color-scheme: dark;
+  --void: #07080f;
+  --void-2: #0e1120;
+  --ink: #e8ebf7;
+  --ink-dim: #a3a9c2;
+  --glow: #8fd3ff;
+  --glow-soft: rgb(143 211 255 / 0.18);
+  --danger: #ff8a8a;
+  --line: rgb(232 235 247 / 0.12);
+  --panel: rgb(14 17 32 / 0.72);
+  --radius: 14px;
+  /* Small surfaces (thumbnails, tiles) round less than panels. */
+  --radius-sm: 8px;
+  --radius-pill: 999px;
+  --font: "Sora", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --font-mono: "Iosevka Term", ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas, monospace;
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --cam-x: 0%;
+  --cam-y: 0%;
+  --cam-scale: 1;
+  /* Lightness of text drawn in a sigil hue (speaker names), readable on the void. */
+  --hue-ink-l: 66%;
+  /* Golden ratio (φ ≈ 1.618034, harmonic 1 − 1/φ³ = 2/φ² ≈ 76.3932%): every Meridian tool panel
+   * (Browser, Explorer, Routines, Vault) scales to 76.3932vw × 76.3932dvh across all window sizes
+   * and sits centered in the stage below the 3D sigil header (`--mc-panel-top`). */
+  --mc-phi: 1.618034;
+  --mc-phi-fr: 1.618034fr;
+  --mc-panel-width: 76.3932vw;
+  --mc-panel-height: 76.3932dvh;
+  --mc-panel-top: 18.2dvh;
+}
