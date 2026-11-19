@@ -23,11 +23,14 @@
   /* Lightness of text drawn in a sigil hue (speaker names), readable on the void. */
   --hue-ink-l: 66%;
   /* Golden ratio (φ ≈ 1.618034, harmonic 1 − 1/φ³ = 2/φ² ≈ 76.3932%): every Meridian tool panel
-   * (Browser, Explorer, Routines, Vault) scales to 76.3932vw × 76.3932dvh across all window sizes
-   * and sits centered in the stage below the 3D sigil header (`--mc-panel-top`). */
+   * (Browser, Explorer, Routines, Vault, Terminal, Permissions, Diff, Genesis, Circles) spans
+   * 76.3932vw and sits below the 3D sigil header (`--mc-panel-top`: 2 × 7.8dvh = 15.6dvh). The
+   * orbiter sphere projects to radius 0.42 / (16.8 × 2 tan 15°) ≈ 4.665dvh around 7.8dvh, leaving
+   * 3.135dvh above and below the sigil; `--mc-panel-height` (100 − 15.6 − 3.135 = 81.265dvh)
+   * matches that same 3.135dvh gap beneath the panel across all window sizes. */
   --mc-phi: 1.618034;
   --mc-phi-fr: 1.618034fr;
   --mc-panel-width: 76.3932vw;
-  --mc-panel-height: 76.3932dvh;
-  --mc-panel-top: 18.2dvh;
+  --mc-panel-height: 81.265dvh;
+  --mc-panel-top: 15.6dvh;
 }

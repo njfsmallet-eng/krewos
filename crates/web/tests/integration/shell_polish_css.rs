@@ -496,8 +496,8 @@ fn tool_panels_follow_golden_ratio_across_all_window_sizes() {
         "--mc-phi: 1.618034;",
         "--mc-phi-fr: 1.618034fr;",
         "--mc-panel-width: 76.3932vw;",
-        "--mc-panel-height: 76.3932dvh;",
-        "--mc-panel-top: 18.2dvh;",
+        "--mc-panel-height: 81.265dvh;",
+        "--mc-panel-top: 15.6dvh;",
     ] {
         assert!(
             css.contains(token),

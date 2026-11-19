@@ -4595,7 +4595,7 @@
       }
       rig.shiftYRatioGoal = onLogin
         ? loginShiftYRatio
-        : creatingInGenesis || mode === "intimate"
+        : creatingInGenesis || previewingCouncil || mode === "intimate"
           ? 0.422
           : mode === "circle"
             ? 0.412
