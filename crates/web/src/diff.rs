@@ -44,10 +44,6 @@ const WORKSPACE_ICON_SVG: &str = r#"<svg class="diff-icon" viewBox="0 0 16 16" a
 
 const EXPAND_ICON_SVG: &str = r#"<svg class="diff-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M9.75 2.5h3.75v3.75M6.25 13.5H2.5V9.75M13.5 2.5L8.75 7.25M2.5 13.5l4.75-4.75" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>"#;
 
-const CLOSE_ICON_SVG: &str = r#"<svg class="diff-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M4 4l8 8M12 4l-8 8" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>"#;
-
-const FULLSCREEN_ICON_SVG: &str = r#"<svg class="diff-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M2.5 6V2.5H6M10 2.5h3.5V6M13.5 10v3.5H10M6 13.5H2.5V10" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>"#;
-
 fn operation_badge(operation: &str, reverted: bool) -> (&'static str, &'static str) {
     if reverted {
         ("Reverted", "diff-badge diff-badge--reverted")
@@ -55,6 +51,20 @@ fn operation_badge(operation: &str, reverted: bool) -> (&'static str, &'static s
         ("Created", "diff-badge diff-badge--created")
     } else {
         ("Modified", "diff-badge diff-badge--modified")
+    }
+}
+
+fn revert_confirm_copy(operation: &str, path: &str) -> (String, &'static str) {
+    if operation == "created" {
+        (
+            format!("Delete newly created file {path}?"),
+            "Confirm delete",
+        )
+    } else {
+        (
+            format!("Restore {path} to before this edit?"),
+            "Confirm revert",
+        )
     }
 }
 
@@ -181,13 +191,9 @@ fn render_split_row(row: &SplitRow, extra_class: &'static str) -> impl IntoView 
     }
 }
 
-fn gap_label(hidden_count: usize, expandable: bool) -> String {
+fn gap_label(hidden_count: usize) -> String {
     let noun = if hidden_count == 1 { "line" } else { "lines" };
-    if expandable {
-        format!("⋯ {hidden_count} unchanged {noun} · Expand ⋯")
-    } else {
-        format!("⋯ {hidden_count} unchanged {noun} ⋯")
-    }
+    format!("⋯ {hidden_count} unchanged {noun} ⋯")
 }
 
 fn render_status_notice(status: DiffStatus) -> Option<AnyView> {
@@ -206,7 +212,7 @@ fn render_status_notice(status: DiffStatus) -> Option<AnyView> {
     )
 }
 
-fn render_unified_table(diff: &StructuredDiff, expandable_gaps: bool) -> impl IntoView + use<> {
+fn render_unified_table(diff: &StructuredDiff, full_file: bool) -> impl IntoView + use<> {
     if let Some(notice) = render_status_notice(diff.status) {
         return notice;
     }
@@ -219,49 +225,31 @@ fn render_unified_table(diff: &StructuredDiff, expandable_gaps: bool) -> impl In
         .iter()
         .map(|section| match section {
             DiffSection::Gap(gap) => {
-                let can_expand = expandable_gaps && !gap.lines.is_empty();
-                let label = gap_label(gap.hidden_count, can_expand);
-                let gap_group_id = gap.id.to_string();
-                let gap_btn_id = gap.id.to_string();
-                let gap_expand_id = gap.id.to_string();
-                let gap_rows = if can_expand {
-                    Some(
-                        gap.lines
-                            .iter()
-                            .map(|line| render_unified_row(line, "diff-gap__line"))
-                            .collect_view(),
-                    )
+                if full_file && !gap.lines.is_empty() {
+                    let gap_rows = gap
+                        .lines
+                        .iter()
+                        .map(|line| render_unified_row(line, ""))
+                        .collect_view();
+                    view! {
+                        <tbody class="diff-hunk">
+                            {gap_rows}
+                        </tbody>
+                    }
+                    .into_any()
                 } else {
-                    None
-                };
-                view! {
-                    <tbody class="diff-gap" data-diff-gap-group=gap_group_id>
-                        <tr class="diff-gap__sep">
-                            <td colspan="4">
-                                {if can_expand {
-                                    view! {
-                                        <button
-                                            type="button"
-                                            class="diff-gap__trigger"
-                                            value=gap_btn_id
-                                            data-diff-gap-expand=gap_expand_id
-                                        >
-                                            {label}
-                                        </button>
-                                    }
-                                    .into_any()
-                                } else {
-                                    view! {
-                                        <span class="diff-gap__label">{label}</span>
-                                    }
-                                    .into_any()
-                                }}
-                            </td>
-                        </tr>
-                        {gap_rows}
-                    </tbody>
+                    let label = gap_label(gap.hidden_count);
+                    view! {
+                        <tbody class="diff-gap">
+                            <tr class="diff-gap__sep">
+                                <td colspan="4">
+                                    <span class="diff-gap__label">{label}</span>
+                                </td>
+                            </tr>
+                        </tbody>
+                    }
+                    .into_any()
                 }
-                .into_any()
             }
             DiffSection::Hunk(hunk) => {
                 let rows = hunk
@@ -281,6 +269,12 @@ fn render_unified_table(diff: &StructuredDiff, expandable_gaps: bool) -> impl In
 
     view! {
         <table class="diff-table diff-table--unified" role="presentation">
+            <colgroup>
+                <col class="diff-col--ln" />
+                <col class="diff-col--ln" />
+                <col class="diff-col--sign" />
+                <col class="diff-col--code" />
+            </colgroup>
             {sections}
         </table>
     }
@@ -305,55 +299,37 @@ fn render_split_table(diff: &StructuredDiff) -> impl IntoView + use<> {
         .iter()
         .map(|section| match section {
             DiffSection::Gap(gap) => {
-                let can_expand = !gap.lines.is_empty();
-                let label = gap_label(gap.hidden_count, can_expand);
-                let gap_group_id = gap.id.to_string();
-                let gap_btn_id = gap.id.to_string();
-                let gap_expand_id = gap.id.to_string();
-                let gap_rows = if can_expand {
-                    Some(
-                        gap.lines
-                            .iter()
-                            .map(|line| {
-                                let split = SplitRow {
-                                    left: Some(line.clone()),
-                                    right: Some(line.clone()),
-                                };
-                                render_split_row(&split, "diff-gap__line")
-                            })
-                            .collect_view(),
-                    )
+                if !gap.lines.is_empty() {
+                    let gap_rows = gap
+                        .lines
+                        .iter()
+                        .map(|line| {
+                            let split = SplitRow {
+                                left: Some(line.clone()),
+                                right: Some(line.clone()),
+                            };
+                            render_split_row(&split, "")
+                        })
+                        .collect_view();
+                    view! {
+                        <tbody class="diff-hunk">
+                            {gap_rows}
+                        </tbody>
+                    }
+                    .into_any()
                 } else {
-                    None
-                };
-                view! {
-                    <tbody class="diff-gap" data-diff-gap-group=gap_group_id>
-                        <tr class="diff-gap__sep">
-                            <td colspan="4">
-                                {if can_expand {
-                                    view! {
-                                        <button
-                                            type="button"
-                                            class="diff-gap__trigger"
-                                            value=gap_btn_id
-                                            data-diff-gap-expand=gap_expand_id
-                                        >
-                                            {label}
-                                        </button>
-                                    }
-                                    .into_any()
-                                } else {
-                                    view! {
-                                        <span class="diff-gap__label">{label}</span>
-                                    }
-                                    .into_any()
-                                }}
-                            </td>
-                        </tr>
-                        {gap_rows}
-                    </tbody>
+                    let label = gap_label(gap.hidden_count);
+                    view! {
+                        <tbody class="diff-gap">
+                            <tr class="diff-gap__sep">
+                                <td colspan="4">
+                                    <span class="diff-gap__label">{label}</span>
+                                </td>
+                            </tr>
+                        </tbody>
+                    }
+                    .into_any()
                 }
-                .into_any()
             }
             DiffSection::Hunk(hunk) => {
                 let rows = hunk
@@ -373,6 +349,12 @@ fn render_split_table(diff: &StructuredDiff) -> impl IntoView + use<> {
 
     view! {
         <table class="diff-table diff-table--split" role="presentation">
+            <colgroup>
+                <col class="diff-col--ln" />
+                <col class="diff-col--split-code" />
+                <col class="diff-col--ln" />
+                <col class="diff-col--split-code" />
+            </colgroup>
             <thead class="diff-split__head">
                 <tr>
                     <th colspan="2" scope="col">{left_col_label}</th>
@@ -408,6 +390,7 @@ pub fn workspace_edit_card(
     let file_name = file_name.to_string();
     let workspace_dir = parent_workspace_dir(&edit.path).to_string();
     let existed_before = edit.operation != "created";
+    let (confirm_prompt, confirm_btn_label) = revert_confirm_copy(&edit.operation, &edit.path);
 
     let diff = edit
         .structured_diff
@@ -416,28 +399,29 @@ pub fn workspace_edit_card(
     let truncated_lines = diff.truncated_lines;
     let diff_table = render_unified_table(&diff, false);
 
-    let truncation_footer = (truncated_lines > 0).then(|| {
+    let is_truncated = truncated_lines > 0;
+    let truncation_label = if is_truncated {
         let noun = if truncated_lines == 1 {
             "line"
         } else {
             "lines"
         };
-        let label = format!("+{truncated_lines} more {noun}");
-        view! {
-            <div class="workspace-edit-pill__truncation">
-                <span class="workspace-edit-pill__truncation-count">{label}</span>
-                <button
-                    type="button"
-                    class="workspace-edit-pill__truncation-btn"
-                    data-diff-open-modal
-                    data-diff-modal-agent=edit.agent_id.clone()
-                    data-diff-modal-entry=edit.id.clone()
-                >
-                    "Open full diff"
-                </button>
-            </div>
-        }
-    });
+        format!("+{truncated_lines} more {noun}")
+    } else {
+        "Preview clipped".to_string()
+    };
+    let truncation_footer = view! {
+        <button
+            type="button"
+            class="workspace-edit-pill__truncation"
+            data-diff-open-modal
+            data-diff-modal-agent=edit.agent_id.clone()
+            data-diff-modal-entry=edit.id.clone()
+        >
+            <span class="workspace-edit-pill__truncation-count">{truncation_label}</span>
+            <span class="workspace-edit-pill__truncation-cta">"Open full diff"</span>
+        </button>
+    };
 
     view! {
         <div
@@ -475,9 +459,13 @@ pub fn workspace_edit_card(
                         {render_stat_pips(edit.added_lines, edit.removed_lines)}
                     </span>
                 </summary>
-                <div class="workspace-edit-pill__body">
+                <div
+                    class="workspace-edit-pill__body"
+                    data-diff-truncated=if is_truncated { "true" } else { "false" }
+                >
                     <div class="workspace-edit-pill__scroll">
                         {diff_table}
+                        <div class="workspace-edit-pill__fade" aria-hidden="true"></div>
                     </div>
                     {truncation_footer}
                 </div>
@@ -509,13 +497,39 @@ pub fn workspace_edit_card(
                 <button
                     type="button"
                     class="routines__action workspace-edit-pill__revert"
-                    data-workspace-revert=edit.id.clone()
-                    data-workspace-revert-path=revert_path
-                    data-workspace-expected-rev=edit.after_rev.clone()
+                    data-workspace-revert-ask
+                    aria-expanded="false"
                     hidden=!can_revert
                 >
                     {inscription("Revert".to_string())}
                 </button>
+            </div>
+            <div
+                class="workspace-edit-pill__confirm"
+                role="region"
+                aria-label="Confirm revert"
+                data-workspace-revert-confirm
+                hidden
+            >
+                <span class="workspace-edit-pill__confirm-text">{confirm_prompt}</span>
+                <div class="workspace-edit-pill__confirm-actions">
+                    <button
+                        type="button"
+                        class="diff-ctrl-btn"
+                        data-workspace-revert-cancel
+                    >
+                        "Cancel"
+                    </button>
+                    <button
+                        type="button"
+                        class="diff-danger-btn"
+                        data-workspace-revert=edit.id.clone()
+                        data-workspace-revert-path=revert_path
+                        data-workspace-expected-rev=edit.after_rev.clone()
+                    >
+                        {inscription(confirm_btn_label.to_string())}
+                    </button>
+                </div>
             </div>
             <p
                 class="routines__notice workspace-edit-pill__error"
@@ -562,6 +576,7 @@ pub fn diff_console(bootstrap: &ShellBootstrap, model: &DiffModalModel) -> impl 
     let added = format!("+{}", model.added_lines);
     let removed = format!("-{}", model.removed_lines);
     let has_entry = !model.entry_id.is_empty();
+    let (confirm_prompt, confirm_btn_label) = revert_confirm_copy(&model.operation, &model.path);
 
     let body = if let Some(ref err) = model.error {
         view! {
@@ -595,18 +610,17 @@ pub fn diff_console(bootstrap: &ShellBootstrap, model: &DiffModalModel) -> impl 
 
     view! {
         <div
-            class="diff-modal__console"
+            class="genesis__console diff-modal__console"
             data-diff-console
             data-diff-view="split"
-            data-diff-context="hunks"
-            data-diff-wrap="true"
             data-diff-entry-id=model.entry_id.clone()
             data-diff-agent-id=model.agent_id.clone()
             data-diff-reverted=if model.reverted { "true" } else { "false" }
             style=style
         >
-            <header class="diff-modal__header">
+            <header class="genesis__header diff-modal__header">
                 <div class="diff-modal__identity">
+                    <span class="genesis__eyebrow">"Diff"</span>
                     {has_entry.then(|| view! {
                         <span class="workspace-edit-pill__agent">
                             <span class="workspace-edit-pill__dot" aria-hidden="true"></span>
@@ -648,24 +662,6 @@ pub fn diff_console(bootstrap: &ShellBootstrap, model: &DiffModalModel) -> impl 
                     <button
                         type="button"
                         class="diff-ctrl-btn"
-                        data-diff-context-toggle
-                        aria-pressed="false"
-                        title="Toggle full file context"
-                    >
-                        "Full file"
-                    </button>
-                    <button
-                        type="button"
-                        class="diff-ctrl-btn"
-                        data-diff-wrap-toggle
-                        aria-pressed="true"
-                        title="Toggle line wrapping"
-                    >
-                        "Wrap"
-                    </button>
-                    <button
-                        type="button"
-                        class="diff-ctrl-btn"
                         data-diff-open-workspace
                         data-diff-workspace-agent=model.agent_id.clone()
                         data-diff-workspace-dir=workspace_dir
@@ -678,34 +674,61 @@ pub fn diff_console(bootstrap: &ShellBootstrap, model: &DiffModalModel) -> impl 
                     <button
                         type="button"
                         class="routines__action diff-modal__revert"
-                        data-diff-modal-revert=model.entry_id.clone()
-                        data-workspace-revert-path=revert_path
-                        data-workspace-expected-rev=model.after_rev.clone()
+                        data-diff-revert-ask
+                        aria-expanded="false"
                         hidden=!can_revert
                     >
                         {inscription("Revert".to_string())}
                     </button>
                     <button
                         type="button"
-                        class="diff-icon-btn"
+                        class="routines__action console-fs-btn"
                         data-diff-fullscreen-toggle
                         aria-pressed="false"
-                        title="Toggle fullscreen"
-                        aria-label="Toggle fullscreen"
+                        title="Toggle fullscreen diff"
+                        aria-label="Toggle fullscreen diff"
                     >
-                        <span inner_html=FULLSCREEN_ICON_SVG></span>
+                        <span class="console-fs-expand">{inscription("⤢ Expand".to_string())}</span>
+                        <span class="console-fs-restore">{inscription("⤡ Restore".to_string())}</span>
                     </button>
                     <button
                         type="button"
-                        class="diff-icon-btn"
+                        class="genesis__close routines__close"
                         data-diff-close
                         title="Close (Esc)"
                         aria-label="Close diff viewer"
                     >
-                        <span inner_html=CLOSE_ICON_SVG></span>
+                        "×"
                     </button>
                 </div>
             </header>
+            <div
+                class="diff-modal__confirm"
+                role="region"
+                aria-label="Confirm revert"
+                data-diff-revert-confirm
+                hidden
+            >
+                <span class="diff-modal__confirm-text">{confirm_prompt}</span>
+                <div class="diff-modal__confirm-actions">
+                    <button
+                        type="button"
+                        class="diff-ctrl-btn"
+                        data-diff-revert-cancel
+                    >
+                        "Cancel"
+                    </button>
+                    <button
+                        type="button"
+                        class="diff-danger-btn"
+                        data-diff-modal-revert=model.entry_id.clone()
+                        data-workspace-revert-path=revert_path
+                        data-workspace-expected-rev=model.after_rev.clone()
+                    >
+                        {inscription(confirm_btn_label.to_string())}
+                    </button>
+                </div>
+            </div>
             <p
                 class="routines__notice diff-modal__alert"
                 role="alert"

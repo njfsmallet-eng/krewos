@@ -632,6 +632,7 @@
     if (!fresh || navigation !== navigationNow() || !stream.isConnected) return;
     keepMurmursOpen(stream, fresh);
     patchStream(stream, fresh, carryPreviews(stream, fresh));
+    if (typeof syncAllOpenInlineDiffs === "function") syncAllOpenInlineDiffs();
     syncComposerTurnFromStream(stream);
     settleScroll();
   });

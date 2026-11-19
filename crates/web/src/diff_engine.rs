@@ -10,7 +10,7 @@ use serde::Serialize;
 pub const DEFAULT_CONTEXT_LINES: usize = 3;
 
 /// Default inline SSR diff line budget before showing the "Open full diff" footer.
-pub const INLINE_DIFF_MAX_LINES: usize = 80;
+pub const INLINE_DIFF_MAX_LINES: usize = 18;
 
 /// Maximum Myers edit distance before falling back to a bounded diff strategy.
 const MAX_MYERS_D: usize = 1_000;

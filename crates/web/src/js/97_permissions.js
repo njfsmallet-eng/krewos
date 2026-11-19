@@ -858,39 +858,6 @@
     }
   }
 
-  async function revertWorkspacePill(button) {
-    const pill = button.closest("[data-workspace-edit-pill]");
-    const revertPath = button.getAttribute("data-workspace-revert-path") || "";
-    const expectedRev = button.getAttribute("data-workspace-expected-rev") || "";
-    if (!pill || !revertPath || pill.hasAttribute("data-pending")) return;
-    const conflictEl = $("[data-workspace-revert-conflict]", pill);
-    const errorEl = $("[data-workspace-revert-error]", pill);
-    if (conflictEl) conflictEl.hidden = true;
-    if (errorEl) errorEl.hidden = true;
-    pill.setAttribute("data-pending", "");
-    try {
-      const reply = await postJson(revertPath, {
-        expected_rev: expectedRev || null,
-      });
-      if (
-        reply.ok ||
-        (reply.status === 409 && reply.json && reply.json.error === "edit_already_reverted")
-      ) {
-        await refreshStream();
-      } else {
-        pill.removeAttribute("data-pending");
-        if (reply.status === 409 || reply.status === 422 || reply.status === 400) {
-          if (conflictEl) conflictEl.hidden = false;
-        } else if (errorEl) {
-          errorEl.hidden = false;
-        }
-      }
-    } catch (_) {
-      pill.removeAttribute("data-pending");
-      if (errorEl) errorEl.hidden = false;
-    }
-  }
-
   function wirePermissions() {
     document.addEventListener(
       "cancel",
@@ -933,13 +900,6 @@
     document.addEventListener("click", async (event) => {
       const target = event.target instanceof Element ? event.target : null;
       if (!target) return;
-
-      const revertBtn = target.closest("button[data-workspace-revert]");
-      if (revertBtn) {
-        event.preventDefault();
-        await revertWorkspacePill(revertBtn);
-        return;
-      }
 
       const approveOnceBtn = target.closest("button[data-permission-approve-once]");
       if (approveOnceBtn) {

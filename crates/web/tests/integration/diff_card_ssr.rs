@@ -2,9 +2,9 @@ use krewos_web::agents_model::AgentListItem;
 use krewos_web::bootstrap::{CosmosView, ShellBootstrap, WorkspaceEditPillView};
 use krewos_web::cosmos::{cosmos_html, stream_html};
 use krewos_web::diff::{
-    DiffLineKind, DiffModalModel, DiffSection, DiffStatus, PipKind, UI_DIFF_PATH,
-    compute_full_diff, compute_inline_diff, diff_console_html, proportional_stat_pips,
-    split_display_path,
+    DiffLineKind, DiffModalModel, DiffSection, DiffStatus, INLINE_DIFF_MAX_LINES, PipKind,
+    UI_DIFF_PATH, compute_full_diff, compute_inline_diff, diff_console_html,
+    proportional_stat_pips, split_display_path,
 };
 use krewos_web::persona::Persona;
 use krewos_web::styles::APP_CSS;
@@ -127,7 +127,8 @@ fn multi_hunk_diff_collapses_unchanged_middle_into_a_gap_with_exact_line_numbers
 }
 
 #[test]
-fn inline_diff_truncates_cleanly_and_omits_gap_payload_lines() {
+fn inline_diff_truncates_cleanly_at_ideal_18_line_budget_and_omits_gap_payload_lines() {
+    assert_eq!(INLINE_DIFF_MAX_LINES, 18);
     let before = (1..=120)
         .map(|i| format!("old line {i}"))
         .collect::<Vec<_>>()
@@ -137,11 +138,11 @@ fn inline_diff_truncates_cleanly_and_omits_gap_payload_lines() {
         .collect::<Vec<_>>()
         .join("\n");
 
-    let inline = compute_inline_diff(Some(&before), Some(&after), true, 80);
+    let inline = compute_inline_diff(Some(&before), Some(&after), true, INLINE_DIFF_MAX_LINES);
     assert_eq!(inline.status, DiffStatus::Diff);
     assert!(
         inline.truncated_lines > 0,
-        "240 diff lines must report truncated_lines when capped at 80"
+        "240 diff lines must report truncated_lines when capped at 18"
     );
 
     let full = compute_full_diff(Some(&before), Some(&after), true);
@@ -224,10 +225,14 @@ fn inline_card_renders_collapsed_structured_diff_with_actions_outside_summary() 
     assert!(html.contains("+110"));
     assert!(html.contains("-110"));
 
-    // Structured diff body + truncation footer
+    // Structured diff body + explicit colgroup + truncation footer
+    assert!(html.contains("<colgroup>"));
+    assert!(html.contains("diff-col--ln"));
+    assert!(html.contains("diff-col--code"));
     assert!(html.contains("diff-table--unified"));
     assert!(html.contains("diff-line--del"));
     assert!(html.contains("diff-line--add"));
+    assert!(html.contains("data-diff-truncated=\"true\""));
     assert!(html.contains("more lines"));
     assert!(html.contains("Open full diff"));
 
@@ -300,29 +305,122 @@ fn cosmos_mounts_diff_dialog_and_diff_console_renders_unified_split_and_expandab
         error: None,
     };
     let modal_html = diff_console_html(&b, &model);
+    assert!(modal_html.contains("genesis__console diff-modal__console"));
+    assert!(modal_html.contains("genesis__header diff-modal__header"));
+    assert!(modal_html.contains("genesis__eyebrow"));
     assert!(modal_html.contains("data-diff-console"));
     assert!(modal_html.contains("data-diff-view-btn=\"split\""));
     assert!(modal_html.contains("data-diff-view-btn=\"unified\""));
-    assert!(modal_html.contains("data-diff-context-toggle"));
-    assert!(modal_html.contains("data-diff-wrap-toggle"));
+    assert!(
+        !modal_html.contains("data-diff-context-toggle"),
+        "Full file is now the always-on default without a toggle button"
+    );
+    assert!(
+        !modal_html.contains("data-diff-wrap-toggle"),
+        "Wrap is now the always-on default without a toggle button"
+    );
     assert!(modal_html.contains("data-diff-open-workspace"));
+    assert!(modal_html.contains("data-diff-revert-ask"));
+    assert!(modal_html.contains("data-diff-revert-confirm"));
+    assert!(modal_html.contains("data-diff-revert-cancel"));
     assert!(modal_html.contains("data-diff-modal-revert"));
+    assert!(modal_html.contains("Restore infra/AGENTS.md to before this edit?"));
+    assert!(modal_html.contains("Confirm revert"));
     assert!(modal_html.contains("data-diff-fullscreen-toggle"));
+    assert!(modal_html.contains("console-fs-btn"));
+    assert!(modal_html.contains("console-fs-expand"));
+    assert!(modal_html.contains("console-fs-restore"));
+    assert!(modal_html.contains("⤢ Expand"));
+    assert!(modal_html.contains("⤡ Restore"));
+    assert!(modal_html.contains("genesis__close"));
     assert!(modal_html.contains("data-diff-close"));
     assert!(modal_html.contains("diff-table--unified"));
     assert!(modal_html.contains("diff-table--split"));
-    assert!(modal_html.contains("data-diff-gap-expand"));
-    assert!(modal_html.contains("data-diff-gap-group"));
-    assert!(modal_html.contains("unchanged lines"));
+    assert!(modal_html.contains("diff-col--split-code"));
+    assert!(
+        modal_html.contains("ctx 12"),
+        "full file lines must be rendered directly in modal"
+    );
     assert!(modal_html.contains("diff-hl--del"));
     assert!(modal_html.contains("diff-hl--add"));
 }
 
 #[test]
+fn inline_revert_requires_two_step_confirmation_bar_with_contextual_copy() {
+    let mut b = sample_bootstrap();
+    b.recent_workspace_edits = vec![
+        WorkspaceEditPillView {
+            id: "wedit_mod".into(),
+            agent_id: "casey".into(),
+            path: "swarm/AGENTS.md".into(),
+            operation: "modified".into(),
+            added_lines: 3,
+            removed_lines: 1,
+            after_rev: "rev_mod".into(),
+            reversible: true,
+            reverted: false,
+            diff_preview: String::new(),
+            structured_diff: Some(compute_inline_diff(Some("a\n"), Some("b\n"), true, 80)),
+            created_at: "1790880853.100000000Z".into(),
+        },
+        WorkspaceEditPillView {
+            id: "wedit_new".into(),
+            agent_id: "casey".into(),
+            path: "notes/new.md".into(),
+            operation: "created".into(),
+            added_lines: 2,
+            removed_lines: 0,
+            after_rev: "rev_new".into(),
+            reversible: true,
+            reverted: false,
+            diff_preview: String::new(),
+            structured_diff: Some(compute_inline_diff(None, Some("x\ny\n"), false, 80)),
+            created_at: "1790880854.100000000Z".into(),
+        },
+    ];
+
+    let html = stream_html(&b);
+    assert!(html.contains("data-workspace-revert-ask"));
+    assert!(html.contains("data-workspace-revert-confirm"));
+    assert!(html.contains("data-workspace-revert-cancel"));
+    assert!(html.contains("Restore swarm/AGENTS.md to before this edit?"));
+    assert!(html.contains("Confirm revert"));
+    assert!(html.contains("Delete newly created file notes/new.md?"));
+    assert!(html.contains("Confirm delete"));
+    assert!(html.contains("data-workspace-revert=\"wedit_mod\""));
+    assert!(html.contains("data-workspace-revert=\"wedit_new\""));
+}
+
+#[test]
 fn css_includes_compact_stacking_and_diff_viewer_styles() {
     assert!(APP_CSS.contains(".workspace-edit-pill + .workspace-edit-pill"));
+    assert!(APP_CSS.contains(".workspace-edit-pill__confirm"));
+    assert!(APP_CSS.contains(".workspace-edit-pill__fade"));
+    assert!(APP_CSS.contains(".diff-modal__confirm"));
+    assert!(APP_CSS.contains(".diff-col--split-code"));
     assert!(APP_CSS.contains(".diff-table--split"));
     assert!(APP_CSS.contains(".diff-hl--add"));
     assert!(APP_CSS.contains(".diff-hl--del"));
     assert!(APP_CSS.contains(".diff__dialog"));
+    let diff_dialog_rule = APP_CSS
+        .split(".diff__dialog:modal {")
+        .nth(1)
+        .and_then(|s| s.split('}').next())
+        .expect("diff__dialog:modal rule");
+    assert!(diff_dialog_rule.contains("var(--mc-panel-width)"));
+    assert!(diff_dialog_rule.contains("var(--mc-panel-height)"));
+    assert!(diff_dialog_rule.contains("var(--mc-panel-top)"));
+    let scroll_rule = APP_CSS
+        .split(".workspace-edit-pill__scroll {")
+        .nth(1)
+        .and_then(|s| s.split('}').next())
+        .expect("workspace-edit-pill__scroll rule");
+    assert!(
+        scroll_rule.contains("overflow: hidden"),
+        "inline diff card must not create an inner scrollbar: {scroll_rule}"
+    );
+    assert!(
+        !scroll_rule.contains("overflow-y: auto"),
+        "inline diff card must not trap vertical scroll: {scroll_rule}"
+    );
 }

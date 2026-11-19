@@ -4200,5 +4200,7 @@ async fn workspace_journal_entry_api_and_ui_diff_fragment_return_scrubbed_full_d
     assert!(ui_html.contains("diff-table--split"));
     assert!(ui_html.contains("diff-hl--del"));
     assert!(ui_html.contains("diff-hl--add"));
-    assert!(ui_html.contains("unchanged lines"));
+    assert!(ui_html.contains("line 15 steady"));
+    assert!(!ui_html.contains("data-diff-context-toggle"));
+    assert!(!ui_html.contains("data-diff-wrap-toggle"));
 }
