@@ -780,28 +780,50 @@
     }
   }
 
-  function markUtteranceCopied(button) {
-    for (const prev of $$("[data-utterance-copy][data-copied]")) {
+  const copiedEndHandlers = new WeakMap();
+
+  function markCopyButtonCopied(button) {
+    for (const prev of $$("[data-utterance-copy][data-copied], [data-code-copy][data-copied]")) {
       if (prev !== button) prev.removeAttribute("data-copied");
+    }
+    const prevEnd = copiedEndHandlers.get(button);
+    if (prevEnd && typeof button.removeEventListener === "function") {
+      button.removeEventListener("animationend", prevEnd);
     }
     button.removeAttribute("data-copied");
     if (typeof button.getBoundingClientRect === "function") void button.getBoundingClientRect();
     button.setAttribute("data-copied", "");
-    button.addEventListener("animationend", () => button.removeAttribute("data-copied"), {
-      once: true,
-    });
+    const onEnd = () => {
+      copiedEndHandlers.delete(button);
+      button.removeAttribute("data-copied");
+    };
+    copiedEndHandlers.set(button, onEnd);
+    button.addEventListener("animationend", onEnd, { once: true });
+  }
+
+  async function copyTextWithFeedback(button, text) {
+    const clipboard = window.navigator && window.navigator.clipboard;
+    if (!clipboard || typeof clipboard.writeText !== "function") return;
+    markCopyButtonCopied(button);
+    try {
+      await clipboard.writeText(text);
+    } catch (_) {
+      button.removeAttribute("data-copied");
+    }
   }
 
   async function copyUtteranceMarkdown(button) {
     const markdown = button.getAttribute("data-utterance-markdown") ?? "";
-    const clipboard = window.navigator && window.navigator.clipboard;
-    if (!clipboard || typeof clipboard.writeText !== "function") return;
-    markUtteranceCopied(button);
-    try {
-      await clipboard.writeText(markdown);
-    } catch (_) {
-      button.removeAttribute("data-copied");
-    }
+    return copyTextWithFeedback(button, markdown);
+  }
+
+  async function copyCodeBlock(button) {
+    const container = typeof button.closest === "function" ? button.closest(".markdown-code") : null;
+    if (!container) return;
+    const codeEl = $("pre code", container) || $("pre", container);
+    if (!codeEl) return;
+    const text = (codeEl.textContent ?? "").replace(/\r?\n$/, "");
+    return copyTextWithFeedback(button, text);
   }
 
   document.addEventListener("click", (event) => {
@@ -813,6 +835,15 @@
       event.shiftKey ||
       event.altKey
     ) {
+      return;
+    }
+    const codeCopyButton =
+      event.target && typeof event.target.closest === "function"
+        ? event.target.closest("[data-code-copy]")
+        : null;
+    if (codeCopyButton) {
+      event.preventDefault();
+      copyCodeBlock(codeCopyButton);
       return;
     }
     const copyButton =
@@ -1335,6 +1366,23 @@
     return false;
   }
 
+  function createCodeCopyButton() {
+    const button = document.createElement("button");
+    button.setAttribute("type", "button");
+    button.className = "markdown-code__copy";
+    button.setAttribute("data-code-copy", "");
+    button.setAttribute("aria-label", "Copy code");
+    button.setAttribute("title", "Copy code");
+    const slot = document.createElement("span");
+    slot.className = "meridian__glyph-slot";
+    const glyphTemplate = $(".meridian__glyph--copy");
+    if (glyphTemplate && typeof glyphTemplate.cloneNode === "function") {
+      slot.append(glyphTemplate.cloneNode(true));
+    }
+    button.append(slot);
+    return button;
+  }
+
   function renderMarkdownBlocks(container, source, blocksMeta) {
     const normalized = String(source ?? "").replace(/\r\n?/g, "\n");
     if (!normalized) return;
@@ -1370,13 +1418,16 @@
           codeLines.push(lines[i]);
           i += 1;
         }
+        const wrapEl = document.createElement("div");
+        wrapEl.className = "markdown-code";
         const preEl = document.createElement("pre");
         const codeEl = document.createElement("code");
         if (fence.lang) codeEl.className = `language-${fence.lang}`;
         const joined = codeLines.join("\n");
         codeEl.textContent = closed && codeLines.length > 0 ? `${joined}\n` : joined;
         preEl.append(codeEl);
-        container.append(preEl);
+        wrapEl.append(preEl, createCodeCopyButton());
+        container.append(wrapEl);
         if (blocksMeta) blocksMeta.push(blockStart);
         continue;
       }
@@ -1410,6 +1461,8 @@
       const tableSpec =
         i + 1 < lines.length ? parseTableAlignments(line, lines[i + 1]) : null;
       if (tableSpec) {
+        const wrapEl = document.createElement("div");
+        wrapEl.className = "markdown-table";
         const tableEl = document.createElement("table");
         const theadEl = document.createElement("thead");
         const headRow = document.createElement("tr");
@@ -1445,7 +1498,8 @@
           }
           tableEl.append(tbodyEl);
         }
-        container.append(tableEl);
+        wrapEl.append(tableEl);
+        container.append(wrapEl);
         if (blocksMeta) blocksMeta.push(blockStart);
         continue;
       }
@@ -1573,6 +1627,19 @@
         const nextNode = freshTail[k];
         if (!existing) {
           target.append(nextNode);
+        } else if (
+          existing.nodeType === 1 &&
+          nextNode.nodeType === 1 &&
+          existing.className === "markdown-code" &&
+          nextNode.className === "markdown-code"
+        ) {
+          const existingPre = $("pre", existing);
+          const nextPre = $("pre", nextNode);
+          if (existingPre && nextPre && !existingPre.isEqualNode(nextPre)) {
+            existingPre.replaceWith(nextPre);
+          } else if (!existingPre || !nextPre) {
+            existing.replaceWith(nextNode);
+          }
         } else if (!existing.isEqualNode(nextNode)) {
           existing.replaceWith(nextNode);
         }

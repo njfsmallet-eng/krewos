@@ -10,7 +10,7 @@
 use leptos::prelude::*;
 
 use crate::bootstrap::{ShellBootstrap, query_escape};
-use crate::meridian::{COPY_GLYPH, TERMINAL_GLYPH, inscription};
+use crate::meridian::{ACTIVITY_GLYPH, COPY_GLYPH, TERMINAL_GLYPH, inscription};
 use crate::sigil::sigil_style_vars;
 use crate::ssr_render::ssr_render_to_html;
 
@@ -309,6 +309,7 @@ pub fn terminal_console(
         .unwrap_or_default();
     let active_tab_id = active_tab.id.clone();
     let can_open_more_tabs = model.tabs.len() < MAX_TERMINAL_TABS_PER_AGENT;
+    let single_tab = model.tabs.len() <= 1;
 
     let session_tabs = model
         .tabs
@@ -372,67 +373,57 @@ pub fn terminal_console(
             data-terminal-active-input-path=active_input_api
             style=console_style
         >
-            <div class="terminal__chrome" data-terminal-chrome>
-                <header class="genesis__header terminal__header">
-                    <div class="terminal__title-group">
-                        <span class="genesis__eyebrow">"Terminal"</span>
-                        <div class="browser__agents terminal__agents" role="tablist" aria-label="Agent terminals">
-                            {agent_tabs}
-                        </div>
-                    </div>
-                    <div class="terminal__header-actions">
-                        <button
-                            type="button"
-                            class="terminal__action console-fs-btn"
-                            data-terminal-fullscreen-toggle
-                            aria-pressed="false"
-                            title="Toggle fullscreen terminal"
-                            aria-label="Toggle fullscreen terminal"
-                        >
-                            <span class="console-fs-expand">{inscription("⤢ Expand".to_string())}</span>
-                            <span class="console-fs-restore">{inscription("⤡ Restore".to_string())}</span>
-                        </button>
-                        <button
-                            type="button"
-                            class="genesis__close terminal__close"
-                            data-terminal-close
-                            aria-label="Close terminal"
-                        >
-                            "×"
-                        </button>
-                    </div>
-                </header>
-
-                <div class="terminal__subbar">
-                    <div class="terminal__tabs" role="tablist" aria-label="PTY shell sessions">
-                        {session_tabs}
-                        {template_tab_pill}
-                        {can_open_more_tabs.then(|| view! {
-                            <button
-                                type="button"
-                                class="terminal__tab-new"
-                                data-terminal-tab-new
-                                title="Open a new persistent bash PTY tab in this agent's workspace"
-                                aria-label="New PTY tab"
-                            >
-                                "+"
-                            </button>
-                        })}
-                    </div>
-                </div>
-
-                <p
-                    class="browser__notice terminal__notice"
-                    role="alert"
-                    data-terminal-notice
-                    hidden=!has_notice
-                >
-                    {notice_text}
-                </p>
-            </div>
-
             <div class="terminal__body">
                 <section class="terminal__stage" aria-label="Interactive PTY viewport">
+                    <div class="terminal__chrome" data-terminal-chrome>
+                        <header class="genesis__header terminal__header">
+                            <div class="terminal__title-group">
+                                <div class="browser__agents terminal__agents" role="tablist" aria-label="Agent terminals">
+                                    {agent_tabs}
+                                </div>
+                            </div>
+                            <div class="terminal__header-actions" data-terminal-tabs-bar>
+                                <div
+                                    class="terminal__tabs"
+                                    role="tablist"
+                                    aria-label="PTY shell sessions"
+                                    data-single-tab=if single_tab { "true" } else { "false" }
+                                >
+                                    {session_tabs}
+                                    {template_tab_pill}
+                                    {can_open_more_tabs.then(|| view! {
+                                        <button
+                                            type="button"
+                                            class="terminal__tab-new"
+                                            data-terminal-tab-new
+                                            title="Open a new persistent bash PTY tab in this agent's workspace"
+                                            aria-label="New PTY tab"
+                                        >
+                                            "+"
+                                        </button>
+                                    })}
+                                </div>
+                                <button
+                                    type="button"
+                                    class="genesis__close terminal__close"
+                                    data-terminal-close
+                                    aria-label="Close terminal"
+                                >
+                                    "×"
+                                </button>
+                            </div>
+                        </header>
+
+                        <p
+                            class="browser__notice terminal__notice"
+                            role="alert"
+                            data-terminal-notice
+                            hidden=!has_notice
+                        >
+                            {notice_text}
+                        </p>
+                    </div>
+
                     <div
                         class="terminal__viewport"
                         data-terminal-viewport
@@ -483,7 +474,12 @@ pub fn terminal_console(
                 >
                     <header class="terminal__drawer-head">
                         <div class="terminal__drawer-titles">
-                            <span class="terminal__drawer-title">"⚡ Agent Activity"</span>
+                            <span
+                                class="terminal__drawer-icon"
+                                inner_html=ACTIVITY_GLYPH
+                                aria-hidden="true"
+                            ></span>
+                            <span class="terminal__drawer-title">"Agent Activity"</span>
                             <span class="terminal__drawer-sub">
                                 "Live stream & process control"
                             </span>
@@ -507,7 +503,6 @@ pub fn terminal_dialog(bootstrap: &ShellBootstrap) -> impl IntoView + use<> {
             class="genesis__dialog terminal__dialog"
             data-terminal-dialog
             data-terminal-ui-path=UI_TERMINAL_PATH
-            data-terminal-fullscreen="false"
             aria-label="Interactive terminal"
         >
             {terminal_console(bootstrap, &model)}

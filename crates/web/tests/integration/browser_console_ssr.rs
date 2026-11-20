@@ -32,8 +32,8 @@ fn cosmos_renders_browser_meridian_station_and_modal_dialog() {
         "Meridian must include the Browser station button"
     );
     assert!(
-        html.contains("data-browser-dialog") && html.contains("data-browser-fullscreen=\"false\""),
-        "main.cosmos must include the Browser modal dialog with fullscreen state initialized"
+        html.contains("data-browser-dialog") && !html.contains("data-browser-fullscreen"),
+        "main.cosmos must include the Frameless Split Browser dialog without obsolete fullscreen attribute"
     );
     assert!(
         html.contains("<span class=\"genesis__eyebrow\">Browser</span>")
@@ -70,13 +70,13 @@ fn cosmos_renders_browser_meridian_station_and_modal_dialog() {
         "browser console must remove outer padding and gap so the viewport fills edge-to-edge: {console_rule}"
     );
     assert!(
-        APP_CSS.contains(".browser__dialog[data-browser-fullscreen=\"true\"]:modal"),
-        "browser dialog must support expanded fullscreen sizing like Terminal"
+        !APP_CSS.contains("data-browser-fullscreen") && APP_CSS.contains(".browser__dialog:modal"),
+        "browser dialog must use Frameless Split sizing without fullscreen override"
     );
 }
 
 #[test]
-fn browser_console_renders_streamlined_header_expand_and_offline_fallback() {
+fn browser_console_renders_streamlined_header_and_offline_fallback() {
     let bootstrap = sample_bootstrap(CosmosView::Field);
     let connected_model = BrowserConsoleModel {
         selected_agent_id: "helios".to_string(),
@@ -99,10 +99,10 @@ fn browser_console_renders_streamlined_header_expand_and_offline_fallback() {
         "eyebrow must render 'Browser' without agent name suffix"
     );
     assert!(
-        html_connected.contains("data-browser-fullscreen-toggle")
-            && html_connected.contains("console-fs-btn")
-            && html_connected.contains("data-inscription=\"⤢ Expand\"")
-            && html_connected.contains("data-inscription=\"⤡ Restore\"")
+        !html_connected.contains("data-browser-fullscreen-toggle")
+            && !html_connected.contains("console-fs-btn")
+            && !html_connected.contains("⤢ Expand")
+            && !html_connected.contains("⤡ Restore")
             && html_connected.contains("data-browser-reset-ask")
             && html_connected.contains("data-browser-reset-confirm")
             && html_connected.contains("data-browser-reset-keep")
@@ -112,7 +112,7 @@ fn browser_console_renders_streamlined_header_expand_and_offline_fallback() {
             && !html_connected.contains("data-browser-popout")
             && !html_connected.contains("data-browser-refresh")
             && !html_connected.contains("browser__bar"),
-        "streamlined header must include Reset profile confirmation and Expand control next to close button without Pop-out or secondary bar"
+        "streamlined Frameless Split header must include Reset profile confirmation and Close without Expand, Pop-out, or secondary bar"
     );
 
     let offline_model = BrowserConsoleModel {
@@ -161,10 +161,11 @@ fn browser_transitions_keep_panel_opaque_preserve_live_iframe_and_bridge_clipboa
         !br_js.contains("consoleEl.replaceWith(next)")
             && br_js.contains("copyAttributes(next, consoleEl)")
             && br_js.contains("replaceChildren(")
-            && br_js.contains("data-browser-fullscreen-toggle")
+            && !br_js.contains("data-browser-fullscreen-toggle")
+            && br_js.contains("syncOrbitPause")
             && br_js.contains("switchCosmosToAgent(preferredAgent)")
             && br_js.contains("switchCosmosToAgent(nextAgent)"),
-        "93_browser.js must patch in place, wire fullscreen toggle, and switch the background Cosmos view on modal open and agent click"
+        "93_browser.js must patch in place, omit obsolete fullscreen toggle, sync orbit pause, and switch the background Cosmos view on modal open and agent click"
     );
     let const_js = SHELL_JS_MODULES
         .iter()

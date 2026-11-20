@@ -1398,7 +1398,7 @@ async fn ui_permissions_console_renders_meridian_order_fullscreen_tabless_per_ag
     assert!(forge_html.contains("data-decision=\"ask\""));
     assert!(forge_html.contains("default.ask"));
 
-    // 3. GET /?agent=<id> renders Permissions between Explorer and Routines, quiet at rest, with fullscreen dialog
+    // 3. GET /?agent=<id> renders Permissions between Explorer and Routines, quiet at rest, in Frameless Split
     let shell_resp = app
         .oneshot(
             Request::builder()
@@ -1424,7 +1424,8 @@ async fn ui_permissions_console_renders_meridian_order_fullscreen_tabless_per_ag
     let permissions_pos = shell_html.find("data-circles-permissions").unwrap();
     let routines_pos = shell_html.find("data-circles-routines").unwrap();
     assert!(explorer_pos < permissions_pos && permissions_pos < routines_pos);
-    assert!(shell_html.contains("data-permissions-fullscreen=\"false\""));
+    assert!(shell_html.contains("data-permissions-dialog"));
+    assert!(!shell_html.contains("data-permissions-fullscreen"));
     assert!(!shell_html.contains("data-composer-autonomy"));
 }
 

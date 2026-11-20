@@ -524,17 +524,6 @@ pub fn workspace_console(
                 <div class="workspace__header-actions">
                     <button
                         type="button"
-                        class="workspace__action console-fs-btn"
-                        data-workspace-fullscreen-toggle
-                        aria-pressed="false"
-                        title="Toggle fullscreen explorer"
-                        aria-label="Toggle fullscreen explorer"
-                    >
-                        <span class="console-fs-expand">{inscription("⤢ Expand".to_string())}</span>
-                        <span class="console-fs-restore">{inscription("⤡ Restore".to_string())}</span>
-                    </button>
-                    <button
-                        type="button"
                         class="genesis__close workspace__close"
                         data-workspace-close
                         aria-label="Close workspace"
@@ -678,7 +667,6 @@ pub fn workspace_dialog(bootstrap: &ShellBootstrap) -> impl IntoView + use<> {
             class="genesis__dialog workspace__dialog"
             data-workspace-dialog
             data-workspace-ui-path=UI_WORKSPACE_PATH
-            data-workspace-fullscreen="false"
             aria-label="Workspace explorer"
         >
             {workspace_console(bootstrap, &model)}

@@ -326,12 +326,10 @@ fn cosmos_mounts_diff_dialog_and_diff_console_renders_unified_split_and_expandab
     assert!(modal_html.contains("data-diff-modal-revert"));
     assert!(modal_html.contains("Restore infra/AGENTS.md to before this edit?"));
     assert!(modal_html.contains("Confirm revert"));
-    assert!(modal_html.contains("data-diff-fullscreen-toggle"));
-    assert!(modal_html.contains("console-fs-btn"));
-    assert!(modal_html.contains("console-fs-expand"));
-    assert!(modal_html.contains("console-fs-restore"));
-    assert!(modal_html.contains("⤢ Expand"));
-    assert!(modal_html.contains("⤡ Restore"));
+    assert!(!modal_html.contains("data-diff-fullscreen-toggle"));
+    assert!(!modal_html.contains("console-fs-btn"));
+    assert!(!modal_html.contains("⤢ Expand"));
+    assert!(!modal_html.contains("⤡ Restore"));
     assert!(modal_html.contains("genesis__close"));
     assert!(modal_html.contains("data-diff-close"));
     assert!(modal_html.contains("diff-table--unified"));
@@ -407,9 +405,12 @@ fn css_includes_compact_stacking_and_diff_viewer_styles() {
         .nth(1)
         .and_then(|s| s.split('}').next())
         .expect("diff__dialog:modal rule");
-    assert!(diff_dialog_rule.contains("var(--mc-panel-width)"));
-    assert!(diff_dialog_rule.contains("var(--mc-panel-height)"));
-    assert!(diff_dialog_rule.contains("var(--mc-panel-top)"));
+    assert!(diff_dialog_rule.contains("var(--mc-split-width)"));
+    assert!(diff_dialog_rule.contains("var(--mc-split-height)"));
+    assert!(diff_dialog_rule.contains(
+        "margin: var(--mc-split-gap) var(--mc-split-gap) var(--mc-split-gap) var(--mc-split-left)"
+    ));
+    assert!(!APP_CSS.contains("data-diff-fullscreen"));
     let scroll_rule = APP_CSS
         .split(".workspace-edit-pill__scroll {")
         .nth(1)

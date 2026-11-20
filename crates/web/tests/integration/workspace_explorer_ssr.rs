@@ -35,13 +35,13 @@ fn cosmos_renders_workspace_meridian_station_and_modal_dialog() {
         "Meridian must include the Workspace station button"
     );
     assert!(
-        html.contains("data-workspace-dialog")
-            && html.contains("data-workspace-fullscreen=\"false\""),
-        "main.cosmos must include the Workspace modal dialog with fullscreen state initialized"
+        html.contains("data-workspace-dialog") && !html.contains("data-workspace-fullscreen"),
+        "main.cosmos must include the Frameless Split Workspace dialog without obsolete fullscreen attribute"
     );
     assert!(
-        APP_CSS.contains(".workspace__dialog[data-workspace-fullscreen=\"true\"]:modal"),
-        "workspace dialog must support expanded fullscreen sizing like Browser and Terminal"
+        !APP_CSS.contains("data-workspace-fullscreen")
+            && APP_CSS.contains(".workspace__dialog:modal"),
+        "workspace dialog must use Frameless Split sizing without fullscreen override"
     );
     assert!(
         html.contains(&format!("data-workspace-ui-path=\"{UI_WORKSPACE_PATH}\"")),
@@ -136,15 +136,15 @@ fn workspace_console_filters_hidden_entries_and_renders_markdown_preview() {
         "both dotfiles (.agents) and regular directories (notes) must always be rendered without redundant 'Parent directory' or 'Folder ·' labels"
     );
     assert!(
-        html_default.contains("data-workspace-fullscreen-toggle")
-            && html_default.contains("console-fs-btn")
-            && html_default.contains("data-inscription=\"⤢ Expand\"")
-            && html_default.contains("data-inscription=\"⤡ Restore\"")
+        !html_default.contains("data-workspace-fullscreen-toggle")
+            && !html_default.contains("console-fs-btn")
+            && !html_default.contains("⤢ Expand")
+            && !html_default.contains("⤡ Restore")
             && !html_default.contains("data-workspace-open-terminal")
             && !html_default.contains("data-workspace-toggle-hidden")
             && !html_default.contains("↓ Download")
             && html_default.contains("aria-label=\"Download README.md\""),
-        "Explorer must include Expand control and omit >_ Terminal, Hidden (.), and right-pane ↓ Download while keeping per-file ↓ download buttons"
+        "Explorer must omit Expand/Restore, >_ Terminal, Hidden (.), and right-pane ↓ Download while keeping per-file ↓ download buttons"
     );
     assert!(
         html_default.contains("data-workspace-sort=\"alpha\"")
@@ -223,12 +223,13 @@ fn workspace_transitions_keep_panel_opaque_and_patch_in_place() {
         !ws_js.contains("consoleEl.replaceWith(next)")
             && ws_js.contains("copyAttributes(next, consoleEl)")
             && ws_js.contains("consoleEl.replaceChildren(")
-            && ws_js.contains("data-workspace-fullscreen-toggle")
+            && !ws_js.contains("data-workspace-fullscreen-toggle")
+            && ws_js.contains("syncOrbitPause")
             && ws_js.contains("data-workspace-toggle-sort")
             && ws_js.contains("data-workspace-sort")
             && ws_js.contains("switchCosmosToAgent(preferredAgent)")
             && ws_js.contains("switchCosmosToAgent(nextAgent)"),
-        "refreshWorkspace must patch consoleEl attributes and children in place, wire fullscreen and sort toggling, and switch the background Cosmos view on modal open and agent click"
+        "refreshWorkspace must patch consoleEl attributes and children in place, omit obsolete fullscreen toggle, sync orbit pause, wire sort toggling, and switch the background Cosmos view on modal open and agent click"
     );
 }
 

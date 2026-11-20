@@ -366,16 +366,16 @@
     lastSkyInteraction = typeof performance !== "undefined" ? performance.now() : 0;
   }
 
-  function fullscreenConsoleOpen() {
+  function splitConsoleOpen() {
     return Boolean(
       $(
-        '[data-workspace-dialog][open][data-workspace-fullscreen="true"], ' +
-          '[data-terminal-dialog][open][data-terminal-fullscreen="true"], ' +
-          '[data-browser-dialog][open][data-browser-fullscreen="true"], ' +
-          '[data-routines-dialog][open][data-routines-fullscreen="true"], ' +
-          '[data-vault-dialog][open][data-vault-fullscreen="true"], ' +
-          '[data-permissions-dialog][open][data-permissions-fullscreen="true"], ' +
-          '[data-diff-dialog][open][data-diff-fullscreen="true"]',
+        "[data-workspace-dialog][open], " +
+          "[data-terminal-dialog][open], " +
+          "[data-browser-dialog][open], " +
+          "[data-routines-dialog][open], " +
+          "[data-vault-dialog][open], " +
+          "[data-permissions-dialog][open], " +
+          "[data-diff-dialog][open]",
       ),
     );
   }
@@ -386,7 +386,7 @@
   }
 
   function shouldPauseOrbit() {
-    return Boolean(document.hidden || !isWindowFocused() || fullscreenConsoleOpen());
+    return Boolean(document.hidden || !isWindowFocused() || splitConsoleOpen());
   }
 
   function clearScheduledOrbit() {
@@ -734,7 +734,7 @@
     window.addEventListener("blur", () => {
       windowFocused = false;
       syncWindowBlurState();
-      // If focus moved into a same-page iframe (e.g. non-fullscreen Browser console),
+      // If focus moved into a same-page iframe (e.g. Browser console),
       // `document.hasFocus()` remains true after the blur event settles.
       if (typeof setTimeout === "function") {
         setTimeout(() => {

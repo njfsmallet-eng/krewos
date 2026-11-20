@@ -53,22 +53,6 @@
     }
   }
 
-  function syncPermissionsFullscreenButton(dialog) {
-    if (!dialog) return;
-    const expanded = dialog.getAttribute("data-permissions-fullscreen") === "true";
-    const btn = $("[data-permissions-fullscreen-toggle]", dialog);
-    if (!btn) return;
-    btn.setAttribute("aria-pressed", expanded ? "true" : "false");
-  }
-
-  function setPermissionsFullscreen(dialog, expanded) {
-    if (!dialog) return;
-    dialog.setAttribute("data-permissions-fullscreen", expanded ? "true" : "false");
-    syncPermissionsFullscreenButton(dialog);
-    if (typeof syncOrbitPause === "function") syncOrbitPause();
-    else if (!expanded) followOrbit();
-  }
-
   /** Native `field-sizing: content` grows textareas by itself; older engines need explicit height. */
   const approvalArgsSizeNatively =
     typeof CSS !== "undefined" &&
@@ -333,7 +317,6 @@
       textModeBaseline = "";
       copyAttributes(next, consoleEl);
       consoleEl.replaceChildren(...Array.from(next.childNodes));
-      syncPermissionsFullscreenButton(dialog);
 
       if (prevQuickVal) {
         const nextQuick = $("[data-permissions-input-matcher]", consoleEl);
@@ -507,8 +490,8 @@
       if (typeof dialog.showModal === "function") dialog.showModal();
       else dialog.setAttribute("open", "");
     }
+    if (typeof syncOrbitPause === "function") syncOrbitPause();
     $("[data-circles-permissions]")?.setAttribute("data-tool-open", "");
-    syncPermissionsFullscreenButton(dialog);
     await Promise.all([
       refreshPermissions({ scope: preferredScope, resetScroll: true, clearQuickAdd: true }),
       preferredAgent ? switchCosmosToAgent(preferredAgent) : Promise.resolve(),
@@ -522,6 +505,7 @@
     textModeBaseline = "";
     if (typeof dialog.close === "function") dialog.close();
     else dialog.removeAttribute("open");
+    if (typeof syncOrbitPause === "function") syncOrbitPause();
     $("[data-circles-permissions]")?.removeAttribute("data-tool-open");
     if (moveFocus) focusComposerMessage();
   }
@@ -866,11 +850,6 @@
         if (!(event.target instanceof Element) || !event.target.matches("[data-permissions-dialog]")) {
           return;
         }
-        if (event.target.getAttribute("data-permissions-fullscreen") === "true") {
-          event.preventDefault();
-          setPermissionsFullscreen(event.target, false);
-          return;
-        }
         const consoleEl = permissionsConsole();
         if (consoleEl && consoleEl.getAttribute("data-permissions-view") === "text") {
           event.preventDefault();
@@ -1006,14 +985,6 @@
             focusComposerMessage();
           }
         });
-        return;
-      }
-
-      const fullBtn = target.closest("[data-permissions-fullscreen-toggle]");
-      if (fullBtn) {
-        event.preventDefault();
-        const isFull = dialog.getAttribute("data-permissions-fullscreen") === "true";
-        setPermissionsFullscreen(dialog, !isFull);
         return;
       }
 

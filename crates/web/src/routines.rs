@@ -478,17 +478,6 @@ pub fn routines_console(
                 <div class="routines__header-actions">
                     <button
                         type="button"
-                        class="routines__action console-fs-btn"
-                        data-routines-fullscreen-toggle
-                        aria-pressed="false"
-                        title="Toggle fullscreen routines"
-                        aria-label="Toggle fullscreen routines"
-                    >
-                        <span class="console-fs-expand">{inscription("⤢ Expand".to_string())}</span>
-                        <span class="console-fs-restore">{inscription("⤡ Restore".to_string())}</span>
-                    </button>
-                    <button
-                        type="button"
                         class="genesis__close routines__close"
                         data-routines-close
                         aria-label="Close routines"
@@ -675,7 +664,6 @@ pub fn routines_dialog(bootstrap: &ShellBootstrap) -> impl IntoView + use<> {
             class="genesis__dialog routines__dialog"
             data-routines-dialog
             data-routines-ui-path=UI_ROUTINES_PATH
-            data-routines-fullscreen="false"
             aria-label="Routines console"
         >
             {routines_console(bootstrap, &model)}

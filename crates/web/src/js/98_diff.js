@@ -87,15 +87,6 @@
     }
   }
 
-  function setDiffFullscreen(dialog, enabled) {
-    if (!dialog) return;
-    const next = Boolean(enabled);
-    dialog.setAttribute("data-diff-fullscreen", next ? "true" : "false");
-    $("[data-diff-fullscreen-toggle]", dialog)?.setAttribute("aria-pressed", next ? "true" : "false");
-    if (typeof syncOrbitPause === "function") syncOrbitPause();
-    else if (!next) followOrbit();
-  }
-
   async function refreshDiffModal(agentId, entryId, preserveState = false) {
     const dialog = diffDialog();
     const consoleEl = diffConsole();
@@ -121,11 +112,6 @@
       consoleEl.replaceChildren(...Array.from(next.childNodes));
       consoleEl.removeAttribute("data-pending");
       applyDiffConsoleState(consoleEl, prevView);
-      const isFull = dialog.getAttribute("data-diff-fullscreen") === "true";
-      $("[data-diff-fullscreen-toggle]", consoleEl)?.setAttribute(
-        "aria-pressed",
-        isFull ? "true" : "false",
-      );
       return true;
     } catch (failure) {
       consoleEl.removeAttribute("data-pending");
@@ -141,11 +127,11 @@
     disarmInlineReverts();
     closeCreateMenu();
     closeOtherConsoles("[data-diff-dialog]");
-    setDiffFullscreen(dialog, false);
     if (!dialog.open) {
       if (typeof dialog.showModal === "function") dialog.showModal();
       else dialog.setAttribute("open", "");
     }
+    if (typeof syncOrbitPause === "function") syncOrbitPause();
     await refreshDiffModal(agentId, entryId, false);
   }
 
@@ -153,9 +139,9 @@
     const dialog = diffDialog();
     if (!dialog || !dialog.open) return;
     armModalRevert(diffConsole(), false);
-    setDiffFullscreen(dialog, false);
     if (typeof dialog.close === "function") dialog.close();
     else dialog.removeAttribute("open");
+    if (typeof syncOrbitPause === "function") syncOrbitPause();
     if (moveFocus) focusComposerMessage();
   }
 
@@ -281,11 +267,6 @@
         if (modalBar) {
           event.preventDefault();
           armModalRevert(consoleEl, false, true);
-          return;
-        }
-        if (event.target.getAttribute("data-diff-fullscreen") === "true") {
-          event.preventDefault();
-          setDiffFullscreen(event.target, false);
         }
       },
       true,
@@ -296,7 +277,6 @@
       (event) => {
         if (event.target instanceof Element && event.target.matches("[data-diff-dialog]")) {
           armModalRevert(diffConsole(), false);
-          setDiffFullscreen(event.target, false);
           focusComposerMessage();
         }
       },
@@ -397,12 +377,6 @@
           }
           focusComposerMessage();
         }
-        return;
-      }
-
-      if (target.closest("[data-diff-fullscreen-toggle]")) {
-        event.preventDefault();
-        setDiffFullscreen(dialog, dialog.getAttribute("data-diff-fullscreen") !== "true");
         return;
       }
 

@@ -8,30 +8,12 @@
 }
 
 .permissions__dialog:modal {
-  width: var(--mc-panel-width);
-  height: var(--mc-panel-height);
-  max-width: var(--mc-panel-width);
-  max-height: var(--mc-panel-height);
-  margin: var(--mc-panel-top) auto auto;
+  width: var(--mc-split-width);
+  height: var(--mc-split-height);
+  max-width: var(--mc-split-width);
+  max-height: var(--mc-split-height);
+  margin: var(--mc-split-gap) var(--mc-split-gap) var(--mc-split-gap) var(--mc-split-left);
   overflow: hidden;
-  transition:
-    width 220ms var(--ease-out),
-    height 220ms var(--ease-out),
-    max-width 220ms var(--ease-out),
-    max-height 220ms var(--ease-out),
-    margin 220ms var(--ease-out);
-}
-
-.permissions__dialog[data-permissions-fullscreen="true"]:modal {
-  width: calc(100vw - 1.5rem);
-  height: calc(100dvh - 1.5rem);
-  max-width: calc(100vw - 1.5rem);
-  max-height: calc(100dvh - 1.5rem);
-  margin: 0.75rem auto auto;
-}
-
-.permissions__dialog[data-permissions-fullscreen="true"] .permissions__console {
-  border-radius: var(--radius);
 }
 
 .permissions__console .inscription__plain,
@@ -76,7 +58,6 @@
 }
 
 .permissions__mode-btn,
-.permissions__fullscreen-btn,
 .permissions__sim-btn,
 .permissions__add-btn {
   flex: 0 0 auto;

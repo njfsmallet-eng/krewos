@@ -70,13 +70,13 @@ fn cosmos_places_permissions_between_explorer_and_routines_and_keeps_meridian_qu
     );
     assert!(
         html.contains("data-permissions-dialog")
-            && html.contains("data-permissions-fullscreen=\"false\"")
-            && html.contains("data-permissions-fullscreen-toggle")
+            && !html.contains("data-permissions-fullscreen")
+            && !html.contains("data-permissions-fullscreen-toggle")
             && html.contains(&format!(
                 "data-permissions-ui-path=\"{UI_PERMISSIONS_PATH}\""
             ))
             && html.contains("data-permissions-console"),
-        "main.cosmos must include the fullscreen-capable Permissions modal dialog and console"
+        "main.cosmos must include the Frameless Split Permissions dialog and console without obsolete fullscreen controls"
     );
     assert!(
         !html.contains("data-composer-autonomy") && !html.contains("data-agent-posture"),
@@ -150,7 +150,7 @@ fn permissions_console_is_strictly_per_agent_tabless_and_unified_borderless_glas
     )));
     assert!(html.contains("data-permissions-scope=\"agent:helios\""));
     assert!(html.contains("data-permissions-scope=\"agent:nyx\""));
-    assert!(html.contains("data-permissions-fullscreen-toggle"));
+    assert!(!html.contains("data-permissions-fullscreen-toggle"));
     assert!(html.contains("data-permissions-sim-input"));
     assert!(html.contains("data-permissions-input-matcher"));
     assert!(html.contains("data-permissions-input-decision"));

@@ -39,11 +39,6 @@
       }
       copyAttributes(next, consoleEl);
       consoleEl.replaceChildren(...Array.from(next.childNodes));
-      const isFull = dialog.getAttribute("data-routines-fullscreen") === "true";
-      $("[data-routines-fullscreen-toggle]", consoleEl)?.setAttribute(
-        "aria-pressed",
-        isFull ? "true" : "false",
-      );
       syncMeridianToolStations();
       return true;
     } catch (failure) {
@@ -51,15 +46,6 @@
       console.warn("krewos:", failure);
       return false;
     }
-  }
-
-  function setRoutinesFullscreen(dialog, expanded) {
-    if (!dialog) return;
-    dialog.setAttribute("data-routines-fullscreen", expanded ? "true" : "false");
-    const btn = $("[data-routines-fullscreen-toggle]", dialog);
-    if (btn) btn.setAttribute("aria-pressed", expanded ? "true" : "false");
-    if (typeof syncOrbitPause === "function") syncOrbitPause();
-    else if (!expanded) followOrbit();
   }
 
   async function openRoutinesModal(opts = {}) {
@@ -87,6 +73,7 @@
       if (typeof dialog.showModal === "function") dialog.showModal();
       else dialog.setAttribute("open", "");
     }
+    if (typeof syncOrbitPause === "function") syncOrbitPause();
     $("[data-circles-routines]")?.setAttribute("data-tool-open", "");
     await Promise.all([
       refreshRoutines({
@@ -102,6 +89,7 @@
     if (!dialog || !dialog.open) return;
     if (typeof dialog.close === "function") dialog.close();
     else dialog.removeAttribute("open");
+    if (typeof syncOrbitPause === "function") syncOrbitPause();
     $("[data-circles-routines]")?.removeAttribute("data-tool-open");
     if (moveFocus) focusComposerMessage();
   }
@@ -149,20 +137,6 @@
   }
 
   function wireRoutines() {
-    document.addEventListener(
-      "cancel",
-      (event) => {
-        if (
-          event.target instanceof Element &&
-          event.target.matches('[data-routines-dialog][data-routines-fullscreen="true"]')
-        ) {
-          event.preventDefault();
-          setRoutinesFullscreen(event.target, false);
-        }
-      },
-      true,
-    );
-
     document.addEventListener(
       "close",
       (event) => {
@@ -212,14 +186,6 @@
           forwardMeridianBackdropClick(event, "[data-circles-routines]");
           focusComposerMessage();
         }
-        return;
-      }
-
-      const fullBtn = target.closest("[data-routines-fullscreen-toggle]");
-      if (fullBtn) {
-        event.preventDefault();
-        const isFull = dialog.getAttribute("data-routines-fullscreen") === "true";
-        setRoutinesFullscreen(dialog, !isFull);
         return;
       }
 

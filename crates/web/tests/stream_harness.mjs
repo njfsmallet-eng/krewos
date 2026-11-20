@@ -52,7 +52,12 @@ function matches(node, selector) {
   });
 }
 
-function createRuntime({ view = "/?agent=nova", reducedMotion = false, fakeClock = false } = {}) {
+function createRuntime({
+  view = "/?agent=nova",
+  reducedMotion = false,
+  fakeClock = false,
+  clipboardFail = false,
+} = {}) {
   let nextFrameId = 1;
   const frames = [];
   const timers = [];
@@ -90,6 +95,9 @@ function createRuntime({ view = "/?agent=nova", reducedMotion = false, fakeClock
     }
     isEqualNode(other) {
       return !!other && other.nodeType === 3 && this.value === other.value;
+    }
+    cloneNode() {
+      return new TextNode(this.value);
     }
   }
 
@@ -179,15 +187,33 @@ function createRuntime({ view = "/?agent=nova", reducedMotion = false, fakeClock
       }
       return null;
     }
-    addEventListener(type, handler) {
+    addEventListener(type, handler, opts) {
       const list = this.listeners.get(type) ?? [];
-      list.push(handler);
+      list.push({ handler, once: Boolean(opts && opts.once) });
       this.listeners.set(type, list);
     }
+    removeEventListener(type, handler) {
+      const list = this.listeners.get(type);
+      if (!list) return;
+      this.listeners.set(
+        type,
+        list.filter((entry) => entry.handler !== handler),
+      );
+    }
     dispatch(type, extra = {}) {
-      for (const handler of this.listeners.get(type) ?? []) {
-        handler({ type, currentTarget: this, ...extra });
+      const list = [...(this.listeners.get(type) ?? [])];
+      for (const entry of list) {
+        if (entry.once) this.removeEventListener(type, entry.handler);
+        entry.handler({ type, currentTarget: this, ...extra });
       }
+    }
+    cloneNode(deep = false) {
+      const copy = new Element(this.tagName.toLowerCase(), this.height);
+      for (const [name, value] of this.attrs) copy.attrs.set(name, value);
+      if (deep) {
+        for (const child of this.nodes) copy.append(child.cloneNode(true));
+      }
+      return copy;
     }
     focus(opts = {}) {
       this.lastFocusOpts = opts;
@@ -392,6 +418,7 @@ function createRuntime({ view = "/?agent=nova", reducedMotion = false, fakeClock
       navigator: {
         clipboard: {
           async writeText(value) {
+            if (clipboardFail) throw new Error("clipboard denied");
             clipboardWrites.push(String(value));
           },
         },
@@ -524,9 +551,43 @@ function createRuntime({ view = "/?agent=nova", reducedMotion = false, fakeClock
     copy.className = "utterance__copy";
     copy.setAttribute("data-utterance-copy", "");
     copy.setAttribute("data-utterance-markdown", words);
+    const slot = new Element("span");
+    slot.className = "meridian__glyph-slot";
+    const glyph = new Element("svg");
+    glyph.className = "meridian__glyph meridian__glyph--copy";
+    glyph.setAttribute("aria-hidden", "true");
+    slot.append(glyph);
+    copy.append(slot);
     actions.append(copy);
     article.append(actions);
     return article;
+  }
+
+  /** A wrapped markdown code block with copy control, as SSR `render_markdown` emits it. */
+  function codeBlock(codeText, lang = "") {
+    const wrap = new Element("div");
+    wrap.className = "markdown-code";
+    const pre = new Element("pre");
+    const code = new Element("code");
+    if (lang) code.className = `language-${lang}`;
+    code.textContent = codeText;
+    pre.append(code);
+    wrap.append(pre);
+    const btn = new Element("button");
+    btn.setAttribute("type", "button");
+    btn.className = "markdown-code__copy";
+    btn.setAttribute("data-code-copy", "");
+    btn.setAttribute("aria-label", "Copy code");
+    btn.setAttribute("title", "Copy code");
+    const slot = new Element("span");
+    slot.className = "meridian__glyph-slot";
+    const glyph = new Element("svg");
+    glyph.className = "meridian__glyph meridian__glyph--copy";
+    glyph.setAttribute("aria-hidden", "true");
+    slot.append(glyph);
+    btn.append(slot);
+    wrap.append(btn);
+    return wrap;
   }
 
   /** A persisted user line, as `/ui/stream` renders it. */
@@ -710,6 +771,7 @@ function createRuntime({ view = "/?agent=nova", reducedMotion = false, fakeClock
     flush,
     emit,
     line,
+    codeBlock,
     userLine,
     liveLine,
     murmur,
@@ -904,6 +966,96 @@ const tests = {
     assert.equal(copyBtn.hasAttribute("data-copied"), true);
     copyBtn.dispatch("animationend");
     assert.equal(copyBtn.hasAttribute("data-copied"), false);
+  },
+
+  async clicking_code_copy_writes_code_without_trailing_fence_newline_and_marks_copied() {
+    const rt = createRuntime();
+    const article = rt.line("m-code", 180, "commands");
+    const textWrap = rt.document.createElement("div");
+    textWrap.className = "utterance__text utterance__text--markdown";
+    const first = rt.codeBlock('CTX="k-zero-prd"\nkubectl get pods --selector="a<b&c"\n', "bash");
+    const second = rt.codeBlock("echo ok\n", "sh");
+    textWrap.append(first, second);
+    article.querySelector(".utterance__text").replaceWith(textWrap);
+    const stream = rt.mount(rt.streamOf([article]));
+
+    const buttons = stream.querySelectorAll("[data-code-copy]");
+    assert.equal(buttons.length, 2, "two code blocks render two copy buttons");
+    const firstSvg = buttons[0].querySelector(".meridian__glyph--copy");
+    assert.ok(firstSvg, "copy button carries copy glyph");
+
+    // Clicking an inner SVG child delegates to [data-code-copy] and strips only the trailing fence newline.
+    rt.click(firstSvg);
+    await Promise.resolve();
+    assert.deepEqual(rt.clipboardWrites, ['CTX="k-zero-prd"\nkubectl get pods --selector="a<b&c"']);
+    assert.equal(buttons[0].hasAttribute("data-copied"), true);
+    assert.equal(buttons[1].hasAttribute("data-copied"), false);
+
+    // Clicking the second block clears copied state on the first and marks the second.
+    rt.click(buttons[1]);
+    await Promise.resolve();
+    assert.deepEqual(rt.clipboardWrites, [
+      'CTX="k-zero-prd"\nkubectl get pods --selector="a<b&c"',
+      "echo ok",
+    ]);
+    assert.equal(buttons[0].hasAttribute("data-copied"), false);
+    assert.equal(buttons[1].hasAttribute("data-copied"), true);
+
+    buttons[1].dispatch("animationend");
+    assert.equal(buttons[1].hasAttribute("data-copied"), false);
+  },
+
+  async clicking_code_copy_clears_data_copied_when_clipboard_write_rejects() {
+    const rt = createRuntime({ clipboardFail: true });
+    const article = rt.line("m-fail", 120, "cmd");
+    const textWrap = rt.document.createElement("div");
+    textWrap.className = "utterance__text utterance__text--markdown";
+    textWrap.append(rt.codeBlock("ls -la\n", "sh"));
+    article.querySelector(".utterance__text").replaceWith(textWrap);
+    const stream = rt.mount(rt.streamOf([article]));
+    const btn = stream.querySelector("[data-code-copy]");
+    rt.click(btn);
+    assert.equal(btn.hasAttribute("data-copied"), true, "marks copied optimistically before clipboard settles");
+    for (let i = 0; i < 6; i += 1) await Promise.resolve();
+    assert.equal(btn.hasAttribute("data-copied"), false);
+  },
+
+  async live_streamed_code_block_renders_copy_button_and_keeps_copied_state_across_deltas() {
+    const rt = createRuntime();
+    const stream = rt.mount(
+      rt.streamOf([
+        ...LONG,
+        rt.liveLine("nova", { phase: "speaking", draftId: "r-code-copy", words: "" }),
+      ]),
+    );
+    const draft = stream.querySelector("[data-draft-text]");
+    const pushDelta = (delta) =>
+      rt.emit("message.delta", {
+        conversation_id: "nova",
+        thread_id: THREAD,
+        message_id: "r-code-copy",
+        delta,
+      });
+
+    pushDelta("Run:\n\n```bash\nkubectl get pods\n```\n\nChecking");
+    const wrap = draft.querySelector(".markdown-code");
+    assert.ok(wrap, "live streamed code block is wrapped in .markdown-code");
+    const btn = wrap.querySelector("[data-code-copy]");
+    assert.ok(btn, "live streamed code block includes a copy button");
+    assert.ok(
+      btn.querySelector(".meridian__glyph--copy"),
+      "live streamed code block copy button clones the server copy glyph",
+    );
+
+    rt.click(btn);
+    await Promise.resolve();
+    assert.deepEqual(rt.clipboardWrites, ["kubectl get pods"]);
+    assert.equal(btn.hasAttribute("data-copied"), true);
+
+    // Subsequent deltas on following prose must keep the code block wrapper and its active copied state intact.
+    pushDelta(" status now...");
+    assert.equal(draft.querySelector(".markdown-code"), wrap, "code wrapper keeps DOM identity");
+    assert.equal(btn.hasAttribute("data-copied"), true, "active copied state survives streaming deltas");
   },
 
   async refresh_of_a_pinned_stream_stays_on_its_latest_lines() {
@@ -1145,8 +1297,11 @@ const tests = {
     );
     assert.equal(draft.querySelector("blockquote")?.textContent, "quoted line");
     assert.equal(draft.querySelectorAll("ol li").length, 2);
-    assert.equal(draft.querySelectorAll("table th").length, 2);
-    assert.equal(draft.querySelectorAll("table td").length, 2);
+    const tableWrap = draft.querySelector(".markdown-table");
+    assert.ok(tableWrap, "live streamed markdown tables are wrapped in .markdown-table");
+    assert.equal(tableWrap.children[0]?.tagName, "TABLE");
+    assert.equal(tableWrap.querySelectorAll("table th").length, 2);
+    assert.equal(tableWrap.querySelectorAll("table td").length, 2);
     assert.ok(draft.querySelector("hr"), "thematic break rendered");
     assert.ok(draft.querySelector("p br"), "single newline inside paragraph renders <br>");
     const links = draft.querySelectorAll("a");
@@ -1342,12 +1497,14 @@ const tests = {
         frozenList = draft.children[2];
         frozenPre = draft.children[3];
         assert.equal(frozenH1?.tagName, "H1");
-        assert.equal(frozenPre?.tagName, "PRE");
+        assert.equal(frozenPre?.tagName, "DIV");
+        assert.equal(frozenPre?.className, "markdown-code");
+        assert.ok(frozenPre?.querySelector("pre"));
       } else if (step > 6) {
         assert.equal(draft.children[0], frozenH1, `step ${step}: frozen H1 node must keep identity`);
         assert.equal(draft.children[1], frozenFirstPara, `step ${step}: frozen P node must keep identity`);
         assert.equal(draft.children[2], frozenList, `step ${step}: frozen UL node must keep identity`);
-        assert.equal(draft.children[3], frozenPre, `step ${step}: frozen PRE node must keep identity`);
+        assert.equal(draft.children[3], frozenPre, `step ${step}: frozen code wrapper node must keep identity`);
       }
     }
   },

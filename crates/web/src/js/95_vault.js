@@ -34,7 +34,6 @@
       }
       copyAttributes(next, consoleEl);
       consoleEl.replaceChildren(...Array.from(next.childNodes));
-      syncVaultFullscreenButton(dialog);
       syncMeridianToolStations();
       return true;
     } catch (failure) {
@@ -125,6 +124,7 @@
       if (typeof dialog.showModal === "function") dialog.showModal();
       else dialog.setAttribute("open", "");
     }
+    if (typeof syncOrbitPause === "function") syncOrbitPause();
     $("[data-circles-vault]")?.setAttribute("data-tool-open", "");
     await Promise.all([
       refreshVault({ filter: preferredFilter }),
@@ -143,6 +143,7 @@
     if (!dialog || !dialog.open) return;
     if (typeof dialog.close === "function") dialog.close();
     else dialog.removeAttribute("open");
+    if (typeof syncOrbitPause === "function") syncOrbitPause();
     $("[data-circles-vault]")?.removeAttribute("data-tool-open");
     if (moveFocus) focusComposerMessage();
   }
@@ -248,36 +249,7 @@
     }
   }
 
-  function syncVaultFullscreenButton(dialog) {
-    if (!dialog) return;
-    const expanded = dialog.getAttribute("data-vault-fullscreen") === "true";
-    const btn = $("[data-vault-fullscreen-toggle]", dialog);
-    if (btn) btn.setAttribute("aria-pressed", expanded ? "true" : "false");
-  }
-
-  function setVaultFullscreen(dialog, expanded) {
-    if (!dialog) return;
-    dialog.setAttribute("data-vault-fullscreen", expanded ? "true" : "false");
-    syncVaultFullscreenButton(dialog);
-    if (typeof syncOrbitPause === "function") syncOrbitPause();
-    else if (!expanded) followOrbit();
-  }
-
   function wireVault() {
-    document.addEventListener(
-      "cancel",
-      (event) => {
-        if (
-          event.target instanceof Element &&
-          event.target.matches('[data-vault-dialog][data-vault-fullscreen="true"]')
-        ) {
-          event.preventDefault();
-          setVaultFullscreen(event.target, false);
-        }
-      },
-      true,
-    );
-
     document.addEventListener(
       "close",
       (event) => {
@@ -342,14 +314,6 @@
           forwardMeridianBackdropClick(event, "[data-circles-vault]");
           focusComposerMessage();
         }
-        return;
-      }
-
-      const fullBtn = target.closest("[data-vault-fullscreen-toggle]");
-      if (fullBtn) {
-        event.preventDefault();
-        const isFull = dialog.getAttribute("data-vault-fullscreen") === "true";
-        setVaultFullscreen(dialog, !isFull);
         return;
       }
 

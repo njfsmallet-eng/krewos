@@ -514,13 +514,6 @@ function buildConsoleTree(doc, { scope = "agent:ash", rules = [], notice = "" })
           }),
           el(doc, "button", {
             type: "button",
-            class: "routines__action permissions__fullscreen-btn",
-            "data-permissions-fullscreen-toggle": true,
-            "aria-pressed": "false",
-            textContent: "Expand",
-          }),
-          el(doc, "button", {
-            type: "button",
             class: "genesis__close",
             "data-permissions-close": true,
             textContent: "×",
@@ -684,7 +677,6 @@ function createHarness(initialRules) {
   const dialog = el(docRoot, "dialog", {
     class: "permissions__dialog",
     "data-permissions-dialog": true,
-    "data-permissions-fullscreen": "false",
     "data-permissions-ui-path": "/ui/permissions",
     open: true,
   });

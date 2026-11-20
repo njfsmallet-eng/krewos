@@ -884,6 +884,35 @@
     return lines.join("\n").trim();
   }
 
+  function isWhiteAnsiColor(color) {
+    return color === ANSI_PALETTE[7] || color === ANSI_PALETTE[15];
+  }
+
+  function isDarkAnsiColor(color) {
+    return !color || color === ANSI_PALETTE[0] || color === "#040509" || color === "#08080b";
+  }
+
+  function resolveTerminalCellColors(cell) {
+    const defaultFg = "#dce2f2";
+    const defaultBg = "#08080b";
+    const darkHighlightBg = "#1d1d24";
+    const darkHighlightFg = "#f5f7ff";
+    let fg = cell.fg || defaultFg;
+    let bg = cell.bg || null;
+    if (cell.inverse) {
+      const rawFg = cell.fg;
+      const rawBg = cell.bg;
+      if ((!rawFg || isWhiteAnsiColor(rawFg)) && isDarkAnsiColor(rawBg)) {
+        return { fg: darkHighlightFg, bg: darkHighlightBg };
+      }
+      fg = rawBg || defaultBg;
+      bg = rawFg || defaultFg;
+    } else if (isWhiteAnsiColor(cell.bg) && isDarkAnsiColor(cell.fg)) {
+      return { fg: darkHighlightFg, bg: darkHighlightBg };
+    }
+    return { fg, bg };
+  }
+
   function drawTerminalCanvas() {
     terminalRenderFrame = 0;
     const target = currentTerminalTarget();
@@ -923,14 +952,7 @@
         const cellX0 = Math.round(x);
         const cellX1 = Math.round(metrics.padX + (c + 1) * metrics.cellW);
         const cellWInt = Math.max(1, cellX1 - cellX0);
-        const defaultFg = "#dce2f2";
-        const defaultBg = "#040509";
-        let fg = cell.fg || defaultFg;
-        let bg = cell.bg || null;
-        if (cell.inverse) {
-          fg = cell.bg || defaultBg;
-          bg = cell.fg || defaultFg;
-        }
+        const { fg, bg } = resolveTerminalCellColors(cell);
         if (bg) {
           ctx.fillStyle = bg;
           ctx.fillRect(cellX0, y, cellWInt, metrics.cellH);
@@ -1240,8 +1262,10 @@
       }
       const next = $("[data-terminal-console]", frag);
       const nextChrome = next ? $("[data-terminal-chrome]", next) : null;
+      const nextTabsBar = next ? $("[data-terminal-tabs-bar]", next) : null;
       const nextDrawer = next ? $("[data-terminal-drawer]", next) : null;
       const chrome = $("[data-terminal-chrome]", consoleEl);
+      const tabsBar = $("[data-terminal-tabs-bar]", consoleEl);
       const drawer = $("[data-terminal-drawer]", consoleEl);
       if (!next || !nextChrome || !chrome) {
         consoleEl.removeAttribute("data-pending");
@@ -1253,7 +1277,14 @@
           : 0;
       copyAttributes(next, consoleEl);
       chrome.replaceChildren(...Array.from(nextChrome.childNodes));
-      syncTerminalFullscreenButton(dialog);
+      if (
+        tabsBar &&
+        nextTabsBar &&
+        (typeof chrome.contains !== "function" || !chrome.contains(tabsBar))
+      ) {
+        copyAttributes(nextTabsBar, tabsBar);
+        tabsBar.replaceChildren(...Array.from(nextTabsBar.childNodes));
+      }
       if (drawer && nextDrawer) {
         copyAttributes(nextDrawer, drawer);
         drawer.replaceChildren(...Array.from(nextDrawer.childNodes));
@@ -1382,6 +1413,7 @@
       if (typeof dialog.showModal === "function") dialog.showModal();
       else dialog.setAttribute("open", "");
     }
+    if (typeof syncOrbitPause === "function") syncOrbitPause();
     focusTerminalSink();
     $("[data-circles-terminal]")?.setAttribute("data-tool-open", "");
     resetTerminalExecScrollState();
@@ -1414,6 +1446,7 @@
     if (!dialog || !dialog.open) return;
     if (typeof dialog.close === "function") dialog.close();
     else dialog.removeAttribute("open");
+    if (typeof syncOrbitPause === "function") syncOrbitPause();
     $("[data-circles-terminal]")?.removeAttribute("data-tool-open");
     if (moveFocus) focusComposerMessage();
   }
@@ -1509,33 +1542,9 @@
     }
   }
 
-  function syncTerminalFullscreenButton(dialog) {
-    if (!dialog) return;
-    const expanded = dialog.getAttribute("data-terminal-fullscreen") === "true";
-    const btn = $("[data-terminal-fullscreen-toggle]", dialog);
-    if (btn) btn.setAttribute("aria-pressed", expanded ? "true" : "false");
-  }
-
   function wireTerminal() {
     ensureTerminalResizeObserver();
     syncTerminalExecOutputs();
-
-    document.addEventListener(
-      "cancel",
-      (event) => {
-        if (
-          event.target instanceof Element &&
-          event.target.matches('[data-terminal-dialog][data-terminal-fullscreen="true"]')
-        ) {
-          event.preventDefault();
-          event.target.setAttribute("data-terminal-fullscreen", "false");
-          syncTerminalFullscreenButton(event.target);
-          followOrbit();
-          syncTerminalDimensions();
-        }
-      },
-      true,
-    );
 
     document.addEventListener(
       "close",
@@ -1570,7 +1579,7 @@
       if (
         event.key === "Escape" &&
         document.activeElement instanceof Element &&
-        document.activeElement.closest(".terminal__header, .terminal__tabbar")
+        document.activeElement.closest(".terminal__header, .terminal__tabs")
       ) {
         return;
       }
@@ -1866,18 +1875,6 @@
             ? reply.json.detail
             : "";
         await refreshTerminal({ tab: nextTab, notice });
-        focusTerminalSink();
-        return;
-      }
-
-      if (target.closest("[data-terminal-fullscreen-toggle]")) {
-        event.preventDefault();
-        const isFull = dialog.getAttribute("data-terminal-fullscreen") === "true";
-        dialog.setAttribute("data-terminal-fullscreen", isFull ? "false" : "true");
-        syncTerminalFullscreenButton(dialog);
-        if (typeof syncOrbitPause === "function") syncOrbitPause();
-        else if (isFull) followOrbit();
-        await syncTerminalDimensions();
         focusTerminalSink();
         return;
       }

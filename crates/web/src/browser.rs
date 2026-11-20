@@ -147,17 +147,6 @@ pub fn browser_console(
                         </div>
                         <button
                             type="button"
-                            class="browser__action console-fs-btn"
-                            data-browser-fullscreen-toggle
-                            aria-pressed="false"
-                            title="Toggle fullscreen browser"
-                            aria-label="Toggle fullscreen browser"
-                        >
-                            <span class="console-fs-expand">{inscription("⤢ Expand".to_string())}</span>
-                            <span class="console-fs-restore">{inscription("⤡ Restore".to_string())}</span>
-                        </button>
-                        <button
-                            type="button"
                             class="genesis__close browser__close"
                             data-browser-close
                             aria-label="Close browser"
@@ -215,7 +204,6 @@ pub fn browser_dialog(bootstrap: &ShellBootstrap) -> impl IntoView + use<> {
             class="genesis__dialog browser__dialog"
             data-browser-dialog
             data-browser-ui-path=UI_BROWSER_PATH
-            data-browser-fullscreen="false"
             aria-label="Browser observatory"
         >
             {browser_console(bootstrap, &model)}

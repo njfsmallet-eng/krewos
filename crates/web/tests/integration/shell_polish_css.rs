@@ -490,7 +490,7 @@ fn cosmos_field_labels_resist_right_edge_truncation_and_keep_high_contrast_over_
 }
 
 #[test]
-fn tool_panels_follow_golden_ratio_across_all_window_sizes() {
+fn tool_panels_use_inset_obsidian_panel_while_observatory_rituals_follow_golden_ratio() {
     let css = krewos_web::styles::APP_CSS;
     for token in [
         "--mc-phi: 1.618034;",
@@ -498,20 +498,26 @@ fn tool_panels_follow_golden_ratio_across_all_window_sizes() {
         "--mc-panel-width: 76.3932vw;",
         "--mc-panel-height: 81.265dvh;",
         "--mc-panel-top: 15.6dvh;",
+        "--bg-void: #050507;",
+        "--bg-terminal: #08080b;",
+        "--bg-surface: #0c0c10;",
+        "--border-subtle: rgb(255 255 255 / 0.06);",
+        "--border-panel: rgb(255 255 255 / 0.07);",
+        "--mc-split-gap: 8px;",
+        "--mc-split-left:",
+        "--mc-split-width:",
+        "--mc-split-height:",
     ] {
         assert!(
             css.contains(token),
-            "golden ratio panel token must be defined on :root: {token}"
+            "layout or neutral obsidian token must be defined on :root: {token}"
         );
     }
 
+    // 3D Observatory rituals (Genesis / Reshape) stay anchored below the live 3D zenith planet.
     for selector in [
         ".genesis__dialog:modal {",
         ".cosmos[data-crew-empty=\"true\"] .genesis__dialog[open]:not(:modal) {",
-        ".workspace__dialog:modal {",
-        ".routines__dialog:modal {",
-        ".browser__dialog:modal {",
-        ".vault__dialog:modal {",
     ] {
         let block = css
             .split(selector)
@@ -525,7 +531,73 @@ fn tool_panels_follow_golden_ratio_across_all_window_sizes() {
                 && block.contains("max-height: var(--mc-panel-height)")
                 && block.contains("margin: var(--mc-panel-top) auto auto")
                 && block.contains("overflow: hidden"),
-            "{selector} must be sized strictly to the golden ratio tokens and anchored below the sigil: {block}"
+            "{selector} must stay sized to the golden ratio tokens below the 3D zenith sigil: {block}"
+        );
+    }
+
+    // All 7 tool/inspection consoles render as Inset Panels right of the Meridian with 8px breathing margin.
+    for selector in [
+        ".workspace__dialog:modal {",
+        ".routines__dialog:modal {",
+        ".browser__dialog:modal {",
+        ".vault__dialog:modal {",
+        ".permissions__dialog:modal {",
+        ".terminal__dialog:modal {",
+        ".diff__dialog:modal {",
+    ] {
+        let block = css
+            .split(selector)
+            .nth(1)
+            .and_then(|tail| tail.split('}').next())
+            .unwrap_or_else(|| panic!("missing Inset Panel modal rule for {selector}"));
+        assert!(
+            block.contains("width: var(--mc-split-width)")
+                && block.contains("height: var(--mc-split-height)")
+                && block.contains("max-width: var(--mc-split-width)")
+                && block.contains("max-height: var(--mc-split-height)")
+                && block.contains(
+                    "margin: var(--mc-split-gap) var(--mc-split-gap) var(--mc-split-gap) var(--mc-split-left)"
+                )
+                && block.contains("overflow: hidden"),
+            "{selector} must render as an 8px Inset Panel right of the Meridian: {block}"
+        );
+    }
+
+    // Inset Panel uses neutral obsidian surface, 12px radius, subtle 7% white border, no cyan top filament, and no Expand/Restore controls.
+    assert!(
+        !css.contains(".console-fs-btn") && !css.contains("-fullscreen=\"true\""),
+        "Inset Panel consoles must omit obsolete Expand/Restore fullscreen controls and CSS"
+    );
+    assert!(
+        css.contains("border-radius: 12px;")
+            && css.contains("border: 1px solid var(--border-panel);")
+            && css.contains("background: var(--bg-surface);")
+            && css.contains("box-shadow: none;"),
+        "Inset Panel consoles must use 12px radius, subtle neutral 1px panel border, neutral obsidian surface, and no floating shadow"
+    );
+    assert!(
+        css.contains(".terminal__dialog:modal")
+            && css.contains(".diff__dialog:modal")
+            && css.contains("> .field > .orrery[data-ready]"),
+        "opening any Inset Panel tool console must dim the 3D planet into a neutral #050507 cosmic void"
+    );
+
+    // Active agent pills across consoles match the monochrome Meridian station aesthetic (only the 6px dot carries hue).
+    for chosen_selector in [
+        ".workspace__agent-pill[data-chosen] {",
+        ".routines__filter-pill[data-chosen] {",
+        ".browser__agent-pill[data-chosen] {",
+    ] {
+        let block = css
+            .split(chosen_selector)
+            .nth(1)
+            .and_then(|tail| tail.split('}').next())
+            .unwrap_or_else(|| panic!("missing active pill rule for {chosen_selector}"));
+        assert!(
+            block.contains("background: rgb(255 255 255 / 0.05);")
+                && block.contains("border-color: rgb(255 255 255 / 0.14);")
+                && !block.contains("--sigil-hue"),
+            "{chosen_selector} must match the monochrome Meridian active pill without cyan/hue glow: {block}"
         );
     }
 
@@ -602,7 +674,7 @@ fn panels_use_airy_borderless_glass_horizon_inputs_and_meridian_pills() {
         "console defines dials and horizon inputs"
     );
 
-    // 2. No nested 'Russian doll' boxes inside panels.
+    // 2. No nested 'Russian doll' boxes inside panels (Terminal uses intentional 3-plane surface stratification).
     for nested_selector in [
         ".genesis__identity,\n.genesis__forge {",
         ".genesis__morphology {",
@@ -610,8 +682,6 @@ fn panels_use_airy_borderless_glass_horizon_inputs_and_meridian_pills() {
         ".workspace__bar {",
         ".workspace__browser,\n.workspace__preview {",
         ".routines__list-pane,\n.routines__detail-pane {",
-        ".terminal__stage {",
-        ".terminal__drawer {",
     ] {
         let block = css
             .split(nested_selector)
@@ -623,6 +693,27 @@ fn panels_use_airy_borderless_glass_horizon_inputs_and_meridian_pills() {
             "{nested_selector} must not wrap content in a nested bordered box: {block}"
         );
     }
+
+    let terminal_stage = css
+        .split(".terminal__stage {")
+        .nth(1)
+        .and_then(|tail| tail.split('}').next())
+        .expect(".terminal__stage rule");
+    assert!(
+        terminal_stage.contains("border: 0;")
+            && terminal_stage.contains("background: var(--bg-terminal);"),
+        ".terminal__stage must use the neutral obsidian --bg-terminal well: {terminal_stage}"
+    );
+    let terminal_drawer = css
+        .split(".terminal__drawer {")
+        .nth(1)
+        .and_then(|tail| tail.split('}').next())
+        .expect(".terminal__drawer rule");
+    assert!(
+        terminal_drawer.contains("border-left: 1px solid var(--border-subtle);")
+            && terminal_drawer.contains("background: var(--bg-surface);"),
+        ".terminal__drawer must use the neutral --bg-surface plane with a subtle vertical divider: {terminal_drawer}"
+    );
 
     // 3. Horizon-style inputs (bottom hairline only, no 4-sided box).
     for input_selector in [

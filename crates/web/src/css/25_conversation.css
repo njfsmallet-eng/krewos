@@ -13,7 +13,7 @@
   --mc-hub-gap: clamp(0.35rem, 1.2vmin, 0.65rem);
   gap: var(--mc-hub-gap);
   /* Width of the conversation lanes (stream and souffle), centred on the page. */
-  --mc-conv-width: 52rem;
+  --mc-conv-width: 80rem;
   padding-bottom: clamp(0.5rem, 1.5vmin, 1rem);
   --mc-nav-est: 2.75rem;
   --mc-souffle-est: 5.75rem;
@@ -180,8 +180,11 @@
 .cosmos[data-view="intimate"]:has(.orrery[data-ready]),
 .cosmos[data-view="circle"]:has(.orrery[data-ready]) {
   --mc-conv-width: min(
-    54rem,
-    calc(100vw - 2 * (var(--mc-hub-width) + var(--mc-hub-gap)) - 2.5rem)
+    80rem,
+    max(
+      min(56rem, calc(100vw - var(--mc-hub-width) - var(--mc-hub-gap) - 2.5rem)),
+      calc(100vw - 2 * (var(--mc-hub-width) + var(--mc-hub-gap)) - 2.5rem)
+    )
   );
 }
 

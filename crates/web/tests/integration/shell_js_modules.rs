@@ -223,6 +223,11 @@ fn conversation_transcript_pins_to_end_when_a_view_loads() {
         "one module owns the utterance copy control"
     );
     assert_eq!(
+        owners("data-code-copy"),
+        ["70_stream.js"],
+        "one module owns the code block copy control"
+    );
+    assert_eq!(
         owners("data-utterance-markdown"),
         ["70_stream.js"],
         "one module reads the utterance markdown for copying"
@@ -441,7 +446,7 @@ fn rich_bootstrap() -> ShellBootstrap {
             TranscriptRow {
                 id: "m1".into(),
                 role: TranscriptRole::Assistant,
-                body: "yo".into(),
+                body: "yo\n\n```sh\necho ok\n```".into(),
                 agent_id: Some("nova".into()),
                 created_at: "0.000000000Z".into(),
                 turn_status: None,

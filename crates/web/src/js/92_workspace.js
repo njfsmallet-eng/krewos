@@ -53,11 +53,6 @@
       }
       copyAttributes(next, consoleEl);
       consoleEl.replaceChildren(...Array.from(next.childNodes));
-      const isFull = dialog.getAttribute("data-workspace-fullscreen") === "true";
-      $("[data-workspace-fullscreen-toggle]", consoleEl)?.setAttribute(
-        "aria-pressed",
-        isFull ? "true" : "false",
-      );
       syncMeridianToolStations();
       return true;
     } catch (failure) {
@@ -91,6 +86,7 @@
       if (typeof dialog.showModal === "function") dialog.showModal();
       else dialog.setAttribute("open", "");
     }
+    if (typeof syncOrbitPause === "function") syncOrbitPause();
     $("[data-circles-workspace]")?.setAttribute("data-tool-open", "");
     await Promise.all([
       refreshWorkspace({
@@ -107,6 +103,7 @@
     if (!dialog || !dialog.open) return;
     if (typeof dialog.close === "function") dialog.close();
     else dialog.removeAttribute("open");
+    if (typeof syncOrbitPause === "function") syncOrbitPause();
     $("[data-circles-workspace]")?.removeAttribute("data-tool-open");
     if (moveFocus) focusComposerMessage();
   }
@@ -155,30 +152,7 @@
     });
   }
 
-  function setWorkspaceFullscreen(dialog, expanded) {
-    if (!dialog) return;
-    dialog.setAttribute("data-workspace-fullscreen", expanded ? "true" : "false");
-    const btn = $("[data-workspace-fullscreen-toggle]", dialog);
-    if (btn) btn.setAttribute("aria-pressed", expanded ? "true" : "false");
-    if (typeof syncOrbitPause === "function") syncOrbitPause();
-    else if (!expanded) followOrbit();
-  }
-
   function wireWorkspace() {
-    document.addEventListener(
-      "cancel",
-      (event) => {
-        if (
-          event.target instanceof Element &&
-          event.target.matches('[data-workspace-dialog][data-workspace-fullscreen="true"]')
-        ) {
-          event.preventDefault();
-          setWorkspaceFullscreen(event.target, false);
-        }
-      },
-      true,
-    );
-
     document.addEventListener(
       "close",
       (event) => {
@@ -228,14 +202,6 @@
           forwardMeridianBackdropClick(event, "[data-circles-workspace]");
           focusComposerMessage();
         }
-        return;
-      }
-
-      const expandBtn = target.closest("[data-workspace-fullscreen-toggle]");
-      if (expandBtn) {
-        event.preventDefault();
-        const isFull = dialog.getAttribute("data-workspace-fullscreen") === "true";
-        setWorkspaceFullscreen(dialog, !isFull);
         return;
       }
 

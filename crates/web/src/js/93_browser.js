@@ -80,11 +80,6 @@
       }
       copyAttributes(next, consoleEl);
       chrome.replaceChildren(...Array.from(nextChrome.childNodes));
-      const isFull = dialog.getAttribute("data-browser-fullscreen") === "true";
-      $("[data-browser-fullscreen-toggle]", chrome)?.setAttribute(
-        "aria-pressed",
-        isFull ? "true" : "false",
-      );
       const connected = consoleEl.getAttribute("data-browser-connected") !== "false";
       syncBrowserFrame(connected, Boolean(opts.reloadFrame));
       syncMeridianToolStations();
@@ -119,6 +114,7 @@
       if (typeof dialog.showModal === "function") dialog.showModal();
       else dialog.setAttribute("open", "");
     }
+    if (typeof syncOrbitPause === "function") syncOrbitPause();
     $("[data-circles-browser]")?.setAttribute("data-tool-open", "");
     syncBrowserFrame(true, false);
     await Promise.all([
@@ -132,35 +128,13 @@
     if (!dialog || !dialog.open) return;
     if (typeof dialog.close === "function") dialog.close();
     else dialog.removeAttribute("open");
+    if (typeof syncOrbitPause === "function") syncOrbitPause();
     $("[data-circles-browser]")?.removeAttribute("data-tool-open");
     unloadBrowserFrame();
     if (moveFocus) focusComposerMessage();
   }
 
-  function setBrowserFullscreen(dialog, expanded) {
-    if (!dialog) return;
-    dialog.setAttribute("data-browser-fullscreen", expanded ? "true" : "false");
-    const btn = $("[data-browser-fullscreen-toggle]", dialog);
-    if (btn) btn.setAttribute("aria-pressed", expanded ? "true" : "false");
-    if (typeof syncOrbitPause === "function") syncOrbitPause();
-    else if (!expanded) followOrbit();
-  }
-
   function wireBrowser() {
-    document.addEventListener(
-      "cancel",
-      (event) => {
-        if (
-          event.target instanceof Element &&
-          event.target.matches('[data-browser-dialog][data-browser-fullscreen="true"]')
-        ) {
-          event.preventDefault();
-          setBrowserFullscreen(event.target, false);
-        }
-      },
-      true,
-    );
-
     document.addEventListener(
       "close",
       (event) => {
@@ -211,14 +185,6 @@
           forwardMeridianBackdropClick(event, "[data-circles-browser]");
           focusComposerMessage();
         }
-        return;
-      }
-
-      const expandBtn = target.closest("[data-browser-fullscreen-toggle]");
-      if (expandBtn) {
-        event.preventDefault();
-        const isFull = dialog.getAttribute("data-browser-fullscreen") === "true";
-        setBrowserFullscreen(dialog, !isFull);
         return;
       }
 

@@ -46,17 +46,14 @@ fn cosmos_renders_routines_meridian_station_and_modal_dialog() {
         "dialog must point to the /ui/routines fragment route"
     );
     assert!(
-        html.contains("data-routines-fullscreen=\"false\""),
-        "dialog must initialize fullscreen state to false"
-    );
-    assert!(
-        html.contains("data-routines-fullscreen-toggle")
-            && routines_console_html(
+        !html.contains("data-routines-fullscreen")
+            && !html.contains("data-routines-fullscreen-toggle")
+            && !routines_console_html(
                 &bootstrap,
                 &RoutinesConsoleModel::from_bootstrap(&bootstrap)
             )
-            .contains("data-inscription=\"⤡ Restore\""),
-        "header must include the Expand/Restore fullscreen toggle button"
+            .contains("⤢ Expand"),
+        "Frameless Split Routines header must omit obsolete Expand/Restore fullscreen controls"
     );
     assert!(
         html.contains("<span class=\"genesis__eyebrow\">Routines</span>")
@@ -95,8 +92,8 @@ fn cosmos_renders_routines_meridian_station_and_modal_dialog() {
         APP_CSS.contains(".routines__header {\n  flex-wrap: nowrap;")
             && APP_CSS.contains(".routines__header-actions {\n  display: flex;")
             && APP_CSS.contains(".routines__inspector-head[hidden] {\n  display: none;")
-            && APP_CSS.contains(".routines__dialog[data-routines-fullscreen=\"true\"]"),
-        "routines CSS must include header-actions, hidden inspector-head, and fullscreen layout rules"
+            && !APP_CSS.contains("data-routines-fullscreen"),
+        "routines CSS must include header-actions, hidden inspector-head, and Frameless Split sizing without fullscreen rules"
     );
 }
 
@@ -230,7 +227,8 @@ fn routines_console_renders_items_run_history_and_inline_actions() {
             && rt_js.contains("consoleEl.replaceChildren(")
             && rt_js.contains("switchCosmosToAgent(preferredAgent)")
             && rt_js.contains("switchCosmosToAgent(nextAgent)")
-            && rt_js.contains("setRoutinesFullscreen("),
-        "94_routines.js must patch consoleEl in place, sync 1:1 Cosmos view on open/agent switch, and wire fullscreen toggle"
+            && !rt_js.contains("setRoutinesFullscreen(")
+            && rt_js.contains("syncOrbitPause"),
+        "94_routines.js must patch consoleEl in place, sync 1:1 Cosmos view on open/agent switch, omit obsolete fullscreen toggle, and sync orbit pause"
     );
 }

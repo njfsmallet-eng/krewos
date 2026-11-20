@@ -52,11 +52,11 @@ fn cosmos_renders_vault_station_under_routines_and_modal_dialog() {
     );
     assert!(
         html.contains("data-vault-dialog")
-            && html.contains("data-vault-fullscreen=\"false\"")
-            && html.contains("data-vault-fullscreen-toggle")
-            && html.contains("data-inscription=\"⤢ Expand\"")
-            && html.contains("data-inscription=\"⤡ Restore\""),
-        "main.cosmos must include the fullscreen-capable Vault modal dialog with Expand/Restore toggle"
+            && !html.contains("data-vault-fullscreen")
+            && !html.contains("data-vault-fullscreen-toggle")
+            && !html.contains("⤢ Expand")
+            && !html.contains("⤡ Restore"),
+        "main.cosmos must include the Frameless Split Vault dialog without obsolete Expand/Restore controls"
     );
     assert!(
         html.contains(&format!("data-vault-ui-path=\"{UI_VAULT_PATH}\"")),
@@ -210,10 +210,11 @@ fn vault_console_renders_encrypted_metadata_and_patches_in_place() {
         vault_js.contains("loadVaultSecretIntoForm")
             && vault_js.contains("getJson(")
             && vault_js.contains("reply.json.secret.value")
-            && vault_js.contains("data-vault-fullscreen-toggle")
-            && vault_js.contains("data-vault-fullscreen")
-            && css.contains(".vault__dialog[data-vault-fullscreen=\"true\"]:modal"),
-        "editing a secret must fetch its decrypted value on demand, and Vault must wire Expand/Restore fullscreen sizing"
+            && !vault_js.contains("data-vault-fullscreen-toggle")
+            && !vault_js.contains("data-vault-fullscreen")
+            && vault_js.contains("syncOrbitPause")
+            && !css.contains("data-vault-fullscreen"),
+        "editing a secret must fetch its decrypted value on demand, and Vault must use Frameless Split without obsolete fullscreen toggles"
     );
 }
 

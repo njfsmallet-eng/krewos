@@ -247,17 +247,6 @@ pub fn vault_console(
                 <div class="routines__header-actions">
                     <button
                         type="button"
-                        class="routines__action console-fs-btn"
-                        data-vault-fullscreen-toggle
-                        aria-pressed="false"
-                        title="Toggle fullscreen vault"
-                        aria-label="Toggle fullscreen vault"
-                    >
-                        <span class="console-fs-expand">{inscription("⤢ Expand".to_string())}</span>
-                        <span class="console-fs-restore">{inscription("⤡ Restore".to_string())}</span>
-                    </button>
-                    <button
-                        type="button"
                         class="genesis__close routines__close"
                         data-vault-close
                         aria-label="Close vault"
@@ -539,7 +528,6 @@ pub fn vault_dialog(bootstrap: &ShellBootstrap) -> impl IntoView + use<> {
         <dialog
             class="genesis__dialog routines__dialog vault__dialog"
             data-vault-dialog
-            data-vault-fullscreen="false"
             data-vault-ui-path=UI_VAULT_PATH
             aria-label="Vault console"
         >

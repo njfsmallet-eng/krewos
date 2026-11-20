@@ -164,33 +164,38 @@
   flex-shrink: 0;
 }
 
-/* Unified Expand / Restore control across all Meridian Obsidian Glass Consoles. */
-.genesis__console button.console-fs-btn {
-  flex: 0 0 auto;
-  flex-shrink: 0;
-  padding: 0.24rem 0.58rem;
-  border: 0;
-  border-radius: var(--radius-pill);
-  background: transparent;
-  color: var(--ink-dim);
-  font-family: var(--font);
-  font-size: 0.75rem;
-  white-space: nowrap;
+/* Inset Panel workspace stage: all 7 tool/inspection consoles sit inside a neutral obsidian
+ * rounded card floating 8px off the viewport edges, matching the Meridian's `#050507` deep void
+ * with zero full-height vertical sidebar seam and zero cold blue/cyan wash. */
+:is(
+    .terminal__dialog,
+    .workspace__dialog,
+    .browser__dialog,
+    .routines__dialog,
+    .vault__dialog,
+    .permissions__dialog,
+    .diff__dialog
+  )
+  > .genesis__console {
+  border-radius: 12px;
+  border: 1px solid var(--border-panel);
+  box-shadow: none;
+  background: var(--bg-surface);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
 }
 
-.genesis__console button.console-fs-btn:hover,
-.genesis__console button.console-fs-btn:focus-visible {
-  color: var(--ink);
-  background: rgb(255 255 255 / 0.05);
-}
-
-.console-fs-btn .console-fs-restore,
-.console-fs-btn[aria-pressed="true"] .console-fs-expand {
+:is(
+    .terminal__dialog,
+    .workspace__dialog,
+    .browser__dialog,
+    .routines__dialog,
+    .vault__dialog,
+    .permissions__dialog,
+    .diff__dialog
+  )
+  > .genesis__console::before {
   display: none;
-}
-
-.console-fs-btn[aria-pressed="true"] .console-fs-restore {
-  display: inline;
 }
 
 .genesis__eyebrow {
@@ -855,6 +860,39 @@
     [data-circle-rename-form]:not([hidden])
   )
   > .field::after {
+  opacity: 1;
+}
+
+/* When any Inset Panel tool or inspection console is open, recede the 3D scene softly into the
+ * exact `#050507` neutral void so the left Meridian and outer 8px frame share one seamless black. */
+.cosmos[data-cosmos]:has(
+    .terminal__dialog:modal,
+    .workspace__dialog:modal,
+    .browser__dialog:modal,
+    .routines__dialog:modal,
+    .vault__dialog:modal,
+    .permissions__dialog:modal,
+    .diff__dialog:modal
+  )
+  > .field > .orrery[data-ready] {
+  opacity: 0.08;
+  filter: blur(10px) saturate(0.2);
+  transition:
+    opacity 260ms var(--ease-out),
+    filter 260ms var(--ease-out);
+}
+
+.cosmos[data-cosmos]:has(
+    .terminal__dialog:modal,
+    .workspace__dialog:modal,
+    .browser__dialog:modal,
+    .routines__dialog:modal,
+    .vault__dialog:modal,
+    .permissions__dialog:modal,
+    .diff__dialog:modal
+  )
+  > .field::after {
+  background: var(--bg-void);
   opacity: 1;
 }
 

@@ -81,10 +81,11 @@ fn cosmos_renders_terminal_meridian_station_and_modal_dialog() {
 
     assert!(
         html.contains("data-terminal-dialog")
+            && !html.contains("data-terminal-fullscreen")
             && html.contains(&format!("data-terminal-ui-path=\"{UI_TERMINAL_PATH}\""))
             && html.contains("data-terminal-console")
             && html.contains("data-terminal-agent=\"nyx\""),
-        "main.cosmos must include the Terminal dialog pre-selecting the intimate agent"
+        "main.cosmos must include the Frameless Split Terminal dialog pre-selecting the intimate agent without obsolete fullscreen attribute"
     );
 
     let ws_model = WorkspaceConsoleModel::from_bootstrap(&bootstrap);
@@ -180,12 +181,16 @@ fn terminal_console_renders_pty_tabs_and_live_agent_activity_drawer() {
 
     let html = terminal_console_html(&bootstrap, &model);
     assert!(
-        html.contains("<span class=\"genesis__eyebrow\">Terminal</span>")
+        !html.contains("<span class=\"genesis__eyebrow\">Terminal</span>")
             && !html.contains("Terminal ·"),
-        "Terminal eyebrow must be 'Terminal' without agent suffix"
+        "Terminal must omit the redundant 'Terminal' eyebrow when the left Meridian already shows it"
     );
     assert!(html.contains("data-terminal-tab=\"main\""));
     assert!(html.contains("data-terminal-tab=\"tab-2\""));
+    assert!(
+        html.contains("data-single-tab=\"false\""),
+        "Multi-tab terminal must expose data-single-tab=\"false\" so the [1 2 +] rail stays visible"
+    );
     assert!(
         html.contains("<span class=\"terminal__tab-title\">1</span>")
             && html.contains("<span class=\"terminal__tab-title\">2</span>")
@@ -208,8 +213,34 @@ fn terminal_console_renders_pty_tabs_and_live_agent_activity_drawer() {
         !html.contains("data-terminal-cwd-badge")
             && !html.contains("terminal__cwd-badge")
             && !html.contains("Vault $ENV")
-            && !html.contains("terminal__status-meta"),
-        "Subbar must not render redundant /workspace/<agent> or Vault $ENV · Homebrew · PTY metadata"
+            && !html.contains("terminal__status-meta")
+            && !html.contains("terminal__subbar")
+            && !html.contains("terminal__stage-head"),
+        "Terminal must merge agents and session controls into one single header row without subbar or double top bar"
+    );
+    let body_pos = html
+        .find("class=\"terminal__body\"")
+        .expect("terminal body");
+    let stage_pos = html
+        .find("class=\"terminal__stage\"")
+        .expect("terminal stage");
+    let chrome_pos = html
+        .find("data-terminal-chrome")
+        .expect("terminal single top bar");
+    let tabs_bar_pos = html
+        .find("data-terminal-tabs-bar")
+        .expect("terminal inline tabs controls");
+    let viewport_pos = html
+        .find("data-terminal-viewport")
+        .expect("terminal viewport");
+    let drawer_pos = html.find("data-terminal-drawer").expect("terminal drawer");
+    assert!(
+        body_pos < stage_pos
+            && stage_pos < chrome_pos
+            && chrome_pos < tabs_bar_pos
+            && tabs_bar_pos < viewport_pos
+            && viewport_pos < drawer_pos,
+        "Agent Activity must rise full height beside .terminal__stage, with a single merged top header inside .terminal__stage above the PTY viewport"
     );
     assert!(
         !html.contains("data-terminal-drawer-toggle")
@@ -222,12 +253,12 @@ fn terminal_console_renders_pty_tabs_and_live_agent_activity_drawer() {
             && !html.contains("Find in scrollback")
             && !html.contains("data-terminal-clear")
             && !html.contains("data-terminal-ask-agent")
-            && html.contains("data-terminal-fullscreen-toggle")
-            && html.contains("console-fs-btn")
-            && html.contains("data-inscription=\"⤢ Expand\"")
-            && html.contains("data-inscription=\"⤡ Restore\"")
+            && !html.contains("data-terminal-fullscreen-toggle")
+            && !html.contains("console-fs-btn")
+            && !html.contains("⤢ Expand")
+            && !html.contains("⤡ Restore")
             && html.contains("data-terminal-close"),
-        "Terminal must only keep Expand/Restore and Close header actions and must not render any Find in scrollback bar"
+        "Terminal header must keep mobile Close fallback without Expand/Restore or scrollback search"
     );
     assert!(html.contains("data-terminal-viewport"));
     assert!(html.contains("data-terminal-canvas"));
@@ -235,12 +266,14 @@ fn terminal_console_renders_pty_tabs_and_live_agent_activity_drawer() {
     assert!(
         html.contains("data-terminal-drawer")
             && !html.contains("data-terminal-drawer hidden")
-            && html.contains("<span class=\"terminal__drawer-title\">⚡ Agent Activity</span>")
+            && html.contains("meridian__glyph--activity")
+            && html.contains("<span class=\"terminal__drawer-title\">Agent Activity</span>")
+            && !html.contains("⚡")
             && html.contains(
                 "<span class=\"terminal__drawer-sub\">Live stream &amp; process control</span>"
             )
             && !html.contains("shell_exec"),
-        "Agent Activity drawer must always be visible without exposing internal shell_exec tool name"
+        "Agent Activity drawer must use the monochrome wireframe activity icon instead of an orange emoji and never expose internal shell_exec tool name"
     );
     assert!(html.contains("brew install jq &amp;&amp; jq --version"));
     assert!(
@@ -254,6 +287,10 @@ fn terminal_console_renders_pty_tabs_and_live_agent_activity_drawer() {
 
     let empty_model = TerminalConsoleModel::from_bootstrap(&bootstrap);
     let empty_html = terminal_console_html(&bootstrap, &empty_model);
+    assert!(
+        empty_html.contains("data-single-tab=\"true\""),
+        "Single-shell terminal must mark data-single-tab=\"true\" so only the discrete '+' control shows until a 2nd shell opens"
+    );
     assert!(
         !empty_html.contains("No commands recorded yet")
             && !empty_html.contains("data-terminal-exec-empty")
@@ -270,10 +307,14 @@ fn terminal_console_renders_pty_tabs_and_live_agent_activity_drawer() {
         !term_js.contains("consoleEl.replaceWith(next)")
             && term_js.contains("copyAttributes(next, consoleEl)")
             && term_js.contains("[data-terminal-chrome]")
+            && term_js.contains("[data-terminal-tabs-bar]")
             && term_js.contains("[data-terminal-drawer]")
+            && !term_js.contains("data-terminal-fullscreen-toggle")
+            && term_js.contains("syncOrbitPause")
+            && term_js.contains("resolveTerminalCellColors")
             && term_js.contains("switchCosmosToAgent(preferredAgent)")
             && term_js.contains("switchCosmosToAgent(nextAgent)"),
-        "refreshTerminal must patch chrome and drawer in place and switch the background Cosmos view on modal open and agent click"
+        "refreshTerminal must patch chrome, tabs bar, and drawer in place, harmonize inverse video via resolveTerminalCellColors, omit obsolete fullscreen toggles, sync orbit pause, and switch the background Cosmos view on modal open and agent click"
     );
     assert!(
         !term_js.contains("event.tabId")
@@ -310,16 +351,29 @@ fn terminal_console_renders_pty_tabs_and_live_agent_activity_drawer() {
             && !term_css.contains(".terminal__search-bar")
             && !term_css.contains(".terminal__search-input")
             && !term_css.contains(".terminal__exec-stdin")
+            && !term_css.contains(".terminal__subbar")
+            && !term_css.contains(".terminal__stage-head")
+            && !term_css.contains("data-terminal-fullscreen")
+            && term_css.contains("grid-template-columns: minmax(0, 1fr) clamp(21rem, 30%, 34rem);")
+            && term_css.contains("height: 2.75rem;")
+            && term_css.contains(".terminal__tabs[data-single-tab=\"true\"] .terminal__tab-group")
+            && term_css.contains(".terminal__close {\n  display: none;")
+            && term_css.contains(".terminal__stage {")
+            && term_css.contains("background: var(--bg-terminal);")
+            && term_css.contains(".terminal__drawer {")
+            && term_css.contains("background: var(--bg-surface);")
+            && term_css.contains("border-left: 1px solid var(--border-subtle);")
             && term_css.contains(".terminal__exec-head {\n  display: flex;\n  flex-direction: column;\n  align-items: stretch;")
             && term_css.contains(".terminal__exec-meta {\n  display: flex;\n  align-items: flex-start;")
-            && term_css.contains(".terminal__exec-dot {\n  flex: 0 0 auto;\n  width: 0.44rem;\n  height: 0.44rem;\n  margin-top: 0.38rem;")
+            && term_css.contains(".terminal__exec-dot {\n  flex: 0 0 auto;\n  width: 6px;\n  height: 6px;\n  margin-top: 0.42rem;")
             && term_css.contains(".terminal__exec-cmd {\n  color: var(--ink);\n  font-family: var(--font-mono);\n  font-size: 0.84rem;")
             && term_css.contains("overflow-wrap: anywhere;\n  word-break: break-word;")
             && !term_css.contains("word-break: break-all;")
             && term_css.contains(".terminal__exec-duration {\n  margin-right: auto;")
             && term_css.contains(".terminal__exec-output {")
+            && term_css.contains("border: 1px solid var(--border-subtle);")
             && term_css.contains("font-size: 0.8125rem;"),
-        "79_terminal.css must use var(--font-mono) everywhere, omit scrollback search rules, stack exec command above status/actions bar, pin dot to first line, wrap commands at spaces first, and use readable 13px-14px sizes in Agent Activity"
+        "79_terminal.css must use neutral obsidian tokens (--bg-terminal, --bg-surface, --border-subtle), one unified 2.75rem header row across both columns, desktop-hidden close button, single-tab '+' collapse, monochrome active tab pills, and bordered exec output wells"
     );
 }
 
@@ -1460,6 +1514,280 @@ assert.equal(postedInputs.length, 0);
     assert!(
         output.status.success(),
         "terminal paste chunking node harness failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn terminal_dark_ui_inverse_video_and_in_place_tabs_bar_refresh() {
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = r##"
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import vm from "node:vm";
+
+const termSrc = fs.readFileSync(path.join(process.cwd(), "src/js/96_terminal.js"), "utf8");
+
+class MockElement {
+  constructor(tag, attrs = {}, children = []) {
+    this.tagName = tag.toUpperCase();
+    this.attrs = new Map(Object.entries(attrs));
+    this.childNodes = [];
+    for (const c of children) this.append(c);
+  }
+  append(...nodes) {
+    for (const n of nodes) {
+      if (n && typeof n === "object") n.parentNode = this;
+      this.childNodes.push(n);
+    }
+  }
+  replaceChildren(...nodes) {
+    this.childNodes = [];
+    this.append(...nodes);
+  }
+  getAttribute(name) {
+    return this.attrs.has(name) ? String(this.attrs.get(name)) : null;
+  }
+  setAttribute(name, val) {
+    this.attrs.set(name, String(val));
+  }
+  removeAttribute(name) {
+    this.attrs.delete(name);
+  }
+  hasAttribute(name) {
+    return this.attrs.has(name);
+  }
+  matches(sel) {
+    if (sel.startsWith("[") && sel.endsWith("]")) {
+      const inner = sel.slice(1, -1);
+      const eq = inner.indexOf("=");
+      if (eq < 0) return this.hasAttribute(inner);
+      const key = inner.slice(0, eq);
+      const val = inner.slice(eq + 1).replace(/^"|"$/g, "");
+      return this.getAttribute(key) === val;
+    }
+    return false;
+  }
+  query(sel) {
+    const parts = sel.split(",").map((s) => s.trim());
+    const walk = (node) => {
+      if (!node || typeof node !== "object") return null;
+      for (const p of parts) {
+        if (node.matches && node.matches(p)) return node;
+      }
+      for (const c of node.childNodes || []) {
+        const hit = walk(c);
+        if (hit) return hit;
+      }
+      return null;
+    };
+    return walk(this);
+  }
+}
+
+const fillRectCalls = [];
+const fillTextCalls = [];
+const mockCtx = {
+  font: "",
+  fillStyle: "",
+  strokeStyle: "",
+  lineWidth: 1,
+  globalAlpha: 1,
+  textBaseline: "top",
+  save() {},
+  restore() {},
+  scale() {},
+  clearRect() {},
+  measureText() {
+    return { width: 7 };
+  },
+  fillRect(x, y, w, h) {
+    fillRectCalls.push({ fillStyle: this.fillStyle, x, y, w, h });
+  },
+  fillText(ch, x, y) {
+    fillTextCalls.push({ ch, fillStyle: this.fillStyle, x, y });
+  },
+  strokeRect() {},
+};
+
+const canvas = new MockElement("canvas", { "data-terminal-canvas": "" });
+canvas.width = 800;
+canvas.height = 400;
+canvas.getContext = () => mockCtx;
+
+const viewport = new MockElement("div", { "data-terminal-viewport": "" }, [canvas]);
+viewport.getBoundingClientRect = () => ({ width: 800, height: 400 });
+
+const tabsBar = new MockElement("div", { "data-terminal-tabs-bar": "" }, ["old-tabs"]);
+const chrome = new MockElement("div", { "data-terminal-chrome": "" }, ["old-chrome", tabsBar]);
+const drawer = new MockElement("aside", { "data-terminal-drawer": "" }, ["old-drawer"]);
+const fallback = new MockElement("pre", { "data-terminal-screen-fallback": "" });
+
+const consoleEl = new MockElement(
+  "div",
+  {
+    "data-terminal-console": "",
+    "data-terminal-agent": "casey",
+    "data-terminal-hue": "204",
+    "data-terminal-active-tab": "main",
+    "data-terminal-active-item-path": "/api/agents/casey/terminal/tabs/main",
+  },
+  [chrome, viewport, drawer, fallback],
+);
+
+const dialog = new MockElement("dialog", {
+  "data-terminal-dialog": "",
+  "data-terminal-ui-path": "/ui/terminal",
+});
+dialog.open = true;
+dialog.append(consoleEl);
+
+const nextTabNode = new MockElement("div", { "data-terminal-tab-group": "", "data-terminal-tab-id": "tab-2" });
+const nextFrag = new MockElement("div", {}, [
+  new MockElement(
+    "div",
+    {
+      "data-terminal-console": "",
+      "data-terminal-agent": "casey",
+      "data-terminal-hue": "204",
+      "data-terminal-active-tab": "tab-2",
+    },
+    [
+      new MockElement("div", { "data-terminal-chrome": "" }, [
+        "new-chrome",
+        new MockElement("div", { "data-terminal-tabs-bar": "" }, [nextTabNode]),
+      ]),
+      new MockElement("aside", { "data-terminal-drawer": "" }, ["new-drawer"]),
+      new MockElement("pre", { "data-terminal-screen-fallback": "" }),
+    ],
+  ),
+]);
+
+const sandbox = {
+  Map,
+  Set,
+  WeakSet,
+  Array,
+  Object,
+  Math,
+  Number,
+  String,
+  Boolean,
+  URLSearchParams,
+  Buffer,
+  Uint8Array,
+  TextDecoder,
+  TextEncoder,
+  atob: (s) => Buffer.from(s, "base64").toString("binary"),
+  btoa: (s) => Buffer.from(s, "binary").toString("base64"),
+  Element: MockElement,
+  HTMLTextAreaElement: class {},
+  window: { devicePixelRatio: 1, addEventListener() {} },
+  document: { activeElement: null, addEventListener() {}, fonts: null },
+  console,
+  requestAnimationFrame: (fn) => {
+    fn();
+    return 1;
+  },
+  setTimeout: () => 1,
+  clearTimeout: () => {},
+  $: (sel, root) => (root ? root.query(sel) : dialog.query(sel)),
+  $$: () => [],
+  cssEscape: (v) => String(v),
+  copyAttributes(src, dst) {
+    for (const [k, v] of src.attrs.entries()) dst.setAttribute(k, v);
+  },
+  getHtml: async () => nextFrag,
+  postJson: async () => ({ ok: true, json: {} }),
+  sendJson: async () => ({ ok: true, json: {} }),
+  onEvent() {},
+  syncMeridianToolStations() {},
+  switchCosmosToAgent: async () => true,
+  syncOrbitPause() {},
+  followOrbit() {},
+  closeCreateMenu() {},
+  closeOtherConsoles() {},
+  focusComposerMessage() {},
+  forwardMeridianBackdropClick() {},
+};
+vm.createContext(sandbox);
+vm.runInContext(
+  `(() => {\n${termSrc}\nglobalThis.__test = { getOrSeedScreen, drawTerminalCanvas, refreshTerminal, resolveTerminalCellColors, ANSI_PALETTE };\n})();`,
+  sandbox,
+);
+
+// 1. SGR-7 inverse video (top / less / man header) must render Dark UI slate instead of glaring #dce2f2 white.
+const screen = sandbox.__test.getOrSeedScreen("casey", "main");
+screen.seeded = true;
+screen.feedText("\x1b[7mPID\x1b[0m \x1b[47;30mUSR\x1b[0m \x1b[42;30mOK\x1b[0m \x1b[36;7mCY\x1b[0m");
+fillRectCalls.length = 0;
+fillTextCalls.length = 0;
+sandbox.__test.drawTerminalCanvas();
+
+const pidFills = fillRectCalls.filter((c) => c.x >= 12 && c.x < 12 + 3 * 7 && c.h === 19);
+assert.equal(pidFills.length, 3, "SGR-7 inverse cells must paint background rects");
+for (const f of pidFills) {
+  assert.notEqual(f.fillStyle, "#dce2f2", "SGR-7 inverse must NOT paint glaring white #dce2f2");
+  assert.notEqual(f.fillStyle, "#f5f7ff", "SGR-7 inverse must NOT paint pure white #f5f7ff");
+  assert.equal(f.fillStyle, "#1d1d24", "SGR-7 inverse must paint neutral obsidian Dark UI highlight without cold blue cast");
+}
+const pidChars = fillTextCalls.filter((c) => ["P", "I", "D"].includes(c.ch));
+assert.equal(pidChars.length, 3);
+for (const t of pidChars) {
+  assert.equal(t.fillStyle, "#f5f7ff", "SGR-7 inverse ink must stay crisp bright white on Dark UI slate");
+}
+
+// 2. Explicit ANSI white bg + black fg (top/htop header variant) must also harmonize to neutral obsidian Dark UI.
+const usrFills = fillRectCalls.filter((c) => c.x >= 12 + 4 * 7 && c.x < 12 + 7 * 7 && c.h === 19);
+assert.equal(usrFills.length, 3);
+for (const f of usrFills) {
+  assert.equal(f.fillStyle, "#1d1d24", "ANSI 47;30 white header bar must harmonize to neutral obsidian Dark UI");
+}
+
+// 3. Explicit chromatic ANSI colors (green bg and cyan inverse) must stay faithful.
+const okFills = fillRectCalls.filter((c) => c.x >= 12 + 8 * 7 && c.x < 12 + 10 * 7 && c.h === 19);
+assert.equal(okFills.length, 2);
+for (const f of okFills) {
+  assert.equal(f.fillStyle, "#5ce0a0", "explicit ANSI green background must remain faithful");
+}
+const cyFills = fillRectCalls.filter((c) => c.x >= 12 + 11 * 7 && c.x < 12 + 13 * 7 && c.h === 19);
+assert.equal(cyFills.length, 2);
+for (const f of cyFills) {
+  assert.equal(f.fillStyle, "#68dce8", "explicit chromatic ANSI inverse must remain faithful");
+}
+
+// 4. refreshTerminal must patch [data-terminal-tabs-bar] in place while keeping the live viewport & canvas intact.
+const viewportBefore = consoleEl.query("[data-terminal-viewport]");
+const canvasBefore = consoleEl.query("[data-terminal-canvas]");
+const ok = await sandbox.__test.refreshTerminal({ agent: "casey", tab: "tab-2" });
+assert.equal(ok, true);
+assert.equal(consoleEl.query("[data-terminal-viewport]"), viewportBefore, "viewport must never be replaced on refresh");
+assert.equal(consoleEl.query("[data-terminal-canvas]"), canvasBefore, "canvas must never be replaced on refresh");
+const updatedTabsBar = consoleEl.query("[data-terminal-tabs-bar]");
+assert.ok(updatedTabsBar, "tabs bar must remain inside merged chrome after refresh");
+assert.equal(updatedTabsBar.childNodes.length, 1);
+assert.equal(updatedTabsBar.childNodes[0].getAttribute("data-terminal-tab-id"), "tab-2", "tabs bar must patch in place");
+"##;
+
+    let output = match Command::new("node")
+        .arg("--input-type=module")
+        .arg("-e")
+        .arg(script)
+        .current_dir(&manifest)
+        .output()
+    {
+        Ok(out) => out,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+        Err(err) => panic!("failed to run node: {err}"),
+    };
+    assert!(
+        output.status.success(),
+        "terminal dark-UI inverse-video and tabs-bar refresh harness failed:\nstdout:\n{}\nstderr:\n{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );

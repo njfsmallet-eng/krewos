@@ -362,8 +362,18 @@ fn the_conversation_is_centred_on_the_page_not_beside_the_hub() {
     assert!(views.contains("--mc-hub-gap: clamp("), "{views}");
     assert!(views.contains("gap: var(--mc-hub-gap);"), "{views}");
     assert!(
-        views.contains("--mc-conv-width: 52rem;"),
-        "wider than the 44rem stream: {views}"
+        views.contains("--mc-conv-width: 80rem;"),
+        "spacious conversation lane wider than legacy 52rem/54rem cap: {views}"
+    );
+    let spatial = rule_of(
+        ".cosmos[data-view=\"intimate\"],\n.cosmos[data-view=\"circle\"],\n.cosmos[data-view=\"intimate\"]:has(.orrery[data-ready]),\n.cosmos[data-view=\"circle\"]:has(.orrery[data-ready]) {",
+    );
+    assert!(
+        spatial.contains("80rem")
+            && spatial
+                .contains("calc(100vw - 2 * (var(--mc-hub-width) + var(--mc-hub-gap)) - 2.5rem)")
+            && spatial.contains("calc(100vw - var(--mc-hub-width) - var(--mc-hub-gap) - 2.5rem)"),
+        "spatial conversation width must expand up to 80rem centered on wide screens while keeping a readable floor on compact/split viewports: {spatial}"
     );
     // Lanes start after the hub and the gap: an inset of half the free width beyond that
     // puts their centre on the page centre, and shrinks to zero rather than slide under the hub.

@@ -682,17 +682,6 @@ pub fn diff_console(bootstrap: &ShellBootstrap, model: &DiffModalModel) -> impl 
                     </button>
                     <button
                         type="button"
-                        class="routines__action console-fs-btn"
-                        data-diff-fullscreen-toggle
-                        aria-pressed="false"
-                        title="Toggle fullscreen diff"
-                        aria-label="Toggle fullscreen diff"
-                    >
-                        <span class="console-fs-expand">{inscription("⤢ Expand".to_string())}</span>
-                        <span class="console-fs-restore">{inscription("⤡ Restore".to_string())}</span>
-                    </button>
-                    <button
-                        type="button"
                         class="genesis__close routines__close"
                         data-diff-close
                         title="Close (Esc)"
@@ -759,7 +748,6 @@ pub fn diff_dialog(bootstrap: &ShellBootstrap) -> impl IntoView + use<> {
         <dialog
             class="genesis__dialog routines__dialog diff__dialog"
             data-diff-dialog
-            data-diff-fullscreen="false"
             data-diff-ui-path=UI_DIFF_PATH
             aria-label="Diff viewer"
         >

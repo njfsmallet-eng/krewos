@@ -3,6 +3,11 @@
   color-scheme: dark;
   --void: #07080f;
   --void-2: #0e1120;
+  --bg-void: #050507;
+  --bg-terminal: #08080b;
+  --bg-surface: #0c0c10;
+  --border-subtle: rgb(255 255 255 / 0.06);
+  --border-panel: rgb(255 255 255 / 0.07);
   --ink: #e8ebf7;
   --ink-dim: #a3a9c2;
   --glow: #8fd3ff;
@@ -22,15 +27,26 @@
   --cam-scale: 1;
   /* Lightness of text drawn in a sigil hue (speaker names), readable on the void. */
   --hue-ink-l: 66%;
-  /* Golden ratio (φ ≈ 1.618034, harmonic 1 − 1/φ³ = 2/φ² ≈ 76.3932%): every Meridian tool panel
-   * (Browser, Explorer, Routines, Vault, Terminal, Permissions, Diff, Genesis, Circles) spans
-   * 76.3932vw and sits below the 3D sigil header (`--mc-panel-top`: 2 × 7.8dvh = 15.6dvh). The
-   * orbiter sphere projects to radius 0.42 / (16.8 × 2 tan 15°) ≈ 4.665dvh around 7.8dvh, leaving
-   * 3.135dvh above and below the sigil; `--mc-panel-height` (100 − 15.6 − 3.135 = 81.265dvh)
-   * matches that same 3.135dvh gap beneath the panel across all window sizes. */
+  /* Golden ratio (φ ≈ 1.618034, harmonic 1 − 1/φ³ = 2/φ² ≈ 76.3932%): Observatory 3D rituals
+   * (Genesis, Reshape, Create Circle) span 76.3932vw below the live 3D sigil header (`--mc-panel-top`:
+   * 2 × 7.8dvh = 15.6dvh). The orbiter sphere projects to radius 0.42 / (16.8 × 2 tan 15°) ≈ 4.665dvh
+   * around 7.8dvh, leaving 3.135dvh above and below; `--mc-panel-height` (81.265dvh) mirrors that gap. */
   --mc-phi: 1.618034;
   --mc-phi-fr: 1.618034fr;
   --mc-panel-width: 76.3932vw;
   --mc-panel-height: 81.265dvh;
   --mc-panel-top: 15.6dvh;
+  /* Inset Panel workspace stage (Browser, Explorer, Permissions, Routines, Terminal, Vault, Diff):
+   * neutral obsidian card floating 8px off the top, right, and bottom viewport edges to the right
+   * of the left Meridian hub (`1.25rem` cosmos inset + `min(14rem, 34vw)` hub + `0.75rem` gutter). */
+  --mc-split-gap: 8px;
+  --mc-split-left: calc(min(14rem, 34vw) + 2rem);
+  --mc-split-width: calc(100vw - var(--mc-split-left) - var(--mc-split-gap));
+  --mc-split-height: calc(100dvh - 2 * var(--mc-split-gap));
+}
+
+@media (max-width: 720px) {
+  :root {
+    --mc-split-left: var(--mc-split-gap);
+  }
 }

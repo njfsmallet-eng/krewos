@@ -1745,15 +1745,15 @@ if (sunImpostor.material.uniforms.uUseSunCache !== undefined) {
 }
 
 // 5b. Rock-solid 60 FPS VSync Frame Governor + Bulletproof 0 FPS Pause in 60_constellation.js:
-//     - 0 FPS when document.hidden, blurred (!windowFocused / !document.hasFocus()), or ANY fullscreen console open (incl. Diff)
+//     - 0 FPS when document.hidden, blurred (!windowFocused / !document.hasFocus()), or ANY Frameless Split tool console open (incl. Diff)
 //     - followOrbit() refuses to schedule rAF while paused
 //     - Exact 60 FPS VSync pacing (13.5 ms gate: every 4th VSync on 240 Hz = 60.0 FPS with zero 3:4 judder,
 //       every VSync on 60 Hz = 60.0 FPS, zero setTimeout throttling)
 {
   let govHidden = false;
   let govFocused = true;
-  let govFullscreen = false;
-  let govDiffFullscreen = false;
+  let govSplitConsole = false;
+  let govDiffOpen = false;
   let govView = "field";
   let govSkyActive = false;
   let govSkyPaints = 0;
@@ -1781,8 +1781,8 @@ if (sunImpostor.material.uniforms.uUseSunCache !== undefined) {
     },
     cosmosData: (name) => (name === "data-view" ? govView : ""),
     $: (sel) => {
-      if (sel.includes("data-diff-fullscreen=\"true\"") && govDiffFullscreen) return {};
-      if (sel.includes("fullscreen=\"true\"")) return govFullscreen ? {} : null;
+      if (sel.includes("[data-diff-dialog][open]") && govDiffOpen) return {};
+      if (sel.includes("[data-terminal-dialog][open]")) return govSplitConsole ? {} : null;
       if (sel === "[data-field]") return field;
       if (sel === "[data-constellation]") return constellation;
       return null;
@@ -1890,22 +1890,22 @@ if (sunImpostor.material.uniforms.uUseSunCache !== undefined) {
     fail(`governor: hidden tab must halt immediately at 0 FPS (rafs=${govRafs.length}, timers=${govTimers.length})`);
   }
 
-  // Fullscreen console (including Diff console!) -> 0 FPS complete halt.
+  // Open Frameless Split tool console (including Diff console!) -> 0 FPS complete halt.
   govHidden = false;
-  govFullscreen = true;
+  govSplitConsole = true;
   govFollow();
   if (govRafs.length !== 0 || govTimers.length !== 0) {
-    fail(`governor: fullscreen console must halt WebGL loop to 0 FPS (rafs=${govRafs.length}, timers=${govTimers.length})`);
+    fail(`governor: open Frameless Split console must halt WebGL loop to 0 FPS (rafs=${govRafs.length}, timers=${govTimers.length})`);
   }
-  govFullscreen = false;
-  govDiffFullscreen = true;
+  govSplitConsole = false;
+  govDiffOpen = true;
   govFollow();
   if (govRafs.length !== 0 || govTimers.length !== 0) {
-    fail(`governor: fullscreen diff console must halt WebGL loop to 0 FPS (rafs=${govRafs.length}, timers=${govTimers.length})`);
+    fail(`governor: open Frameless Split diff console must halt WebGL loop to 0 FPS (rafs=${govRafs.length}, timers=${govTimers.length})`);
   }
 
-  // Exiting fullscreen + followOrbit resumes immediately; when paint() returns false, loop halts cleanly.
-  govDiffFullscreen = false;
+  // Closing split console + followOrbit resumes immediately; when paint() returns false, loop halts cleanly.
+  govDiffOpen = false;
   govPaintReturn = false;
   const beforeStatic = govSkyPaints;
   govFollow();

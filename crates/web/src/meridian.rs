@@ -229,6 +229,15 @@ pub const PERMISSIONS_GLYPH: &str = concat!(
     "</svg>"
 );
 
+/// Agent activity pulse: a crisp monochrome wireframe lightning/signal glyph (`stroke-width: 1.5`)
+/// matching the wireframe language of Routines and Permissions.
+pub const ACTIVITY_GLYPH: &str = concat!(
+    "<svg class=\"meridian__glyph meridian__glyph--activity\" ",
+    "viewBox=\"-12 -12 24 24\" aria-hidden=\"true\" focusable=\"false\">",
+    "<path class=\"glyph__activity\" d=\"M1.2 -8.2L-6.2 0.8H-0.4L-1.2 8.2L6.2 -0.8H0.4Z\"></path>",
+    "</svg>"
+);
+
 const ORBIT_RX: f64 = 10.0;
 const ORBIT_RY: f64 = 4.2;
 const MAX_TILT_DEGREES: u64 = 60;

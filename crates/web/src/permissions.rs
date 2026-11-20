@@ -789,17 +789,6 @@ pub fn permissions_console(
                     </button>
                     <button
                         type="button"
-                        class="routines__action permissions__fullscreen-btn console-fs-btn"
-                        data-permissions-fullscreen-toggle
-                        aria-pressed="false"
-                        title="Toggle fullscreen permissions"
-                        aria-label="Toggle fullscreen permissions"
-                    >
-                        <span class="console-fs-expand">{inscription("⤢ Expand".to_string())}</span>
-                        <span class="console-fs-restore">{inscription("⤡ Restore".to_string())}</span>
-                    </button>
-                    <button
-                        type="button"
                         class="genesis__close routines__close"
                         data-permissions-close
                         aria-label="Close permissions"
@@ -994,7 +983,6 @@ pub fn permissions_dialog(bootstrap: &ShellBootstrap) -> impl IntoView + use<> {
         <dialog
             class="genesis__dialog routines__dialog permissions__dialog"
             data-permissions-dialog
-            data-permissions-fullscreen="false"
             data-permissions-ui-path=UI_PERMISSIONS_PATH
             aria-label="Permissions console"
         >
