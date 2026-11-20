@@ -98,14 +98,14 @@ impl StreamConfig {
 
 #[cfg(unix)]
 enum DaemonCmd {
-    ClientConnected {
+    Connected {
         id: u64,
         tx: tokio_mpsc::Sender<Vec<u8>>,
     },
-    ClientDisconnected {
+    Disconnected {
         id: u64,
     },
-    ClientMessage {
+    Message {
         id: u64,
         msg: C2SMessage,
     },
@@ -1009,7 +1009,7 @@ impl X11StreamState {
 
     fn handle_cmd(&mut self, cmd: DaemonCmd) {
         match cmd {
-            DaemonCmd::ClientConnected { id, tx } => {
+            DaemonCmd::Connected { id, tx } => {
                 let info = S2CMessage::ServerInfo {
                     width: self.screen_w,
                     height: self.screen_h,
@@ -1028,13 +1028,13 @@ impl X11StreamState {
                 );
                 self.fetch_and_broadcast_cursor(true, Some(id));
             }
-            DaemonCmd::ClientDisconnected { id } => {
+            DaemonCmd::Disconnected { id } => {
                 self.clients.remove(&id);
                 if self.clients.is_empty() {
                     self.release_all_held_keys();
                 }
             }
-            DaemonCmd::ClientMessage { id, msg } => match msg {
+            DaemonCmd::Message { id, msg } => match msg {
                 C2SMessage::ClientHello { width, height } => {
                     if let Some(c) = self.clients.get_mut(&id) {
                         c.hello_received = true;
@@ -1409,7 +1409,7 @@ pub fn run_browser_stream_daemon() -> i32 {
 
             let (out_tx, mut out_rx) = tokio_mpsc::channel::<Vec<u8>>(CLIENT_OUTBOUND_QUEUE_CAP);
             if cmd_tx
-                .send(DaemonCmd::ClientConnected {
+                .send(DaemonCmd::Connected {
                     id: client_id,
                     tx: out_tx,
                 })
@@ -1434,7 +1434,7 @@ pub fn run_browser_stream_daemon() -> i32 {
                 while let Ok(Some(raw)) = read_framed_packet(&mut rd, MAX_C2S_FRAME_BYTES).await {
                     if let Some(msg) = C2SMessage::decode(&raw) {
                         if cmd_tx_c
-                            .send(DaemonCmd::ClientMessage { id: client_id, msg })
+                            .send(DaemonCmd::Message { id: client_id, msg })
                             .is_err()
                         {
                             break;
@@ -1444,7 +1444,7 @@ pub fn run_browser_stream_daemon() -> i32 {
                 }
 
                 write_task.abort();
-                let _ = cmd_tx_c.send(DaemonCmd::ClientDisconnected { id: client_id });
+                let _ = cmd_tx_c.send(DaemonCmd::Disconnected { id: client_id });
                 wake_c.wake();
             });
         }
