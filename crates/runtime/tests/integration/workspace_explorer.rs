@@ -602,6 +602,104 @@ async fn workspace_sort_recent_orders_dirs_and_files_newest_first_with_recursive
 }
 
 #[tokio::test]
+async fn workspace_alpha_sort_avoids_recursive_dir_walk_and_recent_sort_skips_noisy_cache_dirs() {
+    use std::fs::{FileTimes, OpenOptions};
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let app = test_app(temp.path());
+
+    for dir in [
+        "app_dir",
+        "app_dir/src",
+        "repo_dir",
+        "repo_dir/.git",
+        "repo_dir/.git/objects",
+    ] {
+        let (st, _) = request_json(
+            &app,
+            Method::POST,
+            "/api/agents/helios/workspace/mkdir",
+            Some(json!({ "path": dir })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+    }
+
+    for (path, content) in [
+        ("app_dir/src/main.rs", b"fn main() {}" as &[u8]),
+        ("repo_dir/README.md", b"# Repo"),
+        ("repo_dir/.git/objects/pack.idx", b"pack"),
+    ] {
+        let encoded = krewos_web::bootstrap::query_escape(path);
+        let (st, _) = upload_bytes(
+            &app,
+            &format!("/api/agents/helios/workspace/file?path={encoded}"),
+            content,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+    }
+
+    let helios_root = temp.path().join("helios");
+    let set_file_mtime = |rel: &str, secs: u64| {
+        let p = helios_root.join(rel);
+        let t = UNIX_EPOCH + Duration::from_secs(secs);
+        let times = FileTimes::new().set_modified(t);
+        let f = OpenOptions::new().write(true).open(&p).expect("open file");
+        f.set_times(times).expect("set file times");
+    };
+
+    // app_dir has a newer source file (2_000_000_900), while repo_dir only has an even newer
+    // `.git/objects/pack.idx` (2_000_000_999) and an older README.md (2_000_000_200).
+    set_file_mtime("app_dir/src/main.rs", 2_000_000_900);
+    set_file_mtime("repo_dir/README.md", 2_000_000_200);
+    set_file_mtime("repo_dir/.git/objects/pack.idx", 2_000_000_999);
+
+    // 1. Default alpha sort must NOT recursively walk subdirectories to overwrite dir mtime.
+    let (st, alpha_list) =
+        request_json(&app, Method::GET, "/api/agents/helios/workspace", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let alpha_entries = alpha_list["entries"].as_array().unwrap();
+    let alpha_app = alpha_entries
+        .iter()
+        .find(|e| e["name"] == "app_dir")
+        .expect("app_dir entry");
+    assert_ne!(
+        alpha_app["modified_at"].as_str(),
+        Some("2000000900"),
+        "alpha sort must use direct directory mtime instead of walking nested descendants"
+    );
+
+    // 2. Recent sort must bubble `app_dir/src/main.rs` (2_000_000_900) above `repo_dir`
+    // while ignoring noisy `.git/` object timestamps (2_000_000_999).
+    let (st, recent_list) = request_json(
+        &app,
+        Method::GET,
+        "/api/agents/helios/workspace?sort=recent",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let recent_entries = recent_list["entries"].as_array().unwrap();
+    let recent_names: Vec<&str> = recent_entries
+        .iter()
+        .map(|e| e["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(recent_names, vec!["app_dir", "repo_dir"]);
+    assert_eq!(
+        recent_entries[0]["modified_at"].as_str(),
+        Some("2000000900"),
+        "app_dir must bubble its nested source file mtime under sort=recent"
+    );
+    assert_ne!(
+        recent_entries[1]["modified_at"].as_str(),
+        Some("2000000999"),
+        "repo_dir must skip noisy .git internals under sort=recent"
+    );
+}
+
+#[tokio::test]
 async fn rejects_unknown_agent_path_traversal_root_deletion_and_conflicts() {
     let temp = tempfile::tempdir().expect("tempdir");
     let app = test_app(temp.path());

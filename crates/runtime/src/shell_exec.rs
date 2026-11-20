@@ -853,6 +853,14 @@ pub fn ensure_workspace_target_dir_sync(
                             target.display()
                         )));
                     }
+                    // Fast path: already provisioned with exact owner `uid:gid` and mode `2770`.
+                    if meta.file_type().is_dir()
+                        && meta.uid() == uid.get()
+                        && meta.gid() == gid.get()
+                        && (meta.mode() & 0o7777) == 0o2770
+                    {
+                        return Ok(());
+                    }
                     if meta.file_type().is_dir()
                         && nix::unistd::geteuid().is_root()
                         && meta.uid() != uid.get()

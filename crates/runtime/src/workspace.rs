@@ -65,9 +65,33 @@ const SCRIPT_ENSURE_AND_LIST: &str = concat!(
     "chmod 2770 -- \"$1\" 2>/dev/null || true; ",
     "if [ -e \"$2\" ] && [ ! -L \"$2\" ] && [ -d \"$2\" ]; then ",
     "chmod u+rwX,g+rwX,o-rwx -- \"$2\" 2>/dev/null || true; ",
-    "find \"$2\" -maxdepth 32 -mindepth 1 -not -type l -perm /0077 -exec chmod u+rX,g+rX,o-rwx -- {} + 2>/dev/null || true; ",
+    "find \"$2\" -maxdepth 1 -mindepth 1 -not -type l ",
+    "\\( -perm /0007 -o \\( -type d -perm /0077 ! -perm -0550 \\) ",
+    "-o \\( -type f -perm /0077 ! -perm -0440 \\) \\) ",
+    "-exec chmod u+rX,g+rX,o-rwx -- {} + 2>/dev/null || true; ",
     "fi"
 );
+
+#[cfg(unix)]
+const SCRIPT_LIST_DIR: &str = concat!(
+    "set -f; ",
+    "root=\"$1\"; shift; ",
+    "if [ -L \"$root\" ]; then exit 3; fi; ",
+    "if [ ! -e \"$root\" ]; then exit 4; fi; ",
+    "if [ ! -d \"$root\" ]; then exit 3; fi; ",
+    "cur=\"$root\"; ",
+    "while [ \"$#\" -gt 0 ]; do ",
+    "cur=\"$cur/$1\"; ",
+    "if [ -L \"$cur\" ]; then exit 3; fi; ",
+    "if [ ! -e \"$cur\" ]; then exit 4; fi; ",
+    "if [ ! -d \"$cur\" ]; then exit 3; fi; ",
+    "shift; ",
+    "done; ",
+    "exec find \"$cur\" -maxdepth 1 -mindepth 1 -printf '%y\\t%s\\t%T@\\t%f\\0'"
+);
+
+#[cfg(unix)]
+const WORKSPACE_SANDBOX_LIST_MAX_BYTES: usize = 4 * 1024 * 1024;
 
 const SCRIPT_PREPARE_FILE_READ: &str = concat!(
     "[ ! -L \"$1\" ] && [ -d \"$1\" ] && ",
@@ -538,36 +562,84 @@ pub(crate) fn verify_workspace_and_agent_root(
     Ok(agent_root)
 }
 
-/// Verify every ancestor component in `segments` is a regular directory (never a symlink).
-pub(crate) fn verify_dir_chain(
+enum FsAccessAttemptError {
+    PermissionDenied,
+    Op(WorkspaceOpError),
+}
+
+/// Verify every ancestor component in `segments` is a regular directory (never a symlink),
+/// distinguishing `PermissionDenied` so Unix sandboxed callers can fall back to `<agent_uid>`.
+fn verify_dir_chain_checked(
     agent_root: &Path,
     segments: &[String],
-) -> Result<(), WorkspaceOpError> {
+) -> Result<(), FsAccessAttemptError> {
     let mut cur = agent_root.to_path_buf();
     for seg in segments {
         cur.push(seg);
-        let meta = fs::symlink_metadata(&cur).map_err(|err| {
-            if err.kind() == std::io::ErrorKind::NotFound {
-                WorkspaceOpError::NotFound(format!("directory not found: {seg}"))
-            } else {
-                WorkspaceOpError::Io(err.to_string())
-            }
+        let meta = fs::symlink_metadata(&cur).map_err(|err| match err.kind() {
+            std::io::ErrorKind::NotFound => FsAccessAttemptError::Op(WorkspaceOpError::NotFound(
+                format!("directory not found: {seg}"),
+            )),
+            std::io::ErrorKind::PermissionDenied => FsAccessAttemptError::PermissionDenied,
+            _ => FsAccessAttemptError::Op(WorkspaceOpError::Io(err.to_string())),
         })?;
         if meta.file_type().is_symlink() {
-            return Err(WorkspaceOpError::InvalidPath(
+            return Err(FsAccessAttemptError::Op(WorkspaceOpError::InvalidPath(
                 "symbolic links cannot be traversed in workspace paths".to_string(),
-            ));
+            )));
         }
         if !meta.file_type().is_dir() {
-            return Err(WorkspaceOpError::InvalidPath(format!(
-                "path component '{seg}' is not a directory"
+            return Err(FsAccessAttemptError::Op(WorkspaceOpError::InvalidPath(
+                format!("path component '{seg}' is not a directory"),
             )));
         }
     }
     Ok(())
 }
 
-const WORKSPACE_RECURSIVE_MTIME_MAX_VISITED: usize = 4096;
+/// Verify every ancestor component in `segments` is a regular directory (never a symlink).
+pub(crate) fn verify_dir_chain(
+    agent_root: &Path,
+    segments: &[String],
+) -> Result<(), WorkspaceOpError> {
+    verify_dir_chain_checked(agent_root, segments).map_err(|err| match err {
+        FsAccessAttemptError::PermissionDenied => {
+            WorkspaceOpError::Io("permission denied".to_string())
+        }
+        FsAccessAttemptError::Op(op) => op,
+    })
+}
+
+const WORKSPACE_RECURSIVE_MTIME_PER_DIR_MAX_VISITED: usize = 1024;
+const WORKSPACE_RECURSIVE_MTIME_TOTAL_MAX_VISITED: usize = 4096;
+
+/// Heavy VCS, dependency, and cache directories skipped during recursive `Sort: Recent` walks.
+/// Their own directory mtime is still recorded, so recent activity is preserved without
+/// stalling on tens of thousands of internal cache/object files.
+const WORKSPACE_MTIME_SKIP_DIRS: &[&str] = &[
+    ".git",
+    "node_modules",
+    "target",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".cargo",
+    ".cache",
+    ".playwright-mcp",
+];
+
+fn is_safe_workspace_entry_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name
+            .chars()
+            .any(|c| c == '/' || c == '\\' || c.is_control())
+}
+
+fn is_noisy_mtime_dir_name(name: &str) -> bool {
+    WORKSPACE_MTIME_SKIP_DIRS.contains(&name)
+}
 
 fn metadata_modified_duration(meta: &fs::Metadata) -> Option<Duration> {
     meta.modified()
@@ -579,43 +651,49 @@ pub(crate) fn modified_unix_seconds_str(meta: &fs::Metadata) -> Option<String> {
     metadata_modified_duration(meta).map(|d| d.as_secs().to_string())
 }
 
-/// Compute the most recent modification timestamp for an entry.
-/// For regular directories, walks non-symlink descendants up to `max_remaining_depth`
-/// (bounded by [`WORKSPACE_RECURSIVE_MTIME_MAX_VISITED`]) so activity in nested subfolders
-/// bubbles the parent folder's recency timestamp to the top.
+/// Compute the most recent modification timestamp for an entry under `Sort: Recent`.
+/// For regular non-noisy directories, walks non-symlink descendants breadth-first up to
+/// `max_remaining_depth` (bounded by per-directory and total-listing visit budgets) so
+/// activity in nested subfolders bubbles the parent folder's recency timestamp to the top.
 fn entry_effective_modified_duration(
     entry_path: &Path,
+    entry_name: &str,
     meta: &fs::Metadata,
     max_remaining_depth: usize,
+    total_remaining_budget: &mut usize,
 ) -> Option<Duration> {
     let mut latest = metadata_modified_duration(meta);
     let ft = meta.file_type();
-    if ft.is_symlink() || !ft.is_dir() || max_remaining_depth == 0 {
+    if ft.is_symlink()
+        || !ft.is_dir()
+        || max_remaining_depth == 0
+        || *total_remaining_budget == 0
+        || is_noisy_mtime_dir_name(entry_name)
+    {
         return latest;
     }
 
-    let mut stack: Vec<(PathBuf, usize)> = vec![(entry_path.to_path_buf(), 1)];
-    let mut visited = 0usize;
-    while let Some((dir_path, depth)) = stack.pop() {
+    let mut queue: std::collections::VecDeque<(PathBuf, usize)> =
+        std::collections::VecDeque::from([(entry_path.to_path_buf(), 1)]);
+    let mut dir_visited = 0usize;
+    while let Some((dir_path, depth)) = queue.pop_front() {
         let Ok(read_dir) = fs::read_dir(&dir_path) else {
             continue;
         };
         for item in read_dir.flatten() {
-            visited += 1;
-            if visited > WORKSPACE_RECURSIVE_MTIME_MAX_VISITED {
+            if dir_visited >= WORKSPACE_RECURSIVE_MTIME_PER_DIR_MAX_VISITED
+                || *total_remaining_budget == 0
+            {
                 return latest;
             }
+            dir_visited += 1;
+            *total_remaining_budget -= 1;
+
             let file_name = item.file_name();
             let Some(name_str) = file_name.to_str() else {
                 continue;
             };
-            if name_str.is_empty()
-                || name_str == "."
-                || name_str == ".."
-                || name_str
-                    .chars()
-                    .any(|c| c == '/' || c == '\\' || c.is_control())
-            {
+            if !is_safe_workspace_entry_name(name_str) {
                 continue;
             }
             let child_path = item.path();
@@ -629,12 +707,312 @@ fn entry_effective_modified_duration(
             if let Some(child_dur) = metadata_modified_duration(&child_meta) {
                 latest = Some(latest.map_or(child_dur, |cur| cur.max(child_dur)));
             }
-            if child_ft.is_dir() && depth < max_remaining_depth {
-                stack.push((child_path, depth + 1));
+            if child_ft.is_dir()
+                && depth < max_remaining_depth
+                && !is_noisy_mtime_dir_name(name_str)
+            {
+                queue.push_back((child_path, depth + 1));
             }
         }
     }
     latest
+}
+
+#[derive(Debug, Clone)]
+struct RawWorkspaceEntry {
+    name: String,
+    path: String,
+    kind: &'static str,
+    size: u64,
+    modified_dur: Option<Duration>,
+    hidden: bool,
+}
+
+#[cfg(any(unix, test))]
+fn parse_find_epoch_duration(raw: &str) -> Option<Duration> {
+    let trimmed = raw.trim();
+    let mut parts = trimmed.splitn(2, '.');
+    let secs: u64 = parts.next()?.parse().ok()?;
+    let nanos: u32 = match parts.next() {
+        Some(frac) if !frac.is_empty() => {
+            let mut digits = [b'0'; 9];
+            for (dst, src) in digits.iter_mut().zip(frac.bytes()) {
+                if src.is_ascii_digit() {
+                    *dst = src;
+                } else {
+                    break;
+                }
+            }
+            std::str::from_utf8(&digits)
+                .ok()
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(0)
+        }
+        _ => 0,
+    };
+    Some(Duration::new(secs, nanos))
+}
+
+#[cfg(any(unix, test))]
+fn parse_sandbox_list_dir_output(raw: &[u8], rel: &WorkspaceRelPath) -> Vec<RawWorkspaceEntry> {
+    let mut entries = Vec::new();
+    for record in raw.split(|&b| b == 0) {
+        if record.is_empty() {
+            continue;
+        }
+        let Ok(line) = std::str::from_utf8(record) else {
+            continue;
+        };
+        let mut fields = line.splitn(4, '\t');
+        let (Some(kind_code), Some(size_str), Some(mtime_str), Some(name_str)) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        if !is_safe_workspace_entry_name(name_str) {
+            continue;
+        }
+        let (kind, size) = match kind_code {
+            "l" => ("symlink", 0),
+            "d" => ("dir", 0),
+            "f" => ("file", size_str.parse::<u64>().unwrap_or(0)),
+            _ => continue,
+        };
+        let rel_entry_path = if rel.is_root() {
+            name_str.to_string()
+        } else {
+            format!("{}/{name_str}", rel.as_str())
+        };
+        entries.push(RawWorkspaceEntry {
+            name: name_str.to_string(),
+            path: rel_entry_path,
+            kind,
+            size,
+            modified_dur: parse_find_epoch_duration(mtime_str),
+            hidden: name_str.starts_with('.'),
+        });
+    }
+    entries
+}
+
+#[cfg(unix)]
+async fn run_workspace_sandbox_list_dir(
+    agent_root: &Path,
+    rel: &WorkspaceRelPath,
+    uid: crate::shell_exec::SandboxUid,
+) -> Result<Vec<RawWorkspaceEntry>, WorkspaceOpError> {
+    use std::process::Stdio;
+    use tokio::io::AsyncReadExt;
+
+    let mut args = Vec::with_capacity(4 + rel.segments().len());
+    args.push("-c".to_string());
+    args.push(SCRIPT_LIST_DIR.to_string());
+    args.push(WORKSPACE_OP_ARGV0.to_string());
+    args.push(agent_root.to_string_lossy().into_owned());
+    for seg in rel.segments() {
+        args.push(seg.clone());
+    }
+
+    let mut command = tokio::process::Command::new(BASH_PROGRAM);
+    command
+        .args(&args)
+        .env_clear()
+        .env("PATH", WORKSPACE_OP_PATH)
+        .current_dir("/")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .process_group(0)
+        // Run strictly as <agent_uid>:<agent_uid> (read-only fallback for `0700` dirs without chmod).
+        .gid(uid.get())
+        .uid(uid.get());
+
+    let mut child = command
+        .spawn()
+        .map_err(|err| WorkspaceOpError::Io(err.to_string()))?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+
+    let io_fut = async {
+        let mut raw_out = Vec::new();
+        let mut raw_err = Vec::new();
+        let out_fut = async {
+            if let Some(out) = stdout {
+                out.take(WORKSPACE_SANDBOX_LIST_MAX_BYTES as u64)
+                    .read_to_end(&mut raw_out)
+                    .await
+            } else {
+                Ok(0)
+            }
+        };
+        let err_fut = async {
+            if let Some(err) = stderr {
+                err.take(4096).read_to_end(&mut raw_err).await
+            } else {
+                Ok(0)
+            }
+        };
+        let (out_res, err_res, wait_res) = tokio::join!(out_fut, err_fut, child.wait());
+        out_res.map_err(|err| WorkspaceOpError::Io(err.to_string()))?;
+        let _ = err_res;
+        let status = wait_res.map_err(|err| WorkspaceOpError::Io(err.to_string()))?;
+        Ok::<(std::process::ExitStatus, Vec<u8>, Vec<u8>), WorkspaceOpError>((
+            status, raw_out, raw_err,
+        ))
+    };
+
+    let (status, raw_out, raw_err) = tokio::time::timeout(WORKSPACE_SANDBOX_OP_TIMEOUT, io_fut)
+        .await
+        .map_err(|_| WorkspaceOpError::Io("workspace sandbox operation timed out".to_string()))??;
+
+    if status.success() {
+        return Ok(parse_sandbox_list_dir_output(&raw_out, rel));
+    }
+
+    match status.code() {
+        Some(3) => Err(WorkspaceOpError::InvalidPath(
+            "target is not a directory".to_string(),
+        )),
+        Some(4) => Err(WorkspaceOpError::NotFound(
+            "directory not found".to_string(),
+        )),
+        _ => {
+            let stderr_text = String::from_utf8_lossy(&raw_err);
+            let detail = stderr_text.trim();
+            Err(WorkspaceOpError::Io(if detail.is_empty() {
+                format!("workspace directory list exited with {status}")
+            } else {
+                format!("workspace directory list failed: {detail}")
+            }))
+        }
+    }
+}
+
+fn list_workspace_dir_in_process(
+    agent_root: &Path,
+    rel: &WorkspaceRelPath,
+    sort_order: krewos_web::workspace::WorkspaceSortOrder,
+) -> Result<Vec<RawWorkspaceEntry>, FsAccessAttemptError> {
+    verify_dir_chain_checked(agent_root, rel.segments())?;
+    let target_dir = rel.resolve_under(agent_root);
+    let read_dir = fs::read_dir(&target_dir).map_err(|err| match err.kind() {
+        std::io::ErrorKind::NotFound => FsAccessAttemptError::Op(WorkspaceOpError::NotFound(
+            "directory not found".to_string(),
+        )),
+        std::io::ErrorKind::PermissionDenied => FsAccessAttemptError::PermissionDenied,
+        _ => FsAccessAttemptError::Op(WorkspaceOpError::Io(err.to_string())),
+    })?;
+
+    let max_remaining_depth = WORKSPACE_MAX_DEPTH.saturating_sub(rel.segments().len() + 1);
+    let mut recursive_budget = WORKSPACE_RECURSIVE_MTIME_TOTAL_MAX_VISITED;
+    let mut entries = Vec::new();
+    for item in read_dir.flatten() {
+        let file_name = item.file_name();
+        let Some(name_str) = file_name.to_str() else {
+            continue;
+        };
+        if !is_safe_workspace_entry_name(name_str) {
+            continue;
+        }
+        let entry_path = item.path();
+        let Ok(meta) = fs::symlink_metadata(&entry_path) else {
+            continue;
+        };
+        let ft = meta.file_type();
+        let (kind, size) = if ft.is_symlink() {
+            ("symlink", 0)
+        } else if ft.is_dir() {
+            ("dir", 0)
+        } else if ft.is_file() {
+            ("file", meta.len())
+        } else {
+            continue;
+        };
+        let rel_entry_path = if rel.is_root() {
+            name_str.to_string()
+        } else {
+            format!("{}/{name_str}", rel.as_str())
+        };
+        let modified_dur = match sort_order {
+            krewos_web::workspace::WorkspaceSortOrder::Alpha => metadata_modified_duration(&meta),
+            krewos_web::workspace::WorkspaceSortOrder::Recent => entry_effective_modified_duration(
+                &entry_path,
+                name_str,
+                &meta,
+                max_remaining_depth,
+                &mut recursive_budget,
+            ),
+        };
+        entries.push(RawWorkspaceEntry {
+            name: name_str.to_string(),
+            path: rel_entry_path,
+            kind,
+            size,
+            modified_dur,
+            hidden: name_str.starts_with('.'),
+        });
+    }
+    Ok(entries)
+}
+
+async fn list_workspace_directory(
+    identity: SandboxIdentity,
+    agent_root: PathBuf,
+    rel: WorkspaceRelPath,
+    sort_order: krewos_web::workspace::WorkspaceSortOrder,
+) -> Result<Vec<RawWorkspaceEntry>, WorkspaceOpError> {
+    let root_for_list = agent_root.clone();
+    let rel_for_list = rel.clone();
+    let attempt = tokio::task::spawn_blocking(move || {
+        match identity {
+            SandboxIdentity::SwitchTo { .. } => {
+                crate::shell_exec::ensure_workspace_target_dir_sync(&root_for_list, identity)
+                    .map_err(|err| {
+                        FsAccessAttemptError::Op(WorkspaceOpError::Io(err.to_string()))
+                    })?;
+            }
+            SandboxIdentity::Inherit => {
+                fs::create_dir_all(&root_for_list).map_err(|err| {
+                    FsAccessAttemptError::Op(WorkspaceOpError::Io(err.to_string()))
+                })?;
+            }
+        }
+        list_workspace_dir_in_process(&root_for_list, &rel_for_list, sort_order)
+    })
+    .await
+    .map_err(|err| WorkspaceOpError::Io(err.to_string()))?;
+
+    let mut entries = match attempt {
+        Ok(list) => list,
+        #[cfg(unix)]
+        Err(FsAccessAttemptError::PermissionDenied) => match identity {
+            SandboxIdentity::SwitchTo { uid, .. } => {
+                run_workspace_sandbox_list_dir(&agent_root, &rel, uid).await?
+            }
+            SandboxIdentity::Inherit => {
+                return Err(WorkspaceOpError::Io("permission denied".to_string()));
+            }
+        },
+        #[cfg(not(unix))]
+        Err(FsAccessAttemptError::PermissionDenied) => {
+            return Err(WorkspaceOpError::Io("permission denied".to_string()));
+        }
+        Err(FsAccessAttemptError::Op(err)) => return Err(err),
+    };
+
+    entries.sort_by(|a, b| {
+        compare_workspace_entries(
+            sort_order,
+            a.kind == "dir",
+            &a.name,
+            a.modified_dur,
+            b.kind == "dir",
+            &b.name,
+            b.modified_dur,
+        )
+    });
+    Ok(entries)
 }
 
 fn compare_workspace_entries(
@@ -706,114 +1084,33 @@ pub async fn get_workspace(
         Ok(r) => r,
         Err(err) => return err.into_response(),
     };
-    let target_dir = rel.resolve_under(&agent_root);
-
-    if matches!(identity, SandboxIdentity::SwitchTo { .. }) {
-        let spec = WorkspaceSandboxSpec::build(
-            identity,
-            WorkspaceSandboxOp::EnsureAndList {
-                agent_root: &agent_root,
-                target_dir: &target_dir,
-            },
-        );
-        if let Err(err) = run_workspace_sandbox_spec(&spec, None).await {
-            return err.into_response();
-        }
-    }
 
     let agent_id_str = workdir.as_str().to_string();
-    let res =
-        tokio::task::spawn_blocking(move || -> Result<WorkspaceListResponse, WorkspaceOpError> {
-            if matches!(identity, SandboxIdentity::Inherit) {
-                fs::create_dir_all(&agent_root)
-                    .map_err(|err| WorkspaceOpError::Io(err.to_string()))?;
-            }
-            verify_dir_chain(&agent_root, rel.segments())?;
-
-            let read_dir = fs::read_dir(&target_dir).map_err(|err| {
-                if err.kind() == std::io::ErrorKind::NotFound {
-                    WorkspaceOpError::NotFound("directory not found".to_string())
-                } else {
-                    WorkspaceOpError::Io(err.to_string())
-                }
-            })?;
-
-            let max_remaining_depth = WORKSPACE_MAX_DEPTH.saturating_sub(rel.segments().len() + 1);
-            let mut sortable: Vec<(Option<Duration>, WorkspaceEntryJson)> = Vec::new();
-            for item in read_dir.flatten() {
-                let file_name = item.file_name();
-                let Some(name_str) = file_name.to_str() else {
-                    continue;
-                };
-                if name_str.is_empty()
-                    || name_str == "."
-                    || name_str == ".."
-                    || name_str
-                        .chars()
-                        .any(|c| c == '/' || c == '\\' || c.is_control())
-                {
-                    continue;
-                }
-                let entry_path = item.path();
-                let Ok(meta) = fs::symlink_metadata(&entry_path) else {
-                    continue;
-                };
-                let ft = meta.file_type();
-                let (kind, size) = if ft.is_symlink() {
-                    ("symlink", 0)
-                } else if ft.is_dir() {
-                    ("dir", 0)
-                } else if ft.is_file() {
-                    ("file", meta.len())
-                } else {
-                    continue;
-                };
-                let rel_entry_path = if rel.is_root() {
-                    name_str.to_string()
-                } else {
-                    format!("{}/{name_str}", rel.as_str())
-                };
-                let modified_dur =
-                    entry_effective_modified_duration(&entry_path, &meta, max_remaining_depth);
-                sortable.push((
-                    modified_dur,
-                    WorkspaceEntryJson {
-                        name: name_str.to_string(),
-                        path: rel_entry_path,
-                        kind,
-                        size,
-                        modified_at: modified_dur.map(|d| d.as_secs().to_string()),
-                        hidden: name_str.starts_with('.'),
-                    },
-                ));
-            }
-
-            sortable.sort_by(|(a_dur, a), (b_dur, b)| {
-                compare_workspace_entries(
-                    sort_order,
-                    a.kind == "dir",
-                    &a.name,
-                    *a_dur,
-                    b.kind == "dir",
-                    &b.name,
-                    *b_dur,
-                )
-            });
-            let entries = sortable.into_iter().map(|(_, entry)| entry).collect();
-
-            Ok(WorkspaceListResponse {
-                agent_id: agent_id_str,
-                path: rel.as_str().to_string(),
-                parent_path: rel.parent_path_string(),
-                entries,
-            })
-        })
-        .await;
-
-    match res {
-        Ok(Ok(payload)) => (StatusCode::OK, Json(payload)).into_response(),
-        Ok(Err(err)) => err.into_response(),
-        Err(err) => WorkspaceOpError::Io(err.to_string()).into_response(),
+    match list_workspace_directory(identity, agent_root, rel.clone(), sort_order).await {
+        Ok(raw_entries) => {
+            let entries = raw_entries
+                .into_iter()
+                .map(|entry| WorkspaceEntryJson {
+                    name: entry.name,
+                    path: entry.path,
+                    kind: entry.kind,
+                    size: entry.size,
+                    modified_at: entry.modified_dur.map(|d| d.as_secs().to_string()),
+                    hidden: entry.hidden,
+                })
+                .collect();
+            (
+                StatusCode::OK,
+                Json(WorkspaceListResponse {
+                    agent_id: agent_id_str,
+                    path: rel.as_str().to_string(),
+                    parent_path: rel.parent_path_string(),
+                    entries,
+                }),
+            )
+                .into_response()
+        }
+        Err(err) => err.into_response(),
     }
 }
 
@@ -897,20 +1194,20 @@ impl std::fmt::Debug for WorkspaceReadResult {
     }
 }
 
-pub(crate) fn open_workspace_regular_file(
+fn open_workspace_regular_file_checked(
     path: &Path,
-) -> Result<(fs::File, fs::Metadata), WorkspaceOpError> {
-    let sym_meta = fs::symlink_metadata(path).map_err(|err| {
-        if err.kind() == std::io::ErrorKind::NotFound {
-            WorkspaceOpError::NotFound("file not found".to_string())
-        } else {
-            WorkspaceOpError::Io(err.to_string())
+) -> Result<(fs::File, fs::Metadata), FsAccessAttemptError> {
+    let sym_meta = fs::symlink_metadata(path).map_err(|err| match err.kind() {
+        std::io::ErrorKind::NotFound => {
+            FsAccessAttemptError::Op(WorkspaceOpError::NotFound("file not found".to_string()))
         }
+        std::io::ErrorKind::PermissionDenied => FsAccessAttemptError::PermissionDenied,
+        _ => FsAccessAttemptError::Op(WorkspaceOpError::Io(err.to_string())),
     })?;
     if sym_meta.file_type().is_symlink() || !sym_meta.file_type().is_file() {
-        return Err(WorkspaceOpError::InvalidPath(
+        return Err(FsAccessAttemptError::Op(WorkspaceOpError::InvalidPath(
             "target is not a regular file".to_string(),
-        ));
+        )));
     }
 
     let mut opts = fs::OpenOptions::new();
@@ -924,39 +1221,54 @@ pub(crate) fn open_workspace_regular_file(
     let file = opts.open(path).map_err(|err| {
         #[cfg(unix)]
         if err.raw_os_error() == Some(nix::libc::ELOOP) {
-            return WorkspaceOpError::InvalidPath("target is not a regular file".to_string());
+            return FsAccessAttemptError::Op(WorkspaceOpError::InvalidPath(
+                "target is not a regular file".to_string(),
+            ));
         }
-        if err.kind() == std::io::ErrorKind::NotFound {
-            WorkspaceOpError::NotFound("file not found".to_string())
-        } else {
-            WorkspaceOpError::Io(err.to_string())
+        match err.kind() {
+            std::io::ErrorKind::NotFound => {
+                FsAccessAttemptError::Op(WorkspaceOpError::NotFound("file not found".to_string()))
+            }
+            std::io::ErrorKind::PermissionDenied => FsAccessAttemptError::PermissionDenied,
+            _ => FsAccessAttemptError::Op(WorkspaceOpError::Io(err.to_string())),
         }
     })?;
     let meta = file
         .metadata()
-        .map_err(|err| WorkspaceOpError::Io(err.to_string()))?;
+        .map_err(|err| FsAccessAttemptError::Op(WorkspaceOpError::Io(err.to_string())))?;
     if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-        return Err(WorkspaceOpError::InvalidPath(
+        return Err(FsAccessAttemptError::Op(WorkspaceOpError::InvalidPath(
             "target is not a regular file".to_string(),
-        ));
+        )));
     }
     Ok((file, meta))
 }
 
-fn read_workspace_file_inherit(
+pub(crate) fn open_workspace_regular_file(
+    path: &Path,
+) -> Result<(fs::File, fs::Metadata), WorkspaceOpError> {
+    open_workspace_regular_file_checked(path).map_err(|err| match err {
+        FsAccessAttemptError::PermissionDenied => {
+            WorkspaceOpError::Io("permission denied".to_string())
+        }
+        FsAccessAttemptError::Op(op) => op,
+    })
+}
+
+fn read_workspace_file_in_process(
     agent_root: &Path,
     rel: &WorkspaceRelPath,
     max_bytes: usize,
     enforce_max_size: bool,
-) -> Result<WorkspaceReadResult, WorkspaceOpError> {
+) -> Result<WorkspaceReadResult, FsAccessAttemptError> {
     let parent_segs = &rel.segments()[..rel.segments().len() - 1];
-    verify_dir_chain(agent_root, parent_segs)?;
+    verify_dir_chain_checked(agent_root, parent_segs)?;
     let target_file = rel.resolve_under(agent_root);
-    let (file, meta) = open_workspace_regular_file(&target_file)?;
+    let (file, meta) = open_workspace_regular_file_checked(&target_file)?;
     let mut total_size = meta.len();
     if enforce_max_size && total_size > max_bytes as u64 {
-        return Err(WorkspaceOpError::TooLarge(format!(
-            "file exceeds the {max_bytes} byte download limit"
+        return Err(FsAccessAttemptError::Op(WorkspaceOpError::TooLarge(
+            format!("file exceeds the {max_bytes} byte download limit"),
         )));
     }
     let initial_cap = usize::try_from(total_size.min(max_bytes as u64))
@@ -965,11 +1277,11 @@ fn read_workspace_file_inherit(
     let mut buf = Vec::with_capacity(initial_cap);
     file.take((max_bytes + 1) as u64)
         .read_to_end(&mut buf)
-        .map_err(|err| WorkspaceOpError::Io(err.to_string()))?;
+        .map_err(|err| FsAccessAttemptError::Op(WorkspaceOpError::Io(err.to_string())))?;
     if buf.len() > max_bytes {
         if enforce_max_size {
-            return Err(WorkspaceOpError::TooLarge(format!(
-                "file exceeds the {max_bytes} byte download limit"
+            return Err(FsAccessAttemptError::Op(WorkspaceOpError::TooLarge(
+                format!("file exceeds the {max_bytes} byte download limit"),
             )));
         }
         buf.truncate(max_bytes);
@@ -980,6 +1292,22 @@ fn read_workspace_file_inherit(
         bytes: buf,
         total_size,
         modified_at,
+    })
+}
+
+fn read_workspace_file_inherit(
+    agent_root: &Path,
+    rel: &WorkspaceRelPath,
+    max_bytes: usize,
+    enforce_max_size: bool,
+) -> Result<WorkspaceReadResult, WorkspaceOpError> {
+    read_workspace_file_in_process(agent_root, rel, max_bytes, enforce_max_size).map_err(|err| {
+        match err {
+            FsAccessAttemptError::PermissionDenied => {
+                WorkspaceOpError::Io("permission denied".to_string())
+            }
+            FsAccessAttemptError::Op(op) => op,
+        }
     })
 }
 
@@ -1127,16 +1455,27 @@ pub(crate) async fn read_workspace_file_bounded(
         #[cfg(unix)]
         SandboxIdentity::SwitchTo { uid, gid } => {
             if gid.get() != uid.get() {
-                let root_for_provision = agent_root.clone();
-                tokio::task::spawn_blocking(move || {
-                    crate::shell_exec::ensure_workspace_target_dir_sync(
-                        &root_for_provision,
-                        identity,
+                let root_for_fast = agent_root.clone();
+                let rel_for_fast = rel.clone();
+                let fast_attempt = tokio::task::spawn_blocking(move || {
+                    crate::shell_exec::ensure_workspace_target_dir_sync(&root_for_fast, identity)
+                        .map_err(|err| {
+                        FsAccessAttemptError::Op(WorkspaceOpError::Io(err.to_string()))
+                    })?;
+                    read_workspace_file_in_process(
+                        &root_for_fast,
+                        &rel_for_fast,
+                        max_bytes,
+                        enforce_max_size,
                     )
                 })
                 .await
-                .map_err(|err| WorkspaceOpError::Io(err.to_string()))?
                 .map_err(|err| WorkspaceOpError::Io(err.to_string()))?;
+                match fast_attempt {
+                    Ok(result) => return Ok(result),
+                    Err(FsAccessAttemptError::PermissionDenied) => {}
+                    Err(FsAccessAttemptError::Op(err)) => return Err(err),
+                }
             }
             run_workspace_sandbox_read_file(&agent_root, &rel, max_bytes, enforce_max_size, uid)
                 .await
@@ -1743,20 +2082,8 @@ pub async fn load_workspace_console_model(
     let Ok(agent_root) = verify_workspace_and_agent_root(&workspace_root, &workdir) else {
         return base;
     };
-    let target_dir = dir_rel.resolve_under(&agent_root);
     let agent_uid = state.agent_sandbox_uid(workdir.as_str()).await;
     let identity = state.workspace_sandbox_identity_for_agent_uid(agent_uid);
-
-    if matches!(identity, SandboxIdentity::SwitchTo { .. }) {
-        let spec = WorkspaceSandboxSpec::build(
-            identity,
-            WorkspaceSandboxOp::EnsureAndList {
-                agent_root: &agent_root,
-                target_dir: &target_dir,
-            },
-        );
-        let _ = run_workspace_sandbox_spec(&spec, None).await;
-    }
 
     let agent_id_str = workdir.as_str().to_string();
     let mut prebuilt_selected_file = None;
@@ -1830,111 +2157,52 @@ pub async fn load_workspace_console_model(
         }
     }
 
-    let built = tokio::task::spawn_blocking(move || -> WorkspaceConsoleModel {
-        if matches!(identity, SandboxIdentity::Inherit) {
-            let _ = fs::create_dir_all(&agent_root);
-        }
-
-        let effective_dir = if verify_dir_chain(&agent_root, dir_rel.segments()).is_ok() {
-            dir_rel
-        } else {
-            WorkspaceRelPath {
-                normalized: String::new(),
-                segments: Vec::new(),
+    let (effective_dir, raw_entries) =
+        match list_workspace_directory(identity, agent_root.clone(), dir_rel.clone(), sort_order)
+            .await
+        {
+            Ok(list) => (dir_rel, list),
+            Err(_) if !dir_rel.is_root() => {
+                let root_rel = WorkspaceRelPath {
+                    normalized: String::new(),
+                    segments: Vec::new(),
+                };
+                let list =
+                    list_workspace_directory(identity, agent_root, root_rel.clone(), sort_order)
+                        .await
+                        .unwrap_or_default();
+                (root_rel, list)
             }
+            Err(_) => (dir_rel, Vec::new()),
         };
-        let list_dir = effective_dir.resolve_under(&agent_root);
-        let max_remaining_depth =
-            WORKSPACE_MAX_DEPTH.saturating_sub(effective_dir.segments().len() + 1);
-        let mut sortable: Vec<(Option<Duration>, WorkspaceEntryView)> = Vec::new();
-        if let Ok(read_dir) = fs::read_dir(&list_dir) {
-            for item in read_dir.flatten() {
-                let file_name = item.file_name();
-                let Some(name_str) = file_name.to_str() else {
-                    continue;
-                };
-                if name_str.is_empty()
-                    || name_str == "."
-                    || name_str == ".."
-                    || name_str
-                        .chars()
-                        .any(|c| c == '/' || c == '\\' || c.is_control())
-                {
-                    continue;
-                }
-                let entry_path = item.path();
-                let Ok(meta) = fs::symlink_metadata(&entry_path) else {
-                    continue;
-                };
-                let ft = meta.file_type();
-                let (kind, size) = if ft.is_symlink() {
-                    ("symlink", 0)
-                } else if ft.is_dir() {
-                    ("dir", 0)
-                } else if ft.is_file() {
-                    ("file", meta.len())
-                } else {
-                    continue;
-                };
-                let rel_entry_path = if effective_dir.is_root() {
-                    name_str.to_string()
-                } else {
-                    format!("{}/{name_str}", effective_dir.as_str())
-                };
-                let modified_dur =
-                    entry_effective_modified_duration(&entry_path, &meta, max_remaining_depth);
-                let modified_label = modified_dur
-                    .map(|d| format_workspace_timestamp(&d.as_secs().to_string()))
-                    .unwrap_or_default();
-                sortable.push((
-                    modified_dur,
-                    WorkspaceEntryView {
-                        name: name_str.to_string(),
-                        path: rel_entry_path,
-                        kind: kind.to_string(),
-                        size_label: format_workspace_bytes(size),
-                        modified_label,
-                        hidden: name_str.starts_with('.'),
-                    },
-                ));
+
+    let entries: Vec<WorkspaceEntryView> = raw_entries
+        .into_iter()
+        .map(|entry| {
+            let modified_label = entry
+                .modified_dur
+                .map(|d| format_workspace_timestamp(&d.as_secs().to_string()))
+                .unwrap_or_default();
+            WorkspaceEntryView {
+                name: entry.name,
+                path: entry.path,
+                kind: entry.kind.to_string(),
+                size_label: format_workspace_bytes(entry.size),
+                modified_label,
+                hidden: entry.hidden,
             }
-        }
-        sortable.sort_by(|(a_dur, a), (b_dur, b)| {
-            compare_workspace_entries(
-                sort_order,
-                a.kind == "dir",
-                &a.name,
-                *a_dur,
-                b.kind == "dir",
-                &b.name,
-                *b_dur,
-            )
-        });
-        let entries: Vec<WorkspaceEntryView> = sortable.into_iter().map(|(_, e)| e).collect();
+        })
+        .collect();
 
-        base.current_path = effective_dir.as_str().to_string();
-        base.parent_path = effective_dir.parent_path_string();
-        base.entries = entries;
-        base.selected_file = prebuilt_selected_file;
-        base.preview = prebuilt_preview;
-        if let Some(notice) = vault_guard_notice {
-            base.notice = Some(notice);
-        }
-        base
-    })
-    .await;
-
-    built.unwrap_or_else(|_| WorkspaceConsoleModel {
-        selected_agent_id: selected_agent_id.to_string(),
-        current_path: String::new(),
-        parent_path: None,
-        show_hidden,
-        sort_order,
-        entries: Vec::new(),
-        selected_file: None,
-        preview: None,
-        notice: Some("Failed to read workspace directory.".to_string()),
-    })
+    base.current_path = effective_dir.as_str().to_string();
+    base.parent_path = effective_dir.parent_path_string();
+    base.entries = entries;
+    base.selected_file = prebuilt_selected_file;
+    base.preview = prebuilt_preview;
+    if let Some(notice) = vault_guard_notice {
+        base.notice = Some(notice);
+    }
+    base
 }
 
 #[cfg(test)]
@@ -2093,5 +2361,91 @@ mod tests {
             .expect("preview should truncate cleanly");
         assert_eq!(preview_ok.bytes.len(), 128);
         assert_eq!(preview_ok.total_size, 512);
+    }
+
+    #[test]
+    fn ensure_and_list_script_is_shallow_and_skips_compliant_entries() {
+        let uid = crate::shell_exec::SandboxUid::new(20001).expect("uid");
+        let gid = crate::shell_exec::SandboxGid::new(10002).expect("gid");
+        let identity = SandboxIdentity::SwitchTo { uid, gid };
+        let root = Path::new("/workspace/ash");
+        let spec = WorkspaceSandboxSpec::build(
+            identity,
+            WorkspaceSandboxOp::EnsureAndList {
+                agent_root: root,
+                target_dir: root,
+            },
+        );
+        let script = &spec.args[1];
+        assert!(
+            !script.contains("-maxdepth 32"),
+            "EnsureAndList must not recursively walk 32 levels on every listing: {script}"
+        );
+        assert!(
+            script.contains("-maxdepth 1"),
+            "EnsureAndList must stay shallow (-maxdepth 1): {script}"
+        );
+        assert!(
+            !script.contains("-perm /0077 -exec"),
+            "EnsureAndList must not match already-compliant group-readable entries with bare `-perm /0077 -exec`: {script}"
+        );
+    }
+
+    #[test]
+    fn parse_sandbox_list_dir_output_parses_types_sizes_mtimes_and_filters_unsafe_names() {
+        let raw = concat!(
+            "d\t4096\t1795102784.6375256210\tflux\0",
+            "f\t1860\t1795107045.3926139190\tAGENTS.md\0",
+            "l\t12\t1795100000.0000000000\tlink.txt\0",
+            "s\t0\t1795100000.0000000000\tsock\0",
+            "f\t5\t1795100000.0000000000\tbad\nname\0",
+            "f\t5\t1795100000.0000000000\t.hidden\0",
+        )
+        .as_bytes();
+        let rel = WorkspaceRelPath::parse("sub").expect("rel");
+        let parsed = parse_sandbox_list_dir_output(raw, &rel);
+        let summary: Vec<_> = parsed
+            .iter()
+            .map(|e| {
+                (
+                    e.name.as_str(),
+                    e.path.as_str(),
+                    e.kind,
+                    e.size,
+                    e.modified_dur.map(|d| d.as_secs()),
+                    e.hidden,
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("flux", "sub/flux", "dir", 0, Some(1_795_102_784), false),
+                (
+                    "AGENTS.md",
+                    "sub/AGENTS.md",
+                    "file",
+                    1860,
+                    Some(1_795_107_045),
+                    false
+                ),
+                (
+                    "link.txt",
+                    "sub/link.txt",
+                    "symlink",
+                    0,
+                    Some(1_795_100_000),
+                    false
+                ),
+                (
+                    ".hidden",
+                    "sub/.hidden",
+                    "file",
+                    5,
+                    Some(1_795_100_000),
+                    true
+                ),
+            ]
+        );
     }
 }

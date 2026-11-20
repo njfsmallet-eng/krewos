@@ -253,13 +253,14 @@ fn workspace_transitions_keep_panel_opaque_and_patch_in_place() {
         !ws_js.contains("consoleEl.replaceWith(next)")
             && ws_js.contains("copyAttributes(next, consoleEl)")
             && ws_js.contains("consoleEl.replaceChildren(")
+            && ws_js.contains("workspaceTicket")
             && !ws_js.contains("data-workspace-fullscreen-toggle")
             && ws_js.contains("syncOrbitPause")
             && ws_js.contains("data-workspace-toggle-sort")
             && ws_js.contains("data-workspace-sort")
             && ws_js.contains("switchCosmosToAgent(preferredAgent)")
             && ws_js.contains("switchCosmosToAgent(nextAgent)"),
-        "refreshWorkspace must patch consoleEl attributes and children in place, omit obsolete fullscreen toggle, sync orbit pause, wire sort toggling, and switch the background Cosmos view on modal open and agent click"
+        "refreshWorkspace must patch consoleEl attributes and children in place, guard against stale out-of-order responses, omit obsolete fullscreen toggle, sync orbit pause, wire sort toggling, and switch the background Cosmos view on modal open and agent click"
     );
 }
 

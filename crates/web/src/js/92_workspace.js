@@ -17,10 +17,13 @@
     return dir ? `${dir}/${clean}` : clean;
   }
 
+  let workspaceTicket = 0;
+
   async function refreshWorkspace(opts = {}) {
     const dialog = workspaceDialog();
     const consoleEl = workspaceConsole();
     if (!dialog || !consoleEl) return false;
+    const ticket = ++workspaceTicket;
     const uiPath = dialog.getAttribute("data-workspace-ui-path") || "/ui/workspace";
     const agent =
       opts.agent !== undefined
@@ -46,6 +49,7 @@
     consoleEl.setAttribute("data-pending", "");
     try {
       const frag = await getHtml(`${uiPath}?${params}`);
+      if (ticket !== workspaceTicket) return false;
       const next = $("[data-workspace-console]", frag);
       if (!next) {
         consoleEl.removeAttribute("data-pending");
@@ -56,7 +60,7 @@
       syncMeridianToolStations();
       return true;
     } catch (failure) {
-      consoleEl.removeAttribute("data-pending");
+      if (ticket === workspaceTicket) consoleEl.removeAttribute("data-pending");
       console.warn("krewos:", failure);
       return false;
     }

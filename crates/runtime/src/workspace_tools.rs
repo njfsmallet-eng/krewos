@@ -27,9 +27,8 @@ use crate::vault::{ResolvedVaultSecret, VaultRedactor};
 #[cfg(unix)]
 use crate::workspace::WORKSPACE_SANDBOX_OP_TIMEOUT;
 use crate::workspace::{
-    WORKSPACE_MAX_DEPTH, WorkspaceOpError, WorkspaceRelPath, WorkspaceSandboxOp,
-    WorkspaceSandboxSpec, modified_unix_seconds_str, open_workspace_regular_file,
-    read_workspace_file_bounded, run_workspace_sandbox_spec, secret_paths_from_resolved_secrets,
+    WORKSPACE_MAX_DEPTH, WorkspaceOpError, WorkspaceRelPath, modified_unix_seconds_str,
+    open_workspace_regular_file, read_workspace_file_bounded, secret_paths_from_resolved_secrets,
     verify_workspace_and_agent_root,
 };
 use crate::workspace_edit::{
@@ -1205,16 +1204,20 @@ async fn exec_list_files(
 
     let ws_identity = config.workspace_identity();
     if matches!(ws_identity, SandboxIdentity::SwitchTo { .. }) {
-        // Normalize `agent_root` only (never `chmod` agent-owned `0700` subdirectories like `.ssh`).
-        let spec = WorkspaceSandboxSpec::build(
-            ws_identity,
-            WorkspaceSandboxOp::EnsureAndList {
-                agent_root,
-                target_dir: agent_root,
-            },
-        );
-        if let Err(err) = run_workspace_sandbox_spec(&spec, None).await {
-            return workspace_op_err_to_tool_result(err);
+        // Ensure `agent_root` exists as `2770` without recursively walking or chmodding subdirectories.
+        let root_for_provision = agent_root.to_path_buf();
+        let provision_res = tokio::task::spawn_blocking(move || {
+            crate::shell_exec::ensure_workspace_target_dir_sync(&root_for_provision, ws_identity)
+        })
+        .await;
+        match provision_res {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                return workspace_op_err_to_tool_result(WorkspaceOpError::Io(err.to_string()));
+            }
+            Err(err) => {
+                return workspace_op_err_to_tool_result(WorkspaceOpError::Io(err.to_string()));
+            }
         }
     }
 
@@ -1791,15 +1794,12 @@ async fn exec_search_files(
     let ws_identity = config.workspace_identity();
     let target_fs = rel.resolve_under(agent_root);
     if matches!(ws_identity, SandboxIdentity::SwitchTo { .. }) {
-        // Normalize `agent_root` only so `0700` agent directories (e.g. `.ssh`) retain strict permissions.
-        let spec = WorkspaceSandboxSpec::build(
-            ws_identity,
-            WorkspaceSandboxOp::EnsureAndList {
-                agent_root,
-                target_dir: agent_root,
-            },
-        );
-        let _ = run_workspace_sandbox_spec(&spec, None).await;
+        // Ensure `agent_root` exists as `2770` so `0700` agent directories (e.g. `.ssh`) retain strict permissions.
+        let root_for_provision = agent_root.to_path_buf();
+        let _ = tokio::task::spawn_blocking(move || {
+            crate::shell_exec::ensure_workspace_target_dir_sync(&root_for_provision, ws_identity)
+        })
+        .await;
     }
 
     // Check whether `rel` points to a single file rather than a directory.
