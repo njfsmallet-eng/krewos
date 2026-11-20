@@ -22,14 +22,51 @@
   /** Window after an upward user scroll gesture during which scrolling unpins even mid-reflow. */
   const STREAM_USER_SCROLL_WINDOW_MS = 250;
 
+  /** Expandable `<details>` blocks inside `.stream` (workspace diffs and whisper murmurs). */
+  const STREAM_EXPANDABLE_DETAILS_SELECTOR =
+    "details[data-workspace-edit-details], details[data-murmur]";
+
+  /** Window during which a `<summary>` click/key suppresses auto-follow until `toggle` fires. */
+  const STREAM_DETAILS_TOGGLE_WINDOW_MS = 250;
+
+  /** Window during which a smooth scroll to an expanded card resists instant snap-to-end. */
+  const STREAM_SMOOTH_SCROLL_WINDOW_MS = 650;
+
   let streamPinned = true;
   let streamPinFrame = 0;
+  let streamPinToken = 0;
   let streamWatch = null;
 
   function scrollClockNow() {
     return typeof performance !== "undefined" && typeof performance.now === "function"
       ? performance.now()
       : Date.now();
+  }
+
+  function cancelFollowStreamEnd() {
+    streamPinToken += 1;
+    if (streamPinFrame && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(streamPinFrame);
+    }
+    streamPinFrame = 0;
+  }
+
+  function clearProgrammaticScroll(watch = streamWatch) {
+    if (!watch) return;
+    watch.smoothScrollTarget = null;
+    watch.smoothScrollUntil = -Infinity;
+  }
+
+  function hasPendingDetailsToggle(watch) {
+    return Boolean(watch && scrollClockNow() <= watch.pendingDetailsToggleUntil);
+  }
+
+  function hasActiveSmoothScroll(watch) {
+    return Boolean(
+      watch &&
+        watch.smoothScrollTarget !== null &&
+        scrollClockNow() <= watch.smoothScrollUntil,
+    );
   }
 
   function syncStreamWatch(stream, top = stream.scrollTop) {
@@ -43,6 +80,7 @@
 
   function markUserScrollIntent() {
     if (!streamWatch) return;
+    clearProgrammaticScroll(streamWatch);
     streamWatch.userScrollAt = scrollClockNow();
     streamWatch.tentativeUnpinFrames = 0;
   }
@@ -69,6 +107,9 @@
 
   function onStreamWheel(event) {
     if (!streamWatch || event.currentTarget !== streamWatch.stream) return;
+    if (typeof event.deltaY === "number" && event.deltaY !== 0) {
+      clearProgrammaticScroll(streamWatch);
+    }
     if (typeof event.deltaY === "number" && event.deltaY < 0) markUserScrollIntent();
   }
 
@@ -79,6 +120,7 @@
 
   function onStreamPointerDown(event) {
     if (!streamWatch || event.currentTarget !== streamWatch.stream) return;
+    clearProgrammaticScroll(streamWatch);
     streamWatch.pointerDown = true;
     streamWatch.tentativeUnpinFrames = 0;
   }
@@ -87,30 +129,190 @@
     if (streamWatch) streamWatch.pointerDown = false;
   }
 
+  function isDetailsOpen(details) {
+    return typeof details.open === "boolean" ? details.open : details.hasAttribute("open");
+  }
+
+  function findExpandableStreamDetails(target) {
+    if (!target || typeof target.closest !== "function") return null;
+    const summary = target.closest("summary");
+    const details = summary && (summary.parentElement || summary.parentNode);
+    if (!details || typeof details.matches !== "function") return null;
+    if (!details.matches(STREAM_EXPANDABLE_DETAILS_SELECTOR)) return null;
+    const stream = streamRegion();
+    if (!stream || !stream.contains(details)) return null;
+    return { stream, details };
+  }
+
+  function armPendingDetailsToggle(stream) {
+    watchStream(stream);
+    cancelFollowStreamEnd();
+    clearProgrammaticScroll(streamWatch);
+    if (streamWatch) {
+      streamWatch.pendingDetailsToggleUntil = scrollClockNow() + STREAM_DETAILS_TOGGLE_WINDOW_MS;
+    }
+  }
+
   function onStreamKeyDown(event) {
     if (!streamWatch || !streamWatch.stream || !streamWatch.stream.isConnected) return;
     const target = event && event.target;
     const tag = target && typeof target.tagName === "string" ? target.tagName.toUpperCase() : "";
     if (tag === "INPUT" || tag === "TEXTAREA" || (target && target.isContentEditable)) return;
     const key = event && event.key;
+    if (
+      (key === "Enter" || key === " ") &&
+      !event.defaultPrevented &&
+      !event.shiftKey &&
+      !event.ctrlKey &&
+      !event.metaKey &&
+      !event.altKey
+    ) {
+      const hit = findExpandableStreamDetails(target);
+      if (hit) {
+        armPendingDetailsToggle(hit.stream);
+        return;
+      }
+    }
     if (key === "PageUp" || key === "ArrowUp" || key === "Home" || (key === " " && event.shiftKey)) {
       markUserScrollIntent();
+    }
+  }
+
+  function streamDistanceFromEndAt(stream, scrollTop) {
+    return Math.max(0, stream.scrollHeight - scrollTop - stream.clientHeight);
+  }
+
+  function streamDistanceFromEnd(stream) {
+    return streamDistanceFromEndAt(stream, stream.scrollTop);
+  }
+
+  function atStreamEndAt(stream, scrollTop) {
+    return streamDistanceFromEndAt(stream, scrollTop) <= STREAM_PIN_SLACK_PX;
+  }
+
+  function atStreamEnd(stream) {
+    return atStreamEndAt(stream, stream.scrollTop);
+  }
+
+  /** Clearance below `.stream[data-stream-scrolled]`'s `2.5rem` top fade mask plus breathing room. */
+  function streamTopFadeClearance(stream) {
+    if (!stream || stream.clientHeight <= 0) return 0;
+    let rootFontSize = 16;
+    if (
+      typeof getComputedStyle === "function" &&
+      document &&
+      document.documentElement
+    ) {
+      const parsed = Number.parseFloat(getComputedStyle(document.documentElement).fontSize);
+      if (Number.isFinite(parsed) && parsed > 0) rootFontSize = parsed;
+    }
+    return Math.min(Math.round(rootFontSize * 3), Math.floor(stream.clientHeight * 0.25));
+  }
+
+  function streamBottomClearance(stream) {
+    if (!stream || stream.clientHeight <= 0) return 0;
+    return Math.min(12, Math.floor(stream.clientHeight * 0.08));
+  }
+
+  /**
+   * Minimal scroll offset that keeps an expanded card's header below the top fade mask and reveals
+   * as much of its body as fits, staying in place when the whole card already fits in view.
+   */
+  function computeExpandedCardScrollTop(stream, card) {
+    const currentTop = stream.scrollTop;
+    const viewHeight = stream.clientHeight;
+    const maxScroll = Math.max(0, stream.scrollHeight - viewHeight);
+    if (
+      viewHeight <= 0 ||
+      typeof stream.getBoundingClientRect !== "function" ||
+      typeof card.getBoundingClientRect !== "function"
+    ) {
+      return currentTop;
+    }
+    const streamRect = stream.getBoundingClientRect();
+    const cardRect = card.getBoundingClientRect();
+    const cardTop = cardRect.top - streamRect.top + currentTop;
+    const cardBottom = cardTop + cardRect.height;
+    const topSafeInset = streamTopFadeClearance(stream);
+    const bottomMargin = streamBottomClearance(stream);
+    const maxTopForHeaderVisible = Math.max(0, cardTop - topSafeInset);
+    const visibleTopEdge = currentTop + (currentTop > 0 ? topSafeInset : 0);
+    const visibleBottomEdge = currentTop + viewHeight - bottomMargin;
+    let targetTop = currentTop;
+    if (cardTop < visibleTopEdge) {
+      targetTop = maxTopForHeaderVisible;
+    } else if (cardBottom > visibleBottomEdge) {
+      targetTop = Math.min(cardBottom - viewHeight + bottomMargin, maxTopForHeaderVisible);
+    }
+    return Math.round(Math.min(maxScroll, Math.max(0, targetTop)));
+  }
+
+  function revealExpandedStreamDetails(stream, details) {
+    watchStream(stream);
+    if (
+      typeof syncInlineDiffOverflow === "function" &&
+      details.matches("[data-workspace-edit-details]")
+    ) {
+      syncInlineDiffOverflow(details);
+    }
+    const card = details.closest("[data-workspace-edit-pill]") || details;
+    const targetTop = computeExpandedCardScrollTop(stream, card);
+    const nextPinned = atStreamEndAt(stream, targetTop);
+    cancelFollowStreamEnd();
+    streamPinned = nextPinned;
+    if (streamWatch) streamWatch.pendingDetailsToggleUntil = -Infinity;
+    if (Math.abs(targetTop - stream.scrollTop) > 1) {
+      if (typeof stream.scrollTo === "function") {
+        if (streamWatch) {
+          streamWatch.smoothScrollTarget = targetTop;
+          streamWatch.smoothScrollUntil = scrollClockNow() + STREAM_SMOOTH_SCROLL_WINDOW_MS;
+        }
+        syncStreamWatch(stream, stream.scrollTop);
+        markStreamScrolled(stream);
+        stream.scrollTo({ top: targetTop, behavior: "smooth" });
+      } else {
+        clearProgrammaticScroll(streamWatch);
+        stream.scrollTop = targetTop;
+        syncStreamWatch(stream, stream.scrollTop);
+        markStreamScrolled(stream);
+      }
+    } else {
+      clearProgrammaticScroll(streamWatch);
+      syncStreamWatch(stream, stream.scrollTop);
+      markStreamScrolled(stream);
+    }
+  }
+
+  function onStreamDetailsToggled(event) {
+    const target = event && event.target;
+    if (
+      !target ||
+      typeof target.matches !== "function" ||
+      !target.matches(STREAM_EXPANDABLE_DETAILS_SELECTOR)
+    ) {
+      return;
+    }
+    const stream = streamRegion();
+    if (!stream || !stream.contains(target)) return;
+    watchStream(stream);
+    cancelFollowStreamEnd();
+    if (streamWatch) streamWatch.pendingDetailsToggleUntil = -Infinity;
+    if (isDetailsOpen(target)) {
+      revealExpandedStreamDetails(stream, target);
+    } else {
+      clearProgrammaticScroll(streamWatch);
+      streamPinned = atStreamEnd(stream);
+      syncStreamWatch(stream, stream.scrollTop);
+      markStreamScrolled(stream);
     }
   }
 
   document.addEventListener("pointerup", onStreamPointerEnd, { passive: true });
   document.addEventListener("pointercancel", onStreamPointerEnd, { passive: true });
   document.addEventListener("keydown", onStreamKeyDown, { passive: true });
+  document.addEventListener("toggle", onStreamDetailsToggled, true);
   if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
     window.addEventListener("blur", onStreamPointerEnd, { passive: true });
-  }
-
-  function streamDistanceFromEnd(stream) {
-    return Math.max(0, stream.scrollHeight - stream.scrollTop - stream.clientHeight);
-  }
-
-  function atStreamEnd(stream) {
-    return streamDistanceFromEnd(stream) <= STREAM_PIN_SLACK_PX;
   }
 
   /** Earlier lines hide above the top edge: the CSS fades them, and the jump button appears once well above the end. */
@@ -127,6 +329,9 @@
   }
 
   function jumpToStreamEnd(stream) {
+    cancelFollowStreamEnd();
+    clearProgrammaticScroll(streamWatch);
+    if (streamWatch) streamWatch.pendingDetailsToggleUntil = -Infinity;
     stream.scrollTop = stream.scrollHeight;
     syncStreamWatch(stream, stream.scrollTop);
     markStreamScrolled(stream);
@@ -135,6 +340,9 @@
   function scrollToStreamEnd() {
     const stream = streamRegion();
     if (!stream) return;
+    cancelFollowStreamEnd();
+    clearProgrammaticScroll(streamWatch);
+    if (streamWatch) streamWatch.pendingDetailsToggleUntil = -Infinity;
     streamPinned = true;
     if (typeof stream.scrollTo === "function") {
       syncStreamWatch(stream, stream.scrollTop);
@@ -148,8 +356,10 @@
   /** Next frame, take a pinned stream back to its end: many changes, one jump. */
   function followStreamEnd() {
     if (streamPinFrame) return;
+    const token = streamPinToken;
     streamPinFrame = requestAnimationFrame(() => {
       streamPinFrame = 0;
+      if (token !== streamPinToken) return;
       const stream = streamWatch && streamWatch.stream;
       if (stream && stream.isConnected && streamPinned) jumpToStreamEnd(stream);
     });
@@ -164,6 +374,18 @@
     const stream = event.currentTarget;
     if (!streamWatch || stream !== streamWatch.stream) return;
     const top = stream.scrollTop;
+    if (hasActiveSmoothScroll(streamWatch) && !hasUserScrollIntent(streamWatch)) {
+      const target = streamWatch.smoothScrollTarget;
+      syncStreamWatch(stream, top);
+      if (Math.abs(top - target) <= 2) {
+        clearProgrammaticScroll(streamWatch);
+        streamPinned = atStreamEnd(stream);
+      } else {
+        streamPinned = atStreamEndAt(stream, target);
+      }
+      markStreamScrolled(stream);
+      return;
+    }
     const geometryChanged =
       streamWatch.layoutShifted ||
       stream.scrollHeight !== streamWatch.scrollHeight ||
@@ -195,6 +417,14 @@
 
   function onStreamResized() {
     if (!streamWatch) return;
+    if (hasPendingDetailsToggle(streamWatch)) return;
+    if (
+      hasActiveSmoothScroll(streamWatch) &&
+      streamWatch.stream.scrollHeight === streamWatch.scrollHeight &&
+      streamWatch.stream.clientHeight === streamWatch.clientHeight
+    ) {
+      return;
+    }
     streamWatch.layoutShifted = true;
     if (
       !streamPinned &&
@@ -241,6 +471,9 @@
       pointerDown: false,
       tentativeUnpinFrames: 0,
       tentativeUnpinFrame: 0,
+      pendingDetailsToggleUntil: -Infinity,
+      smoothScrollTarget: null,
+      smoothScrollUntil: -Infinity,
     };
     stream.addEventListener("scroll", onStreamScrolled, { passive: true });
     stream.addEventListener("wheel", onStreamWheel, { passive: true });
@@ -604,9 +837,15 @@
       event.target && typeof event.target.closest === "function"
         ? event.target.closest("[data-stream-older]")
         : null;
-    if (!olderLink) return;
-    event.preventDefault();
-    loadOlderStream(olderLink);
+    if (olderLink) {
+      event.preventDefault();
+      loadOlderStream(olderLink);
+      return;
+    }
+    const detailsHit = findExpandableStreamDetails(event.target);
+    if (detailsHit) {
+      armPendingDetailsToggle(detailsHit.stream);
+    }
   });
 
   function syncComposerTurnFromStream(stream) {

@@ -53,6 +53,7 @@ function matches(node, selector) {
 }
 
 function createRuntime({ view = "/?agent=nova", reducedMotion = false, fakeClock = false } = {}) {
+  let nextFrameId = 1;
   const frames = [];
   const timers = [];
   let nextTimerId = 1;
@@ -120,6 +121,33 @@ function createRuntime({ view = "/?agent=nova", reducedMotion = false, fakeClock
     }
     set className(value) {
       this.attrs.set("class", String(value));
+    }
+    get open() {
+      return this.hasAttribute("open");
+    }
+    set open(value) {
+      this.toggleAttribute("open", Boolean(value));
+    }
+    getBoundingClientRect() {
+      if (this.hasAttribute("data-stream")) {
+        return { top: 0, bottom: this.clientHeight, height: this.clientHeight };
+      }
+      let topLevel = this;
+      while (topLevel.parentNode && !topLevel.parentNode.hasAttribute("data-stream")) {
+        topLevel = topLevel.parentNode;
+      }
+      const stream = topLevel.parentNode;
+      if (stream && stream.hasAttribute("data-stream")) {
+        let offset = 0;
+        for (const sibling of stream.children) {
+          if (sibling === topLevel) break;
+          offset += sibling.height;
+        }
+        const h = this.height || topLevel.height;
+        const top = offset - stream.scrollTop;
+        return { top, bottom: top + h, height: h };
+      }
+      return { top: 0, bottom: this.height, height: this.height };
     }
     getAttribute(name) {
       return this.attrs.get(name) ?? null;
@@ -390,8 +418,13 @@ function createRuntime({ view = "/?agent=nova", reducedMotion = false, fakeClock
     MutationObserver,
     ResizeObserver,
     requestAnimationFrame(callback) {
-      frames.push(callback);
-      return frames.length;
+      const id = nextFrameId++;
+      frames.push({ id, callback });
+      return id;
+    },
+    cancelAnimationFrame(id) {
+      const idx = frames.findIndex((entry) => entry.id === id);
+      if (idx >= 0) frames.splice(idx, 1);
     },
     __fetchStream: (search) =>
       new Promise((resolve) => {
@@ -455,8 +488,8 @@ function createRuntime({ view = "/?agent=nova", reducedMotion = false, fakeClock
         busy = true;
       }
       resized.clear();
-      for (const callback of frames.splice(0)) {
-        callback(0);
+      for (const entry of frames.splice(0)) {
+        entry.callback(0);
         busy = true;
       }
       if (!busy) return;
@@ -534,12 +567,32 @@ function createRuntime({ view = "/?agent=nova", reducedMotion = false, fakeClock
     return article;
   }
 
-  function murmur(id, open) {
-    const details = new Element("details", 30);
+  function murmur(id, open, height = 30) {
+    const details = new Element("details", height);
     details.setAttribute("data-murmur", "");
     details.setAttribute("data-murmur-id", id);
+    const summary = new Element("summary");
+    summary.className = "murmur__summary";
+    details.append(summary);
     if (open) details.setAttribute("open", "");
     return details;
+  }
+
+  function diffPill(id, { height = 40, open = false } = {}) {
+    const pill = new Element("div", height);
+    pill.className = "workspace-edit-pill";
+    pill.setAttribute("data-workspace-edit-pill", "");
+    pill.setAttribute("data-workspace-edit-id", id);
+    const details = new Element("details");
+    details.className = "workspace-edit-pill__details";
+    details.setAttribute("data-workspace-edit-details", "");
+    details.setAttribute("data-workspace-edit-details-id", id);
+    if (open) details.setAttribute("open", "");
+    const summary = new Element("summary");
+    summary.className = "workspace-edit-pill__summary";
+    details.append(summary);
+    pill.append(details);
+    return pill;
   }
 
   function historyNav(cursor) {
@@ -630,6 +683,28 @@ function createRuntime({ view = "/?agent=nova", reducedMotion = false, fakeClock
     flush();
   };
 
+  const toggleDetails = (details, nextHeight, { resizeBeforeToggle = false } = {}) => {
+    const summary = details.querySelector("summary") ?? details;
+    const card = details.closest("[data-workspace-edit-pill]") ?? details;
+    // 1. User clicks <summary> (default action has not flipped `open` yet).
+    body.dispatch("click", {
+      target: summary,
+      button: 0,
+      defaultPrevented: false,
+      preventDefault() {},
+    });
+    // 2. Browser default action toggles `open` and updates layout height.
+    details.open = !details.open;
+    card.resize(nextHeight);
+    if (resizeBeforeToggle) {
+      // Simulate the browser race where ResizeObserver + rAF run before the queued `toggle` task.
+      flush();
+    }
+    // 3. Browser dispatches non-bubbling `toggle` event on `<details>` (caught in capture phase).
+    body.dispatch("toggle", { target: details });
+    flush();
+  };
+
   return {
     api,
     flush,
@@ -638,6 +713,7 @@ function createRuntime({ view = "/?agent=nova", reducedMotion = false, fakeClock
     userLine,
     liveLine,
     murmur,
+    diffPill,
     historyNav,
     approvalCard,
     streamOf,
@@ -651,6 +727,7 @@ function createRuntime({ view = "/?agent=nova", reducedMotion = false, fakeClock
     userLines,
     latestControl,
     click,
+    toggleDetails,
     clipboardWrites,
     composerMessage,
     cosmos,
@@ -1545,6 +1622,253 @@ const tests = {
     rt.click(latest);
     assert.equal(stream.hasAttribute("data-stream-pinned"), true, "re-pinned via jump-to-latest");
     assert.equal(latest.hasAttribute("hidden"), true);
+  },
+
+  expanding_mid_stream_diff_while_pinned_keeps_header_in_view_and_unpins() {
+    const rt = createRuntime({ fakeClock: true });
+    const pill = rt.diffPill("e-1", { height: 40 });
+    const details = pill.querySelector("[data-workspace-edit-details]");
+    // Total 900px, viewport 500px -> pinned scrollTop = 400.
+    // Pill is at offset 520 (120px below viewport top); expanding to 300px puts bottom at 820 <= 900.
+    const stream = rt.mount(
+      rt.streamOf([["m-1", 520], pill, ["m-2", 170], ["m-3", 170]], 500),
+    );
+    const latest = rt.latestControl();
+    rt.api.pinStream();
+    rt.flush();
+    assert.equal(stream.scrollTop, 400);
+    assert.equal(stream.hasAttribute("data-stream-pinned"), true);
+
+    rt.toggleDetails(details, 300);
+
+    assert.equal(
+      stream.scrollTop,
+      400,
+      "expanding a mid-stream diff that fits in view must not jump to the bottom of the stream",
+    );
+    assert.equal(
+      stream.hasAttribute("data-stream-pinned"),
+      false,
+      "expanding a mid-stream diff must unpin once the stream end moves below the viewport",
+    );
+    assert.equal(latest.hasAttribute("hidden"), false, "jump-to-latest button must appear");
+
+    // Subsequent live growth at the bottom must not yank the reader away from the open diff.
+    stream.children[3].resize(260);
+    rt.flush();
+    assert.equal(stream.scrollTop, 400, "live growth must not pull reader away from expanded diff");
+  },
+
+  expanding_lower_diff_smooth_scrolls_just_enough_to_reveal_it_without_clipping_header() {
+    const rt = createRuntime({ fakeClock: true, reducedMotion: true });
+    const pill = rt.diffPill("e-low", { height: 40 });
+    const details = pill.querySelector("[data-workspace-edit-details]");
+    // Total 900px, viewport 500px -> pinned scrollTop = 400.
+    // Pill at offset 760, followed by 100px. Expanding to 300px -> cardBottom = 1060 > viewBottom (900).
+    const stream = rt.mount(rt.streamOf([["m-1", 760], pill, ["m-2", 100]], 500));
+    rt.api.pinStream();
+    rt.flush();
+    assert.equal(stream.scrollTop, 400);
+
+    rt.toggleDetails(details, 300);
+
+    // Minimal scroll to show cardBottom (1060) + 12px bottom margin inside 500px viewport = 572.
+    // Header sits at 760 - 572 = 188px (well below 48px top fade clearance).
+    assert.equal(stream.scrollTop, 572);
+    assert.equal(
+      rt.lastScrollBehavior,
+      "smooth",
+      "diff expansion adjustment must smooth-scroll regardless of OS prefers-reduced-motion",
+    );
+    assert.equal(stream.hasAttribute("data-stream-pinned"), false);
+  },
+
+  expanding_tall_diff_aligns_header_below_top_fade_showing_start_of_diff() {
+    const rt = createRuntime({ fakeClock: true });
+    const pill = rt.diffPill("e-tall", { height: 40 });
+    const details = pill.querySelector("[data-workspace-edit-details]");
+    // Viewport 300px, pill is the very last item at offset 460 (total 500 -> pinned scrollTop = 200).
+    // Expanding pill to 420px (taller than 300px viewport) -> must align header below 48px fade (412),
+    // NOT snap to bottom (580) which would hide the start of the diff!
+    const stream = rt.mount(rt.streamOf([["m-1", 460], pill], 300));
+    rt.api.pinStream();
+    rt.flush();
+    assert.equal(stream.scrollTop, 200);
+
+    rt.toggleDetails(details, 420);
+
+    assert.equal(
+      stream.scrollTop,
+      412,
+      "tall expanded diff must focus its header below the top fade so the start of the diff is visible",
+    );
+    assert.equal(rt.lastScrollBehavior, "smooth");
+    assert.equal(
+      stream.hasAttribute("data-stream-pinned"),
+      false,
+      "tall last diff whose bottom extends past viewport must unpin",
+    );
+  },
+
+  expanding_diff_with_header_under_top_fade_scrolls_up_to_reveal_header() {
+    const rt = createRuntime({ fakeClock: true });
+    const pill = rt.diffPill("e-top", { height: 40 });
+    const details = pill.querySelector("[data-workspace-edit-details]");
+    // Pill at offset 210, viewport 300px. User scrolled to 200 so header sits at 10px (under 48px fade).
+    const stream = rt.mount(rt.streamOf([["m-1", 210], pill, ["m-2", 400]], 300));
+    rt.api.pinStream();
+    rt.flush();
+    rt.userScroll(stream, 200);
+    assert.equal(stream.scrollTop, 200);
+
+    rt.toggleDetails(details, 180);
+
+    assert.equal(
+      stream.scrollTop,
+      162,
+      "expanding a diff whose header sits inside the top fade must scroll up to clear the fade",
+    );
+    assert.equal(rt.lastScrollBehavior, "smooth");
+  },
+
+  expanding_last_diff_that_fits_stays_pinned_and_smooth_scrolls() {
+    const rt = createRuntime({ fakeClock: true });
+    const pill = rt.diffPill("e-last", { height: 40 });
+    const details = pill.querySelector("[data-workspace-edit-details]");
+    // Total 700px, viewport 500px -> pinned scrollTop = 200.
+    // Last pill at offset 660 expands to 240px (new total 900, end = 400). Header at 260px, fits cleanly!
+    const stream = rt.mount(rt.streamOf([["m-1", 660], pill], 500));
+    const latest = rt.latestControl();
+    rt.api.pinStream();
+    rt.flush();
+    assert.equal(stream.scrollTop, 200);
+
+    rt.toggleDetails(details, 240);
+
+    assert.equal(stream.scrollTop, 400);
+    assert.equal(rt.lastScrollBehavior, "smooth");
+    assert.equal(
+      stream.hasAttribute("data-stream-pinned"),
+      true,
+      "last diff that fits at the bottom must stay pinned",
+    );
+    assert.equal(latest.hasAttribute("hidden"), true);
+  },
+
+  collapsing_diff_stays_in_place_and_repins_only_if_now_at_end() {
+    const rt = createRuntime({ fakeClock: true });
+    const pill = rt.diffPill("e-collapse", { height: 40 });
+    const details = pill.querySelector("[data-workspace-edit-details]");
+    // Total 900px, viewport 500px -> pinned scrollTop = 400.
+    const stream = rt.mount(
+      rt.streamOf([["m-1", 520], pill, ["m-2", 170], ["m-3", 170]], 500),
+    );
+    rt.api.pinStream();
+    rt.flush();
+    assert.equal(stream.scrollTop, 400);
+
+    // Expand mid-stream diff -> stays at 400, unpins.
+    rt.toggleDetails(details, 300);
+    assert.equal(stream.scrollTop, 400);
+    assert.equal(stream.hasAttribute("data-stream-pinned"), false);
+
+    // Scroll up a bit so collapsing will NOT bring us back to end.
+    rt.userScroll(stream, 200);
+    rt.toggleDetails(details, 40);
+    assert.equal(stream.scrollTop, 200, "collapsing must not jump back to the bottom");
+    assert.equal(stream.hasAttribute("data-stream-pinned"), false);
+
+    // Expand again from scrollTop = 400 (bottom), then collapse -> collapsing restores atStreamEnd -> re-pins!
+    rt.userScroll(stream, 400);
+    assert.equal(stream.hasAttribute("data-stream-pinned"), true);
+    rt.toggleDetails(details, 300);
+    assert.equal(stream.hasAttribute("data-stream-pinned"), false);
+    rt.toggleDetails(details, 40);
+    assert.equal(stream.scrollTop, 400, "collapsing stays in place");
+    assert.equal(
+      stream.hasAttribute("data-stream-pinned"),
+      true,
+      "collapsing re-pins naturally when viewport is back at the stream end",
+    );
+  },
+
+  expanding_murmur_while_pinned_follows_same_focus_and_pin_rules() {
+    const rt = createRuntime({ fakeClock: true });
+    const m = rt.murmur("w-1", false, 30);
+    // Viewport 300px, murmur at offset 350, followed by 220px -> total 600px, pinned at 300.
+    // Expanding murmur to 360px (taller than 300px viewport) -> aligns top below 48px fade (302) and unpins!
+    const stream = rt.mount(rt.streamOf([["m-1", 350], m, ["m-2", 220]], 300));
+    rt.api.pinStream();
+    rt.flush();
+    assert.equal(stream.scrollTop, 300);
+
+    rt.toggleDetails(m, 360);
+
+    assert.equal(
+      stream.scrollTop,
+      302,
+      "expanding a tall murmur must align its header below the top fade instead of jumping to bottom",
+    );
+    assert.equal(rt.lastScrollBehavior, "smooth");
+    assert.equal(stream.hasAttribute("data-stream-pinned"), false);
+  },
+
+  resize_observer_firing_before_toggle_does_not_yank_expanded_diff_to_bottom() {
+    const rt = createRuntime({ fakeClock: true });
+    const pill = rt.diffPill("e-race", { height: 40 });
+    const details = pill.querySelector("[data-workspace-edit-details]");
+    // Total 900px, viewport 500px -> pinned scrollTop = 400.
+    // Mid-stream pill at 520 expands to 300px; ResizeObserver + rAF fire BEFORE `toggle` event!
+    const stream = rt.mount(
+      rt.streamOf([["m-1", 520], pill, ["m-2", 170], ["m-3", 170]], 500),
+    );
+    rt.api.pinStream();
+    rt.flush();
+    assert.equal(stream.scrollTop, 400);
+
+    rt.toggleDetails(details, 300, { resizeBeforeToggle: true });
+
+    assert.equal(
+      stream.scrollTop,
+      400,
+      "ResizeObserver firing before the queued toggle event must not yank scrollTop to the bottom",
+    );
+    assert.equal(stream.hasAttribute("data-stream-pinned"), false);
+  },
+
+  keyboard_toggle_on_diff_summary_prevents_resize_yank() {
+    const rt = createRuntime({ fakeClock: true });
+    const pill = rt.diffPill("e-kbd", { height: 40 });
+    const details = pill.querySelector("[data-workspace-edit-details]");
+    const summary = details.querySelector("summary");
+    const stream = rt.mount(
+      rt.streamOf([["m-1", 520], pill, ["m-2", 170], ["m-3", 170]], 500),
+    );
+    rt.api.pinStream();
+    rt.flush();
+    assert.equal(stream.scrollTop, 400);
+
+    rt.body.dispatch("keydown", {
+      key: "Enter",
+      target: summary,
+      defaultPrevented: false,
+      shiftKey: false,
+      ctrlKey: false,
+      metaKey: false,
+      altKey: false,
+    });
+    details.open = true;
+    pill.resize(300);
+    rt.flush();
+    rt.body.dispatch("toggle", { target: details });
+    rt.flush();
+
+    assert.equal(
+      stream.scrollTop,
+      400,
+      "keyboard Enter on diff summary must suppress ResizeObserver yank before toggle fires",
+    );
+    assert.equal(stream.hasAttribute("data-stream-pinned"), false);
   },
 };
 
