@@ -766,6 +766,7 @@
 
   function seedScreenFromBuffer(agentId, tabId, seq, b64) {
     const key = screenKey(agentId, tabId);
+    clearTerminalEmptyResync(key);
     const prev = terminalScreens.get(key);
     const cols = prev ? prev.cols : 100;
     const rows = prev ? prev.rows : 30;
@@ -787,6 +788,22 @@
     screen.seeded = true;
     terminalScreens.set(key, screen);
     return screen;
+  }
+
+  function applyTerminalTabSnapshot(agentId, tabId, tab) {
+    if (!agentId || !tabId || !tab || typeof tab.seq !== "number" || !tab.buffer_b64) {
+      return false;
+    }
+    const latestScreen = getOrSeedScreen(agentId, tabId);
+    if (tab.seq > latestScreen.seq || !latestScreen.seeded) {
+      seedScreenFromBuffer(agentId, tabId, tab.seq, tab.buffer_b64);
+      const curr = currentTerminalTarget();
+      if (curr && curr.agentId === agentId && curr.tabId === tabId) {
+        scheduleTerminalRender();
+      }
+      return true;
+    }
+    return false;
   }
 
   function getOrSeedScreen(agentId, tabId) {
@@ -1027,6 +1044,55 @@
   }
 
   let terminalResizePatchTimer = 0;
+  let terminalEmptyResyncTimer = 0;
+  let terminalEmptyResyncKey = "";
+  const TERMINAL_EMPTY_RESYNC_DELAYS_MS = [300, 900, 2000];
+
+  function clearTerminalEmptyResync(onlyKey = "") {
+    if (onlyKey && terminalEmptyResyncKey !== onlyKey) return;
+    if (terminalEmptyResyncTimer && typeof clearTimeout === "function") {
+      clearTimeout(terminalEmptyResyncTimer);
+    }
+    terminalEmptyResyncTimer = 0;
+    terminalEmptyResyncKey = "";
+  }
+
+  function scheduleEmptyScreenResync(agentId, tabId, apiPath, attempt = 0) {
+    if (!agentId || !tabId || !apiPath) return;
+    if (typeof setTimeout !== "function" || typeof getJson !== "function") return;
+    if (attempt >= TERMINAL_EMPTY_RESYNC_DELAYS_MS.length) return;
+    const key = screenKey(agentId, tabId);
+    const screen = terminalScreens.get(key);
+    if (screen && (screen.seeded || screen.seq > 0)) return;
+    clearTerminalEmptyResync();
+    terminalEmptyResyncKey = key;
+    const delay = TERMINAL_EMPTY_RESYNC_DELAYS_MS[attempt];
+    terminalEmptyResyncTimer = setTimeout(async () => {
+      if (terminalEmptyResyncKey !== key) return;
+      terminalEmptyResyncTimer = 0;
+      const dialog = terminalDialog();
+      const curr = currentTerminalTarget();
+      if (!dialog || !dialog.open || !curr || curr.agentId !== agentId || curr.tabId !== tabId) {
+        terminalEmptyResyncKey = "";
+        return;
+      }
+      const live = terminalScreens.get(key);
+      if (live && (live.seeded || live.seq > 0)) {
+        terminalEmptyResyncKey = "";
+        return;
+      }
+      const reply = await getJson(apiPath);
+      if (terminalEmptyResyncKey !== key) return;
+      const tabs =
+        reply && reply.ok && reply.json && Array.isArray(reply.json.tabs) ? reply.json.tabs : [];
+      const matched = tabs.find((t) => t && t.id === tabId) || null;
+      if (matched && applyTerminalTabSnapshot(agentId, tabId, matched)) {
+        return;
+      }
+      terminalEmptyResyncKey = "";
+      scheduleEmptyScreenResync(agentId, tabId, apiPath, attempt + 1);
+    }, delay);
+  }
 
   async function syncTerminalDimensions(immediatePatch = false) {
     const target = currentTerminalTarget();
@@ -1053,17 +1119,24 @@
     scheduleTerminalRender();
     if (changed) {
       const itemPath = target.consoleEl.getAttribute("data-terminal-active-item-path") || "";
+      const patchAgent = target.agentId;
+      const patchTab = target.tabId;
       if (itemPath) {
         if (terminalResizePatchTimer && typeof clearTimeout === "function") {
           clearTimeout(terminalResizePatchTimer);
           terminalResizePatchTimer = 0;
         }
+        const applyPatchReply = (reply) => {
+          if (reply && reply.ok && reply.json) {
+            applyTerminalTabSnapshot(patchAgent, patchTab, reply.json);
+          }
+        };
         if (immediatePatch || typeof setTimeout !== "function") {
-          await sendJson("PATCH", itemPath, { cols, rows });
+          applyPatchReply(await sendJson("PATCH", itemPath, { cols, rows }));
         } else {
           terminalResizePatchTimer = setTimeout(() => {
             terminalResizePatchTimer = 0;
-            void sendJson("PATCH", itemPath, { cols, rows });
+            void sendJson("PATCH", itemPath, { cols, rows }).then(applyPatchReply);
           }, 80);
         }
       }
@@ -1168,21 +1241,7 @@
             continue;
           }
           if (reply.json.tab) {
-            const tab = reply.json.tab;
-            const latestScreen = getOrSeedScreen(head.agentId, head.tabId);
-            if (
-              typeof tab.seq === "number" &&
-              tab.buffer_b64 &&
-              (tab.seq > latestScreen.seq || !latestScreen.seeded)
-            ) {
-              seedScreenFromBuffer(
-                head.agentId,
-                head.tabId,
-                tab.seq,
-                tab.buffer_b64,
-              );
-              scheduleTerminalRender();
-            }
+            applyTerminalTabSnapshot(head.agentId, head.tabId, reply.json.tab);
           }
         }
       }
@@ -1261,6 +1320,8 @@
     if (notice) params.set("notice", notice);
 
     const refreshSeq = ++terminalRefreshSeq;
+    clearTerminalEmptyResync();
+    if (typeof ensureEventsConnected === "function") ensureEventsConnected();
     consoleEl.setAttribute("data-pending", "");
     try {
       const frag = await getHtml(`${uiPath}?${params}`);
@@ -1278,17 +1339,20 @@
         consoleEl.removeAttribute("data-pending");
         return false;
       }
+      const tabsBarOutsideChrome = Boolean(
+        tabsBar &&
+        nextTabsBar &&
+        typeof chrome.contains === "function" &&
+        !chrome.contains(tabsBar) &&
+        !(typeof nextChrome.contains === "function" && nextChrome.contains(nextTabsBar)),
+      );
       const prevExecListTop =
         drawer && (!prevAgent || prevAgent === agent)
           ? $("[data-terminal-exec-list]", drawer)?.scrollTop ?? 0
           : 0;
       copyAttributes(next, consoleEl);
       chrome.replaceChildren(...Array.from(nextChrome.childNodes));
-      if (
-        tabsBar &&
-        nextTabsBar &&
-        (typeof chrome.contains !== "function" || !chrome.contains(tabsBar))
-      ) {
+      if (tabsBarOutsideChrome) {
         copyAttributes(nextTabsBar, tabsBar);
         tabsBar.replaceChildren(...Array.from(nextTabsBar.childNodes));
       }
@@ -1309,12 +1373,17 @@
       }
       const activeAgent = consoleEl.getAttribute("data-terminal-agent") || "";
       const activeTab = consoleEl.getAttribute("data-terminal-active-tab") || "main";
+      let activeScreen = null;
       if (activeAgent) {
-        getOrSeedScreen(activeAgent, activeTab);
+        activeScreen = getOrSeedScreen(activeAgent, activeTab);
       }
       ensureTerminalResizeObserver();
       await syncTerminalDimensions();
       scheduleTerminalRender();
+      if (activeAgent && activeScreen && !activeScreen.seeded && activeScreen.seq === 0) {
+        const apiPath = consoleEl.getAttribute("data-terminal-api-path") || "";
+        scheduleEmptyScreenResync(activeAgent, activeTab, apiPath);
+      }
       syncTerminalAgentPills();
       syncMeridianToolStations();
       return true;
@@ -1450,6 +1519,7 @@
   }
 
   function closeTerminalModal(moveFocus = true) {
+    clearTerminalEmptyResync();
     const dialog = terminalDialog();
     if (!dialog || !dialog.open) return;
     if (typeof dialog.close === "function") dialog.close();
@@ -1941,9 +2011,24 @@
       syncTerminalAgentPills();
     });
 
+    function resyncTerminalAfterEventsGap() {
+      clearTerminalEmptyResync();
+      terminalScreens.clear();
+      const dialog = terminalDialog();
+      if (dialog && dialog.open) {
+        void refreshTerminal({});
+      }
+    }
+
+    if (typeof onEventsReconnected === "function") {
+      onEventsReconnected(resyncTerminalAfterEventsGap);
+    }
+    onEvent("events.resync_required", resyncTerminalAfterEventsGap);
+
     onEvent("terminal.updated", (event) => {
       if (!event || typeof event.agent_id !== "string") return;
       if (event.status === "pty_output" && typeof event.tab_id === "string" && event.chunk_b64) {
+        clearTerminalEmptyResync(screenKey(event.agent_id, event.tab_id));
         const screen = getOrSeedScreen(event.agent_id, event.tab_id);
         if (typeof event.seq === "number" && event.seq <= screen.seq) {
           return;

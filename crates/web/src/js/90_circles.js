@@ -254,7 +254,14 @@
 
   async function toggleMeridianToolPanel() {
     if (cosmosData("data-crew-empty") === "true") return;
-    if ($("[data-genesis-dialog]")?.open || $("[data-agent-edit-dialog]")?.open) return;
+    const genesisDialog = $("[data-genesis-dialog]");
+    const genesisModalOpen = Boolean(
+      genesisDialog &&
+      genesisDialog.open &&
+      typeof genesisDialog.matches === "function" &&
+      genesisDialog.matches(":modal"),
+    );
+    if (genesisModalOpen || $("[data-agent-edit-dialog]")?.open) return;
 
     const openPanel = activeToolPanelName();
     if (openPanel) {

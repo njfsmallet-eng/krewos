@@ -11,7 +11,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Component, Path};
-#[cfg(unix)]
+#[cfg(any(unix, test))]
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
@@ -168,6 +168,37 @@ struct PtyTabBuffer {
     ring: VecDeque<u8>,
     seq: u64,
     running: bool,
+    #[cfg(any(unix, test))]
+    total_bytes_written: u64,
+    #[cfg(any(unix, test))]
+    shell_ready_byte_offset: Option<u64>,
+}
+
+impl PtyTabBuffer {
+    fn new(seq: u64) -> Self {
+        Self {
+            ring: VecDeque::with_capacity(8192),
+            seq,
+            running: true,
+            #[cfg(any(unix, test))]
+            total_bytes_written: 0,
+            #[cfg(any(unix, test))]
+            shell_ready_byte_offset: None,
+        }
+    }
+
+    fn push_bytes(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            if self.ring.len() >= PTY_RINGBUFFER_MAX_BYTES {
+                self.ring.pop_front();
+            }
+            self.ring.push_back(b);
+        }
+        #[cfg(any(unix, test))]
+        {
+            self.total_bytes_written = self.total_bytes_written.saturating_add(bytes.len() as u64);
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -187,6 +218,8 @@ struct PtyTabEntry {
     master_write_fd: PtyMasterWriteFd,
     #[cfg(unix)]
     shell_ready: Arc<AtomicBool>,
+    #[cfg(unix)]
+    prompt_ready: Arc<AtomicBool>,
     #[cfg(unix)]
     has_received_input: Arc<AtomicBool>,
     child_pid: Option<u32>,
@@ -260,11 +293,24 @@ struct AgentTerminalState {
     exec_runs: VecDeque<ExecRunEntry>,
 }
 
+/// Seed `TerminalSessionManager::global_seq` from the wall clock so a container restart never
+/// resets PTY sequence numbers below a stale `screen.seq` still cached in an open browser tab,
+/// while staying well inside JavaScript's `Number.MAX_SAFE_INTEGER` (2^53 - 1).
+fn initial_terminal_global_seq() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| u64::try_from(d.as_millis()).ok())
+        .and_then(|ms| ms.checked_mul(100))
+        .filter(|&v| v > 0)
+        .unwrap_or(1)
+}
+
 /// Process-wide manager for per-agent persistent PTY tabs and live `shell_exec` runs.
 pub struct TerminalSessionManager {
     event_bus: RuntimeEventBus,
     by_agent: Arc<Mutex<BTreeMap<String, AgentTerminalState>>>,
-    global_seq: AtomicU64,
+    global_seq: Arc<AtomicU64>,
 }
 
 impl std::fmt::Debug for TerminalSessionManager {
@@ -304,7 +350,7 @@ impl TerminalSessionManager {
         Self {
             event_bus,
             by_agent: Arc::new(Mutex::new(BTreeMap::new())),
-            global_seq: AtomicU64::new(1),
+            global_seq: Arc::new(AtomicU64::new(initial_terminal_global_seq())),
         }
     }
 
@@ -320,18 +366,61 @@ impl TerminalSessionManager {
         agent_id: &str,
         secrets: &[ResolvedVaultSecret],
     ) -> Result<(), String> {
-        let has_tabs = {
+        #[cfg(unix)]
+        let pending_boot = {
             let mut guard = lock_ok(&self.by_agent);
             if let Some(state) = guard.get_mut(agent_id) {
                 state.tabs.retain(|t| lock_ok(&t.buffer).running);
-                !state.tabs.is_empty()
+                if state.tabs.is_empty() {
+                    None
+                } else {
+                    let wait_target = state
+                        .tabs
+                        .iter()
+                        .find(|t| t.id == "main")
+                        .or_else(|| state.tabs.first())
+                        .and_then(|t| {
+                            if t.prompt_ready.load(Ordering::Acquire) {
+                                None
+                            } else {
+                                let seq = lock_ok(&t.buffer).seq;
+                                Some((
+                                    Arc::clone(&t.buffer),
+                                    seq,
+                                    Arc::clone(&t.shell_ready),
+                                    Arc::clone(&t.prompt_ready),
+                                ))
+                            }
+                        });
+                    Some(wait_target)
+                }
             } else {
-                false
+                None
             }
         };
-        if has_tabs {
+        #[cfg(unix)]
+        if let Some(wait_target) = pending_boot {
+            if let Some((buffer, prev_seq, shell_ready, prompt_ready)) = wait_target {
+                wait_for_tab_output_after(&buffer, prev_seq, &shell_ready, &prompt_ready);
+            }
             let _ = self.sync_agent_tabs_secrets(config, agent_id, secrets);
             return Ok(());
+        }
+        #[cfg(not(unix))]
+        {
+            let has_tabs = {
+                let mut guard = lock_ok(&self.by_agent);
+                if let Some(state) = guard.get_mut(agent_id) {
+                    state.tabs.retain(|t| lock_ok(&t.buffer).running);
+                    !state.tabs.is_empty()
+                } else {
+                    false
+                }
+            };
+            if has_tabs {
+                let _ = self.sync_agent_tabs_secrets(config, agent_id, secrets);
+                return Ok(());
+            }
         }
         let _ = self
             .open_tab(
@@ -467,6 +556,7 @@ impl TerminalSessionManager {
                 let seq_before_spawn =
                     self.prepare_tab_buffer_for_respawn(agent_id, &spec.id, &spec.buffer);
                 let new_shell_ready = Arc::new(AtomicBool::new(false));
+                let new_prompt_ready = Arc::new(AtomicBool::new(false));
                 let new_has_received_input = Arc::new(AtomicBool::new(false));
 
                 match self.spawn_unix_pty_shell(
@@ -483,6 +573,7 @@ impl TerminalSessionManager {
                     Arc::clone(&spec.generation),
                     spec.next_gen,
                     Arc::clone(&new_shell_ready),
+                    Arc::clone(&new_prompt_ready),
                 ) {
                     Ok((new_master_fd, new_pid)) => {
                         {
@@ -500,6 +591,7 @@ impl TerminalSessionManager {
                                 entry.secrets_fingerprint = next_fp;
                                 entry.master_write_fd = new_master_fd;
                                 entry.shell_ready = Arc::clone(&new_shell_ready);
+                                entry.prompt_ready = Arc::clone(&new_prompt_ready);
                                 entry.has_received_input = new_has_received_input;
                                 entry.child_pid = new_pid;
                                 refreshed += 1;
@@ -513,6 +605,7 @@ impl TerminalSessionManager {
                                 &spec.buffer,
                                 seq_before_spawn,
                                 &new_shell_ready,
+                                &new_prompt_ready,
                             );
                         } else {
                             spec.generation
@@ -559,6 +652,10 @@ impl TerminalSessionManager {
     ) -> u64 {
         let (reset_bytes, seq) = {
             let mut buf = lock_ok(buffer);
+            #[cfg(any(unix, test))]
+            {
+                buf.shell_ready_byte_offset = None;
+            }
             if buf.ring.is_empty() {
                 return buf.seq;
             }
@@ -567,13 +664,10 @@ impl TerminalSessionManager {
             if reset.is_empty() {
                 return buf.seq;
             }
-            for &b in reset {
-                if buf.ring.len() >= PTY_RINGBUFFER_MAX_BYTES {
-                    buf.ring.pop_front();
-                }
-                buf.ring.push_back(b);
-            }
+            buf.push_bytes(reset);
             buf.seq = buf.seq.saturating_add(1);
+            self.global_seq
+                .fetch_max(buf.seq.saturating_add(1), Ordering::Relaxed);
             (reset, buf.seq)
         };
         let b64 = base64::engine::general_purpose::STANDARD.encode(reset_bytes);
@@ -669,17 +763,15 @@ impl TerminalSessionManager {
         };
 
         let initial_seq = self.global_seq.fetch_add(1, Ordering::Relaxed);
-        let buffer = Arc::new(Mutex::new(PtyTabBuffer {
-            ring: VecDeque::with_capacity(8192),
-            seq: initial_seq,
-            running: true,
-        }));
+        let buffer = Arc::new(Mutex::new(PtyTabBuffer::new(initial_seq)));
         let initial_redactor = VaultRedactor::new(secrets);
         let tab_redactor = Arc::new(RwLock::new(initial_redactor.clone()));
         let generation = Arc::new(AtomicU64::new(1));
         let secrets_fingerprint = compute_secrets_fingerprint(secrets);
         #[cfg(unix)]
         let shell_ready = Arc::new(AtomicBool::new(false));
+        #[cfg(unix)]
+        let prompt_ready = Arc::new(AtomicBool::new(false));
         #[cfg(unix)]
         let has_received_input = Arc::new(AtomicBool::new(false));
 
@@ -698,6 +790,7 @@ impl TerminalSessionManager {
             Arc::clone(&generation),
             1,
             Arc::clone(&shell_ready),
+            Arc::clone(&prompt_ready),
         )?;
 
         #[cfg(not(unix))]
@@ -708,6 +801,8 @@ impl TerminalSessionManager {
 
         #[cfg(unix)]
         let shell_ready_for_wait = Arc::clone(&shell_ready);
+        #[cfg(unix)]
+        let prompt_ready_for_wait = Arc::clone(&prompt_ready);
 
         let snapshot = {
             let mut guard = lock_ok(&self.by_agent);
@@ -717,7 +812,23 @@ impl TerminalSessionManager {
                 #[cfg(unix)]
                 kill_pty_tab_process(child_pid);
                 let snap = existing.snapshot();
+                #[cfg(unix)]
+                let existing_wait = if existing.prompt_ready.load(Ordering::Acquire) {
+                    None
+                } else {
+                    let existing_seq = lock_ok(&existing.buffer).seq;
+                    Some((
+                        Arc::clone(&existing.buffer),
+                        existing_seq,
+                        Arc::clone(&existing.shell_ready),
+                        Arc::clone(&existing.prompt_ready),
+                    ))
+                };
                 drop(guard);
+                #[cfg(unix)]
+                if let Some((buf, prev_seq, s_ready, p_ready)) = existing_wait {
+                    wait_for_tab_output_after(&buf, prev_seq, &s_ready, &p_ready);
+                }
                 return Ok(tab_snapshot_to_view(&snap, &initial_redactor));
             }
             if agent_state.tabs.len() >= MAX_PTY_TABS_PER_AGENT {
@@ -741,6 +852,8 @@ impl TerminalSessionManager {
                 #[cfg(unix)]
                 shell_ready,
                 #[cfg(unix)]
+                prompt_ready,
+                #[cfg(unix)]
                 has_received_input,
                 child_pid,
             };
@@ -759,7 +872,12 @@ impl TerminalSessionManager {
             }));
 
         #[cfg(unix)]
-        wait_for_tab_output_after(&snapshot.buffer, initial_seq, &shell_ready_for_wait);
+        wait_for_tab_output_after(
+            &snapshot.buffer,
+            initial_seq,
+            &shell_ready_for_wait,
+            &prompt_ready_for_wait,
+        );
 
         let view = tab_snapshot_to_view(&snapshot, &initial_redactor);
 
@@ -783,6 +901,7 @@ impl TerminalSessionManager {
         generation: Arc<AtomicU64>,
         expected_gen: u64,
         shell_ready: Arc<AtomicBool>,
+        prompt_ready: Arc<AtomicBool>,
     ) -> Result<(PtyMasterWriteFd, Option<u32>), OpenTabError> {
         use std::os::fd::AsRawFd;
         use std::process::Stdio;
@@ -905,6 +1024,7 @@ impl TerminalSessionManager {
         let buffer_for_reader = Arc::clone(&buffer);
         let by_agent_for_reader = Arc::clone(&self.by_agent);
         let master_write_for_reader = Arc::clone(&master_write_fd);
+        let global_seq_for_reader = Arc::clone(&self.global_seq);
 
         // Dedicated reader thread for the master PTY fd.
         std::thread::Builder::new()
@@ -919,13 +1039,16 @@ impl TerminalSessionManager {
                     }
                     let seq = {
                         let mut buf = lock_ok(&buffer_for_reader);
-                        for &b in scrubbed {
-                            if buf.ring.len() >= PTY_RINGBUFFER_MAX_BYTES {
-                                buf.ring.pop_front();
-                            }
-                            buf.ring.push_back(b);
-                        }
+                        buf.push_bytes(scrubbed);
                         buf.seq = buf.seq.saturating_add(1);
+                        global_seq_for_reader
+                            .fetch_max(buf.seq.saturating_add(1), Ordering::Relaxed);
+                        if !prompt_ready.load(Ordering::Acquire)
+                            && let Some(ready_offset) = buf.shell_ready_byte_offset
+                            && tail_has_visible_text(&buf, ready_offset)
+                        {
+                            prompt_ready.store(true, Ordering::Release);
+                        }
                         buf.seq
                     };
                     let b64 = base64::engine::general_purpose::STANDARD.encode(scrubbed);
@@ -982,6 +1105,12 @@ impl TerminalSessionManager {
                         break;
                     }
                     if !shell_ready.load(Ordering::Acquire) && pty_is_noncanonical(raw_fd) {
+                        {
+                            let mut buf = lock_ok(&buffer_for_reader);
+                            if buf.shell_ready_byte_offset.is_none() {
+                                buf.shell_ready_byte_offset = Some(buf.total_bytes_written);
+                            }
+                        }
                         shell_ready.store(true, Ordering::Release);
                     }
                     let count = n as usize;
@@ -1006,6 +1135,7 @@ impl TerminalSessionManager {
                     let mut buf = lock_ok(&buffer_for_reader);
                     buf.running = false;
                     buf.seq = buf.seq.saturating_add(1);
+                    global_seq_for_reader.fetch_max(buf.seq.saturating_add(1), Ordering::Relaxed);
                     buf.seq
                 };
                 {
@@ -2122,21 +2252,80 @@ fn wait_for_pty_shell_ready(
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, test))]
+const INITIAL_PROMPT_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(800);
+#[cfg(any(unix, test))]
+const EMPTY_PS1_GRACE_AFTER_READY: std::time::Duration = std::time::Duration::from_millis(80);
+
+#[cfg(any(unix, test))]
+fn tail_has_visible_text(buf: &PtyTabBuffer, since_byte_offset: u64) -> bool {
+    let delta = buf.total_bytes_written.saturating_sub(since_byte_offset) as usize;
+    if delta == 0 {
+        return false;
+    }
+    let take = delta.min(buf.ring.len());
+    let start = buf.ring.len().saturating_sub(take);
+    let tail: Vec<u8> = buf.ring.iter().skip(start).copied().collect();
+    !strip_ansi_for_screen_text(&tail).trim().is_empty()
+}
+
+#[cfg(any(unix, test))]
 fn wait_for_tab_output_after(
     buffer: &Arc<Mutex<PtyTabBuffer>>,
     prev_seq: u64,
     shell_ready: &Arc<AtomicBool>,
+    prompt_ready: &Arc<AtomicBool>,
 ) {
-    for _ in 0..40 {
-        let advanced = {
-            let buf = lock_ok(buffer);
-            !buf.running || (buf.seq > prev_seq && shell_ready.load(Ordering::Acquire))
-        };
-        if advanced {
+    wait_for_tab_output_after_with_timeouts(
+        buffer,
+        prev_seq,
+        shell_ready,
+        prompt_ready,
+        INITIAL_PROMPT_WAIT_TIMEOUT,
+        EMPTY_PS1_GRACE_AFTER_READY,
+    );
+}
+
+#[cfg(any(unix, test))]
+fn wait_for_tab_output_after_with_timeouts(
+    buffer: &Arc<Mutex<PtyTabBuffer>>,
+    prev_seq: u64,
+    shell_ready: &Arc<AtomicBool>,
+    prompt_ready: &Arc<AtomicBool>,
+    max_wait: std::time::Duration,
+    empty_prompt_grace: std::time::Duration,
+) {
+    let started = Instant::now();
+    let deadline = started + max_wait;
+    let mut ready_since: Option<Instant> = None;
+    loop {
+        if prompt_ready.load(Ordering::Acquire) {
             break;
         }
-        std::thread::sleep(std::time::Duration::from_millis(2));
+        let (running, advanced) = {
+            let buf = lock_ok(buffer);
+            (buf.running, buf.seq > prev_seq)
+        };
+        if !running {
+            break;
+        }
+        let now = Instant::now();
+        if shell_ready.load(Ordering::Acquire) && advanced {
+            let since = *ready_since.get_or_insert(now);
+            if now.saturating_duration_since(since) >= empty_prompt_grace {
+                break;
+            }
+        }
+        if now >= deadline {
+            break;
+        }
+        let step = if now.saturating_duration_since(started) < std::time::Duration::from_millis(100)
+        {
+            std::time::Duration::from_millis(2)
+        } else {
+            std::time::Duration::from_millis(5)
+        };
+        std::thread::sleep(step.min(deadline.saturating_duration_since(now)));
     }
 }
 
@@ -2902,11 +3091,9 @@ mod tests {
             value: secret.into(),
         }]);
         let payload = format!("\x1b[32mOUT:\x1b[0m {secret}\r\n");
-        let buffer = Arc::new(Mutex::new(PtyTabBuffer {
-            ring: payload.as_bytes().iter().copied().collect(),
-            seq: 7,
-            running: true,
-        }));
+        let mut tab_buf = PtyTabBuffer::new(7);
+        tab_buf.push_bytes(payload.as_bytes());
+        let buffer = Arc::new(Mutex::new(tab_buf));
         let entry = PtyTabEntry {
             id: "main".into(),
             title: "main".into(),
@@ -2921,6 +3108,8 @@ mod tests {
             master_write_fd: Arc::new(Mutex::new(None)),
             #[cfg(unix)]
             shell_ready: Arc::new(AtomicBool::new(true)),
+            #[cfg(unix)]
+            prompt_ready: Arc::new(AtomicBool::new(true)),
             #[cfg(unix)]
             has_received_input: Arc::new(AtomicBool::new(false)),
             child_pid: None,
@@ -2978,34 +3167,27 @@ mod tests {
         let mgr = TerminalSessionManager::new(bus);
 
         // 1. Fresh idle PTY tab (`\x1b[?2004h~ $ `) respawned after Vault secret addition:
-        let buffer = Arc::new(Mutex::new(PtyTabBuffer {
-            ring: b"\x1b[?2004h~ $ ".iter().copied().collect(),
-            seq: 2,
-            running: true,
-        }));
+        let mut init_buf = PtyTabBuffer::new(2);
+        init_buf.push_bytes(b"\x1b[?2004h~ $ ");
+        let buffer = Arc::new(Mutex::new(init_buf));
         let seq_after = mgr.prepare_tab_buffer_for_respawn("casey", "main", &buffer);
         assert_eq!(seq_after, 3);
         {
             let mut buf = lock_ok(&buffer);
-            buf.ring.extend(b"\x1b[?2004h~ $ ".iter().copied());
+            buf.push_bytes(b"\x1b[?2004h~ $ ");
             buf.seq += 1;
         }
         let raw_after_idle: Vec<u8> = lock_ok(&buffer).ring.iter().copied().collect();
         assert_eq!(strip_ansi_for_screen_text(&raw_after_idle), "~ $ ");
 
         // 2. Tab with prior command history ending at an idle prompt (`~/tooling $ ` -> `~ $ `):
-        let history_buf = Arc::new(Mutex::new(PtyTabBuffer {
-            ring: b"\x1b[?2004h~ $ cd tooling\r\n~/tooling $ "
-                .iter()
-                .copied()
-                .collect(),
-            seq: 5,
-            running: true,
-        }));
+        let mut hist_init = PtyTabBuffer::new(5);
+        hist_init.push_bytes(b"\x1b[?2004h~ $ cd tooling\r\n~/tooling $ ");
+        let history_buf = Arc::new(Mutex::new(hist_init));
         mgr.prepare_tab_buffer_for_respawn("casey", "main", &history_buf);
         {
             let mut buf = lock_ok(&history_buf);
-            buf.ring.extend(b"\x1b[?2004h~/tooling $ ".iter().copied());
+            buf.push_bytes(b"\x1b[?2004h~/tooling $ ");
         }
         let raw_after_hist: Vec<u8> = lock_ok(&history_buf).ring.iter().copied().collect();
         assert_eq!(
@@ -3014,15 +3196,13 @@ mod tests {
         );
 
         // 3. Tab with partial non-prompt output without newline preserves output on its own line:
-        let partial_buf = Arc::new(Mutex::new(PtyTabBuffer {
-            ring: b"downloading 50%".iter().copied().collect(),
-            seq: 8,
-            running: true,
-        }));
+        let mut partial_init = PtyTabBuffer::new(8);
+        partial_init.push_bytes(b"downloading 50%");
+        let partial_buf = Arc::new(Mutex::new(partial_init));
         mgr.prepare_tab_buffer_for_respawn("casey", "main", &partial_buf);
         {
             let mut buf = lock_ok(&partial_buf);
-            buf.ring.extend(b"\x1b[?2004h~ $ ".iter().copied());
+            buf.push_bytes(b"\x1b[?2004h~ $ ");
         }
         let raw_after_partial: Vec<u8> = lock_ok(&partial_buf).ring.iter().copied().collect();
         assert_eq!(
@@ -3039,15 +3219,13 @@ mod tests {
             "\x1b[?2004h~ λ ",
             "\x1b[?2004h~ > ",
         ] {
-            let custom_buf = Arc::new(Mutex::new(PtyTabBuffer {
-                ring: prompt.as_bytes().iter().copied().collect(),
-                seq: 10,
-                running: true,
-            }));
+            let mut custom_init = PtyTabBuffer::new(10);
+            custom_init.push_bytes(prompt.as_bytes());
+            let custom_buf = Arc::new(Mutex::new(custom_init));
             mgr.prepare_tab_buffer_for_respawn("ash", "main", &custom_buf);
             {
                 let mut buf = lock_ok(&custom_buf);
-                buf.ring.extend(prompt.as_bytes().iter().copied());
+                buf.push_bytes(prompt.as_bytes());
             }
             let raw_after: Vec<u8> = lock_ok(&custom_buf).ring.iter().copied().collect();
             let expected = strip_ansi_for_screen_text(prompt.as_bytes());
@@ -3162,6 +3340,97 @@ mod tests {
             slave_flags & libc::FD_CLOEXEC,
             0,
             "PTY slave fd must have FD_CLOEXEC set"
+        );
+    }
+
+    #[test]
+    fn terminal_session_manager_seq_is_monotonic_across_restarts_and_js_safe() {
+        const JS_MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
+        let first = TerminalSessionManager::new(RuntimeEventBus::new());
+        let first_seq = first.global_seq.load(Ordering::Relaxed);
+        assert!(
+            first_seq > 1,
+            "expected wall-clock seeded seq, got {first_seq}"
+        );
+        assert!(
+            first_seq < JS_MAX_SAFE_INTEGER / 10,
+            "initial global_seq {first_seq} must stay comfortably inside JS Number.MAX_SAFE_INTEGER"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let restarted = TerminalSessionManager::new(RuntimeEventBus::new());
+        let restarted_seq = restarted.global_seq.load(Ordering::Relaxed);
+        assert!(
+            restarted_seq > first_seq,
+            "restarted TerminalSessionManager seq ({restarted_seq}) must strictly exceed previous instance seq ({first_seq})"
+        );
+    }
+
+    #[test]
+    fn wait_for_tab_output_waits_for_visible_prompt_after_ansi_only_chunk() {
+        let buffer = Arc::new(Mutex::new(PtyTabBuffer::new(10)));
+        let shell_ready = Arc::new(AtomicBool::new(false));
+        let prompt_ready = Arc::new(AtomicBool::new(false));
+
+        let buf_writer = Arc::clone(&buffer);
+        let shell_writer = Arc::clone(&shell_ready);
+        let prompt_writer = Arc::clone(&prompt_ready);
+        let handle = std::thread::spawn(move || {
+            // 1. First read after readline disables ICANON contains only bracketed-paste ANSI.
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            {
+                let mut buf = lock_ok(&buf_writer);
+                buf.shell_ready_byte_offset = Some(buf.total_bytes_written);
+                buf.push_bytes(b"\x1b[?2004h");
+                buf.seq += 1;
+                assert!(
+                    !tail_has_visible_text(&buf, buf.shell_ready_byte_offset.unwrap_or(0)),
+                    "ANSI-only bracketed paste enable must not be mistaken for a visible prompt"
+                );
+            }
+            shell_writer.store(true, Ordering::Release);
+
+            // 2. Visible prompt arrives in a subsequent read 35ms later.
+            std::thread::sleep(std::time::Duration::from_millis(35));
+            {
+                let mut buf = lock_ok(&buf_writer);
+                buf.push_bytes(b"~ $ ");
+                buf.seq += 1;
+                assert!(tail_has_visible_text(
+                    &buf,
+                    buf.shell_ready_byte_offset.unwrap_or(0)
+                ));
+            }
+            prompt_writer.store(true, Ordering::Release);
+        });
+
+        wait_for_tab_output_after(&buffer, 10, &shell_ready, &prompt_ready);
+        handle.join().expect("writer thread");
+
+        let raw: Vec<u8> = lock_ok(&buffer).ring.iter().copied().collect();
+        assert_eq!(strip_ansi_for_screen_text(&raw), "~ $ ");
+        assert!(prompt_ready.load(Ordering::Acquire));
+
+        // 3. Empty `PS1=""` (shell_ready + ANSI-only output, no visible chars) exits after the
+        //    short empty-prompt grace window instead of blocking for the full max_wait timeout.
+        let empty_ps1_buf = Arc::new(Mutex::new({
+            let mut b = PtyTabBuffer::new(20);
+            b.shell_ready_byte_offset = Some(0);
+            b.push_bytes(b"\x1b[?2004h");
+            b.seq = 21;
+            b
+        }));
+        let started = Instant::now();
+        wait_for_tab_output_after_with_timeouts(
+            &empty_ps1_buf,
+            20,
+            &Arc::new(AtomicBool::new(true)),
+            &Arc::new(AtomicBool::new(false)),
+            std::time::Duration::from_millis(500),
+            std::time::Duration::from_millis(25),
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(250),
+            "empty PS1 grace wait should return promptly instead of waiting full max_wait"
         );
     }
 }

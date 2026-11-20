@@ -1466,3 +1466,63 @@ async fn pty_tab_exposes_xdg_data_dirs_and_supports_tab_completion() {
         "Tab completion must not emit `command not found`, got: {last_screen:?}"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn get_ui_terminal_includes_initial_prompt_on_slow_bashrc_without_enter() {
+    let (state, _dir) = test_state_with_terminal();
+    let morgan_id = create_agent_in_store(&state, "Morgan").await;
+    let shell_cfg = state
+        .shell_exec_config()
+        .expect("shell_exec config")
+        .clone();
+
+    let agent_home = shell_cfg.workspace_root().join(&morgan_id);
+    std::fs::create_dir_all(&agent_home).expect("create agent home");
+    // Simulate cold container startup / completion sourcing taking > 80ms (150ms) before the
+    // first prompt is rendered. A single `GET /ui/terminal` request must already include the
+    // rendered prompt in `data-terminal-tab-buffer` without pressing Enter or polling.
+    std::fs::write(agent_home.join(".bashrc"), "sleep 0.15\n").expect("write slow .bashrc");
+
+    let leptos_opts = leptos::config::LeptosOptions::builder()
+        .output_name("krewos")
+        .build();
+    let router = app_router(leptos_opts, state.clone());
+
+    let resp = router
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/ui/terminal?agent={morgan_id}&tab=main"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let html_bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let html = String::from_utf8(html_bytes.to_vec()).unwrap();
+
+    let marker = "data-terminal-tab-buffer=\"";
+    let start = html
+        .find(marker)
+        .expect("response must include data-terminal-tab-buffer")
+        + marker.len();
+    let end = html[start..]
+        .find('"')
+        .expect("closing quote for data-terminal-tab-buffer")
+        + start;
+    let b64 = &html[start..end];
+    assert!(
+        !b64.is_empty(),
+        "initial GET /ui/terminal must include non-empty data-terminal-tab-buffer even when shell startup takes 150ms"
+    );
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(b64)
+        .expect("valid base64 buffer");
+    let screen = krewos_runtime::terminal::strip_ansi_for_screen_text(&decoded);
+    assert!(
+        screen.contains("~ $"),
+        "expected initial GET /ui/terminal buffer to contain `~ $` prompt without pressing Enter, got: {screen:?}"
+    );
+}

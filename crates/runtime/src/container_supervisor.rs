@@ -842,6 +842,8 @@ async fn write_ws_frame<W: AsyncWrite + Unpin>(
 pub struct ContainerSupervisorHandle {
     #[cfg(unix)]
     shutdown_tx: Option<tokio::sync::watch::Sender<bool>>,
+    #[cfg(unix)]
+    nginx_started: bool,
 }
 
 impl ContainerSupervisorHandle {
@@ -849,7 +851,26 @@ impl ContainerSupervisorHandle {
         Self {
             #[cfg(unix)]
             shutdown_tx: None,
+            #[cfg(unix)]
+            nginx_started: false,
         }
+    }
+
+    /// Start the unprivileged in-container `nginx` TLS reverse proxy once the runtime HTTP
+    /// listener is bound, avoiding a startup `502 Bad Gateway` window during restarts.
+    pub fn start_nginx(&mut self) -> Result<(), String> {
+        #[cfg(unix)]
+        {
+            if self.nginx_started {
+                return Ok(());
+            }
+            let Some(shutdown_tx) = self.shutdown_tx.as_ref() else {
+                return Ok(());
+            };
+            unix_supervisor::spawn_and_supervise_nginx(shutdown_tx.clone())?;
+            self.nginx_started = true;
+        }
+        Ok(())
     }
 
     pub fn shutdown(&mut self) {
@@ -1337,18 +1358,6 @@ mod unix_supervisor {
 
         provision_tls_certificates(&data_dir, &nginx_tls_dir)?;
 
-        let mut nginx_child = spawn_as_user(
-            "/usr/sbin/nginx",
-            &["-g", "daemon off;", "-c", "/etc/nginx/nginx.conf"],
-            DEFAULT_NGINX_UID,
-            DEFAULT_NGINX_GID,
-            &[
-                ("PATH", "/usr/local/bin:/usr/bin:/bin"),
-                ("HOME", DEFAULT_NGINX_RUNTIME_DIR),
-                ("LANG", "C.UTF-8"),
-            ],
-        )?;
-
         let token = internal_browser_mcp_token().to_string();
         let browser_enabled = browser_enabled_from_lookup(|k| std::env::var(k).ok());
         let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
@@ -1363,17 +1372,11 @@ mod unix_supervisor {
             tokio::spawn(async move {
                 loop {
                     tokio::select! {
-                        _ = shutdown_rx.changed() => {
-                            if *shutdown_rx.borrow() {
+                        changed = shutdown_rx.changed() => {
+                            if changed.is_err() || *shutdown_rx.borrow() {
                                 terminate_browser_children(&mut xvnc, &mut openbox, &mut mcp).await;
-                                let _ = nginx_child.kill().await;
                                 break;
                             }
-                        }
-                        status = nginx_child.wait() => {
-                            tracing::error!(?status, "nginx exited inside container; initiating shutdown");
-                            terminate_browser_children(&mut xvnc, &mut openbox, &mut mcp).await;
-                            std::process::exit(1);
                         }
                         _ = xvnc.wait() => {
                             if *shutdown_rx.borrow() {
@@ -1406,23 +1409,51 @@ mod unix_supervisor {
                     }
                 }
             });
-        } else {
-            tokio::spawn(async move {
-                tokio::select! {
-                    _ = shutdown_rx.changed() => {
-                        let _ = nginx_child.kill().await;
-                    }
-                    status = nginx_child.wait() => {
-                        tracing::error!(?status, "nginx exited inside container; initiating shutdown");
-                        std::process::exit(1);
-                    }
-                }
-            });
         }
 
         Ok(ContainerSupervisorHandle {
             shutdown_tx: Some(shutdown_tx),
+            nginx_started: false,
         })
+    }
+
+    pub(super) fn spawn_and_supervise_nginx(
+        shutdown_tx: tokio::sync::watch::Sender<bool>,
+    ) -> Result<(), String> {
+        let mut nginx_child = spawn_as_user(
+            "/usr/sbin/nginx",
+            &["-g", "daemon off;", "-c", "/etc/nginx/nginx.conf"],
+            DEFAULT_NGINX_UID,
+            DEFAULT_NGINX_GID,
+            &[
+                ("PATH", "/usr/local/bin:/usr/bin:/bin"),
+                ("HOME", DEFAULT_NGINX_RUNTIME_DIR),
+                ("LANG", "C.UTF-8"),
+            ],
+        )?;
+        let mut shutdown_rx = shutdown_tx.subscribe();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    changed = shutdown_rx.changed() => {
+                        if changed.is_err() || *shutdown_rx.borrow() {
+                            let _ = nginx_child.kill().await;
+                            break;
+                        }
+                    }
+                    status = nginx_child.wait() => {
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
+                        tracing::error!(?status, "nginx exited inside container; initiating shutdown");
+                        let _ = shutdown_tx.send(true);
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        std::process::exit(1);
+                    }
+                }
+            }
+        });
+        Ok(())
     }
 
     async fn spawn_browser_stack(
@@ -1831,5 +1862,23 @@ mod tests {
                 .expect("bridge did not terminate on invalid ping")
                 .expect("bridge join");
         }
+    }
+
+    #[test]
+    fn main_binds_http_listener_before_starting_nginx_proxy() {
+        let main_src = include_str!("main.rs");
+        let bind_pos = main_src
+            .find("TcpListener::bind(&addr)")
+            .expect("main.rs must bind HTTP listener");
+        let start_nginx_pos = main_src
+            .find("start_nginx()")
+            .expect("main.rs must start nginx explicitly after binding HTTP listener");
+        let serve_pos = main_src
+            .find("axum::serve(listener")
+            .expect("main.rs must call axum::serve");
+        assert!(
+            bind_pos < start_nginx_pos && start_nginx_pos < serve_pos,
+            "nginx must start only after TcpListener::bind succeeds so container restarts do not serve 502 Bad Gateway to reconnecting EventSource clients"
+        );
     }
 }

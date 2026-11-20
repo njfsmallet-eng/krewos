@@ -239,9 +239,29 @@ fn browser_transitions_keep_panel_opaque_preserve_live_iframe_and_bridge_clipboa
             && agent_pool.contains("ROOT_BG_PIXEL = 0x06070an")
             && agent_pool.contains("--load-extension=")
             && agent_pool.contains("obsidian-theme")
+            && agent_pool.contains("dismissStartupThemeInfobar")
             && agent_pool.contains("mode: 0o2770")
             && agent_pool.contains("fs.chmodSync(downloadDir, 0o2770)"),
-        "krewosAgentPool.js must use --remote-debugging-pipe (no TCP CDP port), multiarch X11 FFI, dynamic X11 window sizing, dark mode flags, obsidian Chromium theme extension (--load-extension), --bg-canvas root bg (0x06070a), disabled Chromium CSD window buttons (custom_chrome_frame = false), and 0o2770 group-shared downloadDir permissions"
+        "krewosAgentPool.js must use --remote-debugging-pipe (no TCP CDP port), multiarch X11 FFI, dynamic X11 window sizing, dark mode flags, obsidian Chromium theme extension (--load-extension) with startup theme-infobar dismissal, --bg-canvas root bg (0x06070a), disabled Chromium CSD window buttons (custom_chrome_frame = false), and 0o2770 group-shared downloadDir permissions"
+    );
+
+    let spawn_body = agent_pool
+        .split("async function spawnAgentEntry(")
+        .nth(1)
+        .and_then(|tail| tail.split("\nasync function resolveCall(").next())
+        .expect("spawnAgentEntry body");
+    let dismiss_pos = spawn_body
+        .find("await dismissStartupThemeInfobar(browserContext);")
+        .expect("spawnAgentEntry must invoke dismissStartupThemeInfobar(browserContext)");
+    let ctx_pos = spawn_body
+        .find("const context = new pwDeps.Context(browserContext,")
+        .expect("spawnAgentEntry must construct pwDeps.Context");
+    let sync_pos = spawn_body
+        .find("syncX11Stacking();")
+        .expect("spawnAgentEntry must invoke syncX11Stacking()");
+    assert!(
+        dismiss_pos < ctx_pos && ctx_pos < sync_pos,
+        "dismissStartupThemeInfobar must replace the startup about:blank tab before Playwright Context attaches and before raising the X11 window"
     );
 
     let theme_manifest_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))

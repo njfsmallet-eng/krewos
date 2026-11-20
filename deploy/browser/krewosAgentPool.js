@@ -407,6 +407,41 @@ async function evictLruIfNeeded(incomingAgentId) {
   }
 }
 
+async function dismissStartupThemeInfobar(browserContext) {
+  if (!fs.existsSync(path.join(THEME_EXTENSION_DIR, "manifest.json"))) return;
+  const pages = browserContext.pages();
+  if (pages.length !== 1) return;
+  const initialPage = pages[0];
+  if (!initialPage || initialPage.url() !== "about:blank") return;
+
+  // Chromium attaches ThemeInstalledInfoBarDelegate ("Installed theme ... Undo") to the single
+  // initial startup tab when loading an unpacked theme via --load-extension. Wait briefly until
+  // the infobar expands browser chrome height (~86px -> ~134px, threshold 115px), then swap the
+  // startup about:blank tab for a fresh one so the per-tab infobar disappears while the theme stays active.
+  const deadline = Date.now() + 1200;
+  while (Date.now() < deadline) {
+    try {
+      const chromeH = await initialPage.evaluate(() => window.outerHeight - window.innerHeight);
+      if (typeof chromeH === "number" && chromeH >= 115) break;
+    } catch (_) {
+      return;
+    }
+    await new Promise((r) => setTimeout(r, 50));
+  }
+
+  try {
+    const currentPages = browserContext.pages();
+    if (
+      currentPages.length === 1 &&
+      currentPages[0] === initialPage &&
+      initialPage.url() === "about:blank"
+    ) {
+      await browserContext.newPage();
+      await initialPage.close();
+    }
+  } catch (_) {}
+}
+
 async function spawnAgentEntry(agentId, profileDir, cwd, config, clientInfo, pwDeps) {
   await evictLruIfNeeded(agentId);
   prepareProfileDir(profileDir, cwd);
@@ -494,17 +529,8 @@ async function spawnAgentEntry(agentId, profileDir, cwd, config, clientInfo, pwD
         await route.continue();
       } catch (_) {}
     });
-    const context = new pwDeps.Context(browserContext, {
-      config,
-      sessionLog: void 0,
-      cwd,
-      onWebMCPToolsChanged: () => {},
-    });
-    context._clientWorkspace = cwd;
     entry.browser = browser;
     entry.browserContext = browserContext;
-    entry.context = context;
-    entries.set(agentId, entry);
 
     for (let i = 0; i < 20; i++) {
       const winId = findWindowForEntry(entry);
@@ -514,6 +540,18 @@ async function spawnAgentEntry(agentId, profileDir, cwd, config, clientInfo, pwD
       }
       await new Promise((r) => setTimeout(r, 50));
     }
+
+    await dismissStartupThemeInfobar(browserContext);
+
+    const context = new pwDeps.Context(browserContext, {
+      config,
+      sessionLog: void 0,
+      cwd,
+      onWebMCPToolsChanged: () => {},
+    });
+    context._clientWorkspace = cwd;
+    entry.context = context;
+    entries.set(agentId, entry);
     syncX11Stacking();
     return entry;
   } catch (err) {

@@ -1543,11 +1543,31 @@ class MockElement {
   }
   append(...nodes) {
     for (const n of nodes) {
-      if (n && typeof n === "object") n.parentNode = this;
+      if (n && typeof n === "object") {
+        if (n.parentNode && Array.isArray(n.parentNode.childNodes)) {
+          const idx = n.parentNode.childNodes.indexOf(n);
+          if (idx >= 0) n.parentNode.childNodes.splice(idx, 1);
+        }
+        n.parentNode = this;
+      }
       this.childNodes.push(n);
     }
   }
+  contains(target) {
+    if (!target) return false;
+    let cur = target;
+    while (cur) {
+      if (cur === this) return true;
+      cur = cur.parentNode || null;
+    }
+    return false;
+  }
   replaceChildren(...nodes) {
+    for (const old of this.childNodes) {
+      if (old && typeof old === "object" && old.parentNode === this) {
+        old.parentNode = null;
+      }
+    }
     this.childNodes = [];
     this.append(...nodes);
   }
@@ -1564,15 +1584,20 @@ class MockElement {
     return this.attrs.has(name);
   }
   matches(sel) {
-    if (sel.startsWith("[") && sel.endsWith("]")) {
-      const inner = sel.slice(1, -1);
+    const attrs = sel.match(/\[[^\]]+\]/g);
+    if (!attrs || attrs.join("") !== sel) return false;
+    for (const part of attrs) {
+      const inner = part.slice(1, -1);
       const eq = inner.indexOf("=");
-      if (eq < 0) return this.hasAttribute(inner);
-      const key = inner.slice(0, eq);
-      const val = inner.slice(eq + 1).replace(/^"|"$/g, "");
-      return this.getAttribute(key) === val;
+      if (eq < 0) {
+        if (!this.hasAttribute(inner)) return false;
+      } else {
+        const key = inner.slice(0, eq);
+        const val = inner.slice(eq + 1).replace(/^"|"$/g, "");
+        if (this.getAttribute(key) !== val) return false;
+      }
     }
-    return false;
+    return true;
   }
   query(sel) {
     const parts = sel.split(",").map((s) => s.trim());
@@ -1648,7 +1673,14 @@ const dialog = new MockElement("dialog", {
 dialog.open = true;
 dialog.append(consoleEl);
 
-const nextTabNode = new MockElement("div", { "data-terminal-tab-group": "", "data-terminal-tab-id": "tab-2" });
+const nextTabNode = new MockElement("div", {
+  "data-terminal-tab-group": "",
+  "data-terminal-tab-agent": "casey",
+  "data-terminal-tab-id": "tab-2",
+  "data-terminal-tab-seq": "12",
+  "data-terminal-tab-buffer": Buffer.from("\x1b[?2004h~ $ ", "utf8").toString("base64"),
+});
+const nextNewTabBtn = new MockElement("button", { "data-terminal-tab-new": "" }, ["+"]);
 const nextFrag = new MockElement("div", {}, [
   new MockElement(
     "div",
@@ -1661,7 +1693,7 @@ const nextFrag = new MockElement("div", {}, [
     [
       new MockElement("div", { "data-terminal-chrome": "" }, [
         "new-chrome",
-        new MockElement("div", { "data-terminal-tabs-bar": "" }, [nextTabNode]),
+        new MockElement("div", { "data-terminal-tabs-bar": "" }, [nextTabNode, nextNewTabBtn]),
       ]),
       new MockElement("aside", { "data-terminal-drawer": "" }, ["new-drawer"]),
       new MockElement("pre", { "data-terminal-screen-fallback": "" }),
@@ -1701,6 +1733,9 @@ const sandbox = {
   $$: () => [],
   cssEscape: (v) => String(v),
   copyAttributes(src, dst) {
+    for (const k of Array.from(dst.attrs.keys())) {
+      if (!src.hasAttribute(k)) dst.removeAttribute(k);
+    }
     for (const [k, v] of src.attrs.entries()) dst.setAttribute(k, v);
   },
   getHtml: async () => nextFrag,
@@ -1771,8 +1806,14 @@ assert.equal(consoleEl.query("[data-terminal-viewport]"), viewportBefore, "viewp
 assert.equal(consoleEl.query("[data-terminal-canvas]"), canvasBefore, "canvas must never be replaced on refresh");
 const updatedTabsBar = consoleEl.query("[data-terminal-tabs-bar]");
 assert.ok(updatedTabsBar, "tabs bar must remain inside merged chrome after refresh");
-assert.equal(updatedTabsBar.childNodes.length, 1);
+assert.equal(updatedTabsBar.childNodes.length, 2, "refreshTerminal must preserve both tab groups and the '+' button inside [data-terminal-tabs-bar]");
 assert.equal(updatedTabsBar.childNodes[0].getAttribute("data-terminal-tab-id"), "tab-2", "tabs bar must patch in place");
+assert.ok(consoleEl.query("[data-terminal-tab-new]"), "'+' new-tab button must stay in live DOM after refresh");
+assert.equal(
+  sandbox.__test.getOrSeedScreen("casey", "tab-2").tailText(5),
+  "~ $",
+  "refreshTerminal must seed the initial prompt from the live [data-terminal-tab-group] buffer without pressing Enter",
+);
 "##;
 
     let output = match Command::new("node")
@@ -1826,15 +1867,16 @@ import vm from "node:vm";
 const circlesSrc = fs.readFileSync(path.join(process.cwd(), "src/js/90_circles.js"), "utf8");
 const browserSrc = fs.readFileSync(path.join(process.cwd(), "src/js/93_browser.js"), "utf8");
 
-function makeDialog(selector) {
+function makeDialog(selector, initialOpen = false) {
   return {
     selector,
-    open: false,
-    showModal() { this.open = true; },
-    close() { this.open = false; },
+    open: initialOpen,
+    modal: false,
+    showModal() { this.open = true; this.modal = true; },
+    close() { this.open = false; this.modal = false; },
     setAttribute(k) { if (k === "open") this.open = true; },
-    removeAttribute(k) { if (k === "open") this.open = false; },
-    matches() { return false; },
+    removeAttribute(k) { if (k === "open") { this.open = false; this.modal = false; } },
+    matches(sel) { return sel === ":modal" && this.open && this.modal; },
   };
 }
 
@@ -1846,7 +1888,9 @@ const dialogs = {
   "[data-terminal-dialog]": makeDialog("[data-terminal-dialog]"),
   "[data-permissions-dialog]": makeDialog("[data-permissions-dialog]"),
   "[data-diff-dialog]": makeDialog("[data-diff-dialog]"),
-  "[data-genesis-dialog]": makeDialog("[data-genesis-dialog]"),
+  // Matches SSR (`<dialog data-genesis-dialog open>` inside folded `<details data-genesis>`):
+  // `open` is true inline, while `:modal` is only true when opened via `showModal()`.
+  "[data-genesis-dialog]": makeDialog("[data-genesis-dialog]", true),
   "[data-agent-edit-dialog]": makeDialog("[data-agent-edit-dialog]"),
 };
 
@@ -2021,6 +2065,16 @@ for (const l of winListeners) {
   }
 }
 assert.equal(dialogs["[data-terminal-dialog]"].open, true);
+
+// 8. When Genesis dialog is actually open as a modal (`:modal`), Ctrl+J stays suppressed.
+dialogs["[data-terminal-dialog]"].open = false;
+dialogs["[data-genesis-dialog]"].showModal();
+assert.equal(await pressKey({ key: "j", ctrlKey: true }), true);
+assert.equal(dialogs["[data-terminal-dialog]"].open, false);
+dialogs["[data-genesis-dialog]"].close();
+dialogs["[data-genesis-dialog]"].open = true; // folded back inline via `dialog.show()`
+assert.equal(await pressKey({ key: "j", ctrlKey: true }), true);
+assert.equal(dialogs["[data-terminal-dialog]"].open, true);
 "##;
 
     let output = match Command::new("node")
@@ -2037,6 +2091,716 @@ assert.equal(dialogs["[data-terminal-dialog]"].open, true);
     assert!(
         output.status.success(),
         "Ctrl+J panel toggle harness failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn events_source_reconnects_after_permanent_close_and_resyncs_terminal() {
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = r##"
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import vm from "node:vm";
+
+const eventsSrc = fs.readFileSync(path.join(process.cwd(), "src/js/30_events.js"), "utf8");
+const termSrc = fs.readFileSync(path.join(process.cwd(), "src/js/96_terminal.js"), "utf8");
+
+class MockEventSource {
+  static CONNECTING = 0;
+  static OPEN = 1;
+  static CLOSED = 2;
+  constructor(url) {
+    this.url = url;
+    this.readyState = MockEventSource.CONNECTING;
+    this.closed = false;
+    this.onopen = null;
+    this.onerror = null;
+    this.onmessage = null;
+    createdSources.push(this);
+  }
+  close() {
+    this.closed = true;
+    this.readyState = MockEventSource.CLOSED;
+  }
+}
+
+const createdSources = [];
+const timers = [];
+let nextTimerId = 1;
+let refreshViewCalls = 0;
+let terminalHtmlFetches = 0;
+
+class MockElement {
+  constructor(tag, attrs = {}, children = []) {
+    this.tagName = tag.toUpperCase();
+    this.attrs = new Map(Object.entries(attrs));
+    this.childNodes = [];
+    for (const c of children) this.append(c);
+  }
+  append(...nodes) {
+    for (const n of nodes) {
+      if (n && typeof n === "object") {
+        if (n.parentNode && Array.isArray(n.parentNode.childNodes)) {
+          const idx = n.parentNode.childNodes.indexOf(n);
+          if (idx >= 0) n.parentNode.childNodes.splice(idx, 1);
+        }
+        n.parentNode = this;
+      }
+      this.childNodes.push(n);
+    }
+  }
+  contains(target) {
+    if (!target) return false;
+    let cur = target;
+    while (cur) {
+      if (cur === this) return true;
+      cur = cur.parentNode || null;
+    }
+    return false;
+  }
+  replaceChildren(...nodes) {
+    for (const old of this.childNodes) {
+      if (old && typeof old === "object" && old.parentNode === this) {
+        old.parentNode = null;
+      }
+    }
+    this.childNodes = [];
+    this.append(...nodes);
+  }
+  getAttribute(name) {
+    return this.attrs.has(name) ? String(this.attrs.get(name)) : null;
+  }
+  setAttribute(name, val) {
+    this.attrs.set(name, String(val));
+  }
+  removeAttribute(name) {
+    this.attrs.delete(name);
+  }
+  hasAttribute(name) {
+    return this.attrs.has(name);
+  }
+  matches(sel) {
+    const attrs = sel.match(/\[[^\]]+\]/g);
+    if (!attrs || attrs.join("") !== sel) return false;
+    for (const part of attrs) {
+      const inner = part.slice(1, -1);
+      const eq = inner.indexOf("=");
+      if (eq < 0) {
+        if (!this.hasAttribute(inner)) return false;
+      } else {
+        const key = inner.slice(0, eq);
+        const val = inner.slice(eq + 1).replace(/^"|"$/g, "");
+        if (this.getAttribute(key) !== val) return false;
+      }
+    }
+    return true;
+  }
+  query(sel) {
+    const parts = sel.split(",").map((s) => s.trim());
+    const walk = (node) => {
+      if (!node || typeof node !== "object") return null;
+      for (const p of parts) {
+        if (node.matches && node.matches(p)) return node;
+      }
+      for (const c of node.childNodes || []) {
+        const hit = walk(c);
+        if (hit) return hit;
+      }
+      return null;
+    };
+    return walk(this);
+  }
+}
+
+const mockCtx = {
+  font: "",
+  fillStyle: "",
+  strokeStyle: "",
+  lineWidth: 1,
+  globalAlpha: 1,
+  textBaseline: "top",
+  save() {},
+  restore() {},
+  scale() {},
+  clearRect() {},
+  measureText() { return { width: 7 }; },
+  fillRect() {},
+  fillText() {},
+  strokeRect() {},
+};
+
+const canvas = new MockElement("canvas", { "data-terminal-canvas": "" });
+canvas.width = 800;
+canvas.height = 400;
+canvas.getContext = () => mockCtx;
+
+const viewport = new MockElement("div", { "data-terminal-viewport": "" }, [canvas]);
+viewport.getBoundingClientRect = () => ({ width: 800, height: 400 });
+
+const tabGroup = new MockElement("div", {
+  "data-terminal-tab-group": "",
+  "data-terminal-tab-agent": "morgan",
+  "data-terminal-tab-id": "main",
+  "data-terminal-tab-seq": "50",
+  "data-terminal-tab-buffer": Buffer.from("\x1b[?2004h~ $ old\r\n~ $ ", "utf8").toString("base64"),
+});
+const chrome = new MockElement("div", { "data-terminal-chrome": "" }, [
+  new MockElement("div", { "data-terminal-tabs-bar": "" }, [tabGroup]),
+]);
+const drawer = new MockElement("aside", { "data-terminal-drawer": "" });
+const fallback = new MockElement("pre", { "data-terminal-screen-fallback": "" });
+
+const consoleEl = new MockElement(
+  "div",
+  {
+    "data-terminal-console": "",
+    "data-terminal-agent": "morgan",
+    "data-terminal-hue": "20",
+    "data-terminal-active-tab": "main",
+    "data-terminal-api-path": "/api/agents/morgan/terminal",
+    "data-terminal-active-item-path": "/api/agents/morgan/terminal/tabs/main",
+  },
+  [chrome, viewport, drawer, fallback],
+);
+
+const dialog = new MockElement("dialog", {
+  "data-terminal-dialog": "",
+  "data-terminal-ui-path": "/ui/terminal",
+});
+dialog.open = true;
+dialog.append(consoleEl);
+
+const rootEl = new MockElement("main", {
+  "data-cosmos": "",
+  "data-runtime-events-sse": "/api/events",
+  "data-event-cursor": "42",
+});
+
+const sandbox = {
+  Map,
+  Set,
+  WeakSet,
+  Array,
+  Object,
+  Math,
+  Number,
+  String,
+  Boolean,
+  URLSearchParams,
+  Buffer,
+  Uint8Array,
+  TextDecoder,
+  TextEncoder,
+  atob: (s) => Buffer.from(s, "base64").toString("binary"),
+  btoa: (s) => Buffer.from(s, "binary").toString("base64"),
+  Element: MockElement,
+  HTMLTextAreaElement: class {},
+  EventSource: MockEventSource,
+  window: {
+    EventSource: MockEventSource,
+    devicePixelRatio: 1,
+    addEventListener() {},
+  },
+  document: {
+    activeElement: null,
+    hidden: false,
+    addEventListener() {},
+    fonts: null,
+  },
+  console,
+  requestAnimationFrame: (fn) => { fn(); return 1; },
+  setTimeout: (fn, delay) => {
+    const id = nextTimerId++;
+    timers.push({ id, fn, delay, cleared: false });
+    return id;
+  },
+  clearTimeout: (id) => {
+    const t = timers.find((x) => x.id === id);
+    if (t) t.cleared = true;
+  },
+  cosmosRoot: () => rootEl,
+  cosmosData: (attr) => rootEl.getAttribute(attr) || "",
+  refreshView: () => { refreshViewCalls += 1; },
+  $: (sel, root) => (root ? root.query(sel) : dialog.query(sel)),
+  $$: () => [],
+  cssEscape: (v) => String(v),
+  copyAttributes(src, dst) {
+    for (const key of Array.from(dst.attrs.keys())) {
+      if (!src.hasAttribute(key)) dst.removeAttribute(key);
+    }
+    for (const [k, v] of src.attrs.entries()) dst.setAttribute(k, v);
+  },
+  getHtml: async () => {
+    terminalHtmlFetches += 1;
+    const nextGroup = new MockElement("div", {
+      "data-terminal-tab-group": "",
+      "data-terminal-tab-agent": "morgan",
+      "data-terminal-tab-id": "main",
+      "data-terminal-tab-seq": "2",
+      "data-terminal-tab-buffer": Buffer.from("\x1b[?2004h~ $ ", "utf8").toString("base64"),
+    });
+    return new MockElement("div", {}, [
+      new MockElement(
+        "div",
+        {
+          "data-terminal-console": "",
+          "data-terminal-agent": "morgan",
+          "data-terminal-hue": "20",
+          "data-terminal-active-tab": "main",
+          "data-terminal-api-path": "/api/agents/morgan/terminal",
+          "data-terminal-active-item-path": "/api/agents/morgan/terminal/tabs/main",
+        },
+        [
+          new MockElement("div", { "data-terminal-chrome": "" }, [
+            new MockElement("div", { "data-terminal-tabs-bar": "" }, [nextGroup]),
+          ]),
+          new MockElement("aside", { "data-terminal-drawer": "" }),
+          new MockElement("pre", { "data-terminal-screen-fallback": "" }),
+        ],
+      ),
+    ]);
+  },
+  getJson: async () => ({ ok: true, json: {} }),
+  postJson: async () => ({ ok: true, json: {} }),
+  sendJson: async () => ({ ok: true, json: {} }),
+  syncMeridianToolStations() {},
+  switchCosmosToAgent: async () => true,
+  syncOrbitPause() {},
+  closeCreateMenu() {},
+  closeOtherConsoles() {},
+  focusComposerMessage() {},
+  forwardMeridianBackdropClick() {},
+};
+vm.createContext(sandbox);
+vm.runInContext(
+  `(() => {\n${eventsSrc}\n${termSrc}\nwireTerminal();\nconnectEvents();\nglobalThis.__test = { getOrSeedScreen, terminalScreens };\n})();`,
+  sandbox,
+);
+
+assert.equal(createdSources.length, 1, "initial connectEvents must open one EventSource");
+const first = createdSources[0];
+first.readyState = MockEventSource.OPEN;
+first.onopen();
+
+// Pre-restart terminal screen cached with seq=50.
+const preRestart = sandbox.__test.getOrSeedScreen("morgan", "main");
+assert.equal(preRestart.seq, 50);
+assert.equal(preRestart.tailText(5), "~ $ old\n~ $");
+
+// Simulate container restart: nginx returns 502 Bad Gateway -> browser transitions EventSource
+// permanently to CLOSED (readyState === 2) and invokes onerror.
+first.readyState = MockEventSource.CLOSED;
+first.onerror();
+
+const pendingReconnect = timers.filter((t) => !t.cleared);
+assert.ok(
+  pendingReconnect.length >= 1,
+  "30_events.js must schedule a reconnect timer when EventSource transitions permanently to CLOSED (e.g. HTTP 502 on container restart)",
+);
+
+// Fire reconnect timer -> must open a fresh EventSource.
+for (const t of pendingReconnect) {
+  t.cleared = true;
+  t.fn();
+}
+assert.equal(createdSources.length, 2, "reconnect timer must construct a new EventSource");
+
+const second = createdSources[1];
+second.readyState = MockEventSource.OPEN;
+second.onopen();
+await new Promise((r) => setImmediate(r));
+
+assert.equal(refreshViewCalls, 1, "reconnecting EventSource must refreshView()");
+assert.equal(
+  terminalHtmlFetches,
+  1,
+  "reconnecting EventSource while terminal dialog is open must refresh the terminal console",
+);
+const postRestart = sandbox.__test.getOrSeedScreen("morgan", "main");
+assert.equal(
+  postRestart.tailText(5),
+  "~ $",
+  "stale pre-restart seq=50 screen must be cleared on SSE reconnect so post-restart seq=2 prompt renders immediately",
+);
+assert.equal(postRestart.seq, 2);
+"##;
+
+    let output = match Command::new("node")
+        .arg("--input-type=module")
+        .arg("-e")
+        .arg(script)
+        .current_dir(&manifest)
+        .output()
+    {
+        Ok(out) => out,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+        Err(err) => panic!("failed to run node: {err}"),
+    };
+    assert!(
+        output.status.success(),
+        "EventSource reconnect + terminal resync harness failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn terminal_recovers_prompt_when_initial_fragment_buffer_is_empty() {
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = r##"
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import vm from "node:vm";
+
+const termSrc = fs.readFileSync(path.join(process.cwd(), "src/js/96_terminal.js"), "utf8");
+
+class MockElement {
+  constructor(tag, attrs = {}, children = []) {
+    this.tagName = tag.toUpperCase();
+    this.attrs = new Map(Object.entries(attrs));
+    this.childNodes = [];
+    for (const c of children) this.append(c);
+  }
+  append(...nodes) {
+    for (const n of nodes) {
+      if (n && typeof n === "object") {
+        if (n.parentNode && Array.isArray(n.parentNode.childNodes)) {
+          const idx = n.parentNode.childNodes.indexOf(n);
+          if (idx >= 0) n.parentNode.childNodes.splice(idx, 1);
+        }
+        n.parentNode = this;
+      }
+      this.childNodes.push(n);
+    }
+  }
+  contains(target) {
+    if (!target) return false;
+    let cur = target;
+    while (cur) {
+      if (cur === this) return true;
+      cur = cur.parentNode || null;
+    }
+    return false;
+  }
+  replaceChildren(...nodes) {
+    for (const old of this.childNodes) {
+      if (old && typeof old === "object" && old.parentNode === this) {
+        old.parentNode = null;
+      }
+    }
+    this.childNodes = [];
+    this.append(...nodes);
+  }
+  getAttribute(name) {
+    return this.attrs.has(name) ? String(this.attrs.get(name)) : null;
+  }
+  setAttribute(name, val) {
+    this.attrs.set(name, String(val));
+  }
+  removeAttribute(name) {
+    this.attrs.delete(name);
+  }
+  hasAttribute(name) {
+    return this.attrs.has(name);
+  }
+  matches(sel) {
+    const attrs = sel.match(/\[[^\]]+\]/g);
+    if (!attrs || attrs.join("") !== sel) return false;
+    for (const part of attrs) {
+      const inner = part.slice(1, -1);
+      const eq = inner.indexOf("=");
+      if (eq < 0) {
+        if (!this.hasAttribute(inner)) return false;
+      } else {
+        const key = inner.slice(0, eq);
+        const val = inner.slice(eq + 1).replace(/^"|"$/g, "");
+        if (this.getAttribute(key) !== val) return false;
+      }
+    }
+    return true;
+  }
+  query(sel) {
+    const parts = sel.split(",").map((s) => s.trim());
+    const walk = (node) => {
+      if (!node || typeof node !== "object") return null;
+      for (const p of parts) {
+        if (node.matches && node.matches(p)) return node;
+      }
+      for (const c of node.childNodes || []) {
+        const hit = walk(c);
+        if (hit) return hit;
+      }
+      return null;
+    };
+    return walk(this);
+  }
+}
+
+const mockCtx = {
+  font: "",
+  fillStyle: "",
+  strokeStyle: "",
+  lineWidth: 1,
+  globalAlpha: 1,
+  textBaseline: "top",
+  save() {},
+  restore() {},
+  scale() {},
+  clearRect() {},
+  measureText() { return { width: 7 }; },
+  fillRect() {},
+  fillText() {},
+  strokeRect() {},
+};
+
+const canvas = new MockElement("canvas", { "data-terminal-canvas": "" });
+canvas.width = 800;
+canvas.height = 400;
+canvas.getContext = () => mockCtx;
+
+// Viewport yields exactly 100x30 cells initially (padX=12, padY=10, cellW=7, cellH=19)
+// so case 2 can test no-resize empty-buffer fallback separately from case 1's resize PATCH.
+let viewportSize = { width: 1200, height: 600 };
+const viewport = new MockElement("div", { "data-terminal-viewport": "" }, [canvas]);
+viewport.getBoundingClientRect = () => viewportSize;
+
+const chrome = new MockElement("div", { "data-terminal-chrome": "" }, [
+  new MockElement("div", { "data-terminal-tabs-bar": "" }),
+]);
+const drawer = new MockElement("aside", { "data-terminal-drawer": "" });
+const fallback = new MockElement("pre", { "data-terminal-screen-fallback": "" });
+
+const consoleEl = new MockElement(
+  "div",
+  {
+    "data-terminal-console": "",
+    "data-terminal-agent": "morgan",
+    "data-terminal-hue": "20",
+    "data-terminal-active-tab": "main",
+    "data-terminal-api-path": "/api/agents/morgan/terminal",
+    "data-terminal-active-item-path": "/api/agents/morgan/terminal/tabs/main",
+  },
+  [chrome, viewport, drawer, fallback],
+);
+
+const dialog = new MockElement("dialog", {
+  "data-terminal-dialog": "",
+  "data-terminal-ui-path": "/ui/terminal",
+});
+dialog.open = true;
+dialog.append(consoleEl);
+
+const timers = [];
+let nextTimerId = 1;
+let sseHandler = null;
+let getJsonCalls = 0;
+let patchCalls = 0;
+let nextEmptyFragmentAgent = "morgan";
+let snapshotJsonResponse = {
+  agent_id: "quinn",
+  enabled: true,
+  tabs: [
+    {
+      id: "main",
+      running: true,
+      seq: 200,
+      buffer_b64: Buffer.from("\x1b[?2004h~ $ ", "utf8").toString("base64"),
+    },
+  ],
+};
+
+const sandbox = {
+  Map,
+  Set,
+  WeakSet,
+  Array,
+  Object,
+  Math,
+  Number,
+  String,
+  Boolean,
+  URLSearchParams,
+  Buffer,
+  Uint8Array,
+  TextDecoder,
+  TextEncoder,
+  atob: (s) => Buffer.from(s, "base64").toString("binary"),
+  btoa: (s) => Buffer.from(s, "binary").toString("base64"),
+  Element: MockElement,
+  HTMLTextAreaElement: class {},
+  window: { devicePixelRatio: 1, addEventListener() {} },
+  document: { activeElement: null, addEventListener() {}, fonts: null },
+  console,
+  requestAnimationFrame: (fn) => { fn(); return 1; },
+  setTimeout: (fn, delay) => {
+    const id = nextTimerId++;
+    timers.push({ id, fn, delay, cleared: false });
+    return id;
+  },
+  clearTimeout: (id) => {
+    const t = timers.find((x) => x.id === id);
+    if (t) t.cleared = true;
+  },
+  $: (sel, root) => (root ? root.query(sel) : dialog.query(sel)),
+  $$: () => [],
+  cssEscape: (v) => String(v),
+  copyAttributes(src, dst) {
+    for (const key of Array.from(dst.attrs.keys())) {
+      if (!src.hasAttribute(key)) dst.removeAttribute(key);
+    }
+    for (const [k, v] of src.attrs.entries()) dst.setAttribute(k, v);
+  },
+  getHtml: async () => {
+    const ag = nextEmptyFragmentAgent;
+    const nextGroup = new MockElement("div", {
+      "data-terminal-tab-group": "",
+      "data-terminal-tab-agent": ag,
+      "data-terminal-tab-id": "main",
+      "data-terminal-tab-seq": "100",
+      "data-terminal-tab-buffer": "",
+    });
+    return new MockElement("div", {}, [
+      new MockElement(
+        "div",
+        {
+          "data-terminal-console": "",
+          "data-terminal-agent": ag,
+          "data-terminal-hue": "20",
+          "data-terminal-active-tab": "main",
+          "data-terminal-api-path": `/api/agents/${ag}/terminal`,
+          "data-terminal-active-item-path": `/api/agents/${ag}/terminal/tabs/main`,
+        },
+        [
+          new MockElement("div", { "data-terminal-chrome": "" }, [
+            new MockElement("div", { "data-terminal-tabs-bar": "" }, [nextGroup]),
+          ]),
+          new MockElement("aside", { "data-terminal-drawer": "" }),
+          new MockElement("pre", { "data-terminal-screen-fallback": "" }),
+        ],
+      ),
+    ]);
+  },
+  sendJson: async (method) => {
+    if (method === "PATCH") {
+      patchCalls += 1;
+      return {
+        ok: true,
+        status: 200,
+        json: {
+          id: "main",
+          running: true,
+          seq: 101,
+          buffer_b64: Buffer.from("\x1b[?2004h~ $ ", "utf8").toString("base64"),
+        },
+      };
+    }
+    return { ok: true, status: 200, json: {} };
+  },
+  getJson: async () => {
+    getJsonCalls += 1;
+    return { ok: true, status: 200, json: snapshotJsonResponse };
+  },
+  postJson: async () => ({ ok: true, status: 200, json: {} }),
+  onEvent(name, fn) {
+    if (name === "terminal.updated") sseHandler = fn;
+  },
+  syncMeridianToolStations() {},
+  switchCosmosToAgent: async () => true,
+  syncOrbitPause() {},
+  closeCreateMenu() {},
+  closeOtherConsoles() {},
+  focusComposerMessage() {},
+  forwardMeridianBackdropClick() {},
+};
+vm.createContext(sandbox);
+vm.runInContext(
+  `(() => {\n${termSrc}\nwireTerminal();\nglobalThis.__test = { getOrSeedScreen, refreshTerminal };\n})();`,
+  sandbox,
+);
+
+// Case 1: Initial /ui/terminal returned empty buffer_b64, then resize PATCH returns the prompt.
+nextEmptyFragmentAgent = "morgan";
+await sandbox.__test.refreshTerminal({ agent: "morgan", tab: "main" });
+// Fire the 80ms resize PATCH timer.
+const patchTimers = timers.filter((t) => !t.cleared && t.delay === 80);
+assert.equal(patchTimers.length, 1, "expected resize PATCH timer");
+patchTimers[0].cleared = true;
+await patchTimers[0].fn();
+await new Promise((r) => setImmediate(r));
+assert.equal(patchCalls, 1);
+assert.equal(
+  sandbox.__test.getOrSeedScreen("morgan", "main").tailText(5),
+  "~ $",
+  "resize PATCH response must seed the prompt into an initially empty terminal screen",
+);
+
+// Case 2: No resize needed (viewport matches default 100x30) and initial /ui/terminal has empty
+// buffer_b64; bounded fallback getJson resync must recover the prompt without pressing Enter.
+viewportSize = { width: 100 * 7 + 24, height: 30 * 19 + 20 };
+nextEmptyFragmentAgent = "quinn";
+await sandbox.__test.refreshTerminal({ agent: "quinn", tab: "main" });
+const fallbackTimers = timers.filter((t) => !t.cleared);
+assert.ok(
+  fallbackTimers.length >= 1,
+  "empty initial buffer_b64 must schedule a bounded fallback resync timer",
+);
+for (const t of fallbackTimers) {
+  t.cleared = true;
+  await t.fn();
+}
+await new Promise((r) => setImmediate(r));
+assert.equal(getJsonCalls, 1, "fallback resync must fetch /api/agents/:id/terminal once");
+assert.equal(
+  sandbox.__test.getOrSeedScreen("quinn", "main").tailText(5),
+  "~ $",
+  "fallback resync must render the initial prompt without pressing Enter",
+);
+
+// Case 3: If live SSE pty_output arrives before the fallback timer fires, the fallback timer is
+// cancelled and makes zero extra getJson requests.
+getJsonCalls = 0;
+nextEmptyFragmentAgent = "casey";
+await sandbox.__test.refreshTerminal({ agent: "casey", tab: "main" });
+sseHandler({
+  agent_id: "casey",
+  status: "pty_output",
+  tab_id: "main",
+  seq: 301,
+  chunk_b64: Buffer.from("\x1b[?2004h~ $ ", "utf8").toString("base64"),
+});
+for (const t of timers.filter((x) => !x.cleared)) {
+  t.cleared = true;
+  await t.fn();
+}
+await new Promise((r) => setImmediate(r));
+assert.equal(getJsonCalls, 0, "live SSE pty_output must cancel any pending empty-screen fallback poll");
+assert.equal(sandbox.__test.getOrSeedScreen("casey", "main").tailText(5), "~ $");
+"##;
+
+    let output = match Command::new("node")
+        .arg("--input-type=module")
+        .arg("-e")
+        .arg(script)
+        .current_dir(&manifest)
+        .output()
+    {
+        Ok(out) => out,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+        Err(err) => panic!("failed to run node: {err}"),
+    };
+    assert!(
+        output.status.success(),
+        "empty initial buffer recovery harness failed:\nstdout:\n{}\nstderr:\n{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );

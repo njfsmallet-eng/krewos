@@ -164,9 +164,17 @@ async fn async_main() {
         Ok(listener) => listener,
         Err(err) => {
             eprintln!("failed to bind http://{addr}: {err}");
+            let _ = shutdown_state.shutdown().await;
+            container_supervisor.shutdown();
             std::process::exit(1);
         }
     };
+    if let Err(error) = container_supervisor.start_nginx() {
+        eprintln!("container nginx startup failed: {error}");
+        let _ = shutdown_state.shutdown().await;
+        container_supervisor.shutdown();
+        std::process::exit(1);
+    }
     log!("KrewOS listening on http://{addr}");
     let signal_state = shutdown_state.clone();
     if let Err(error) = axum::serve(listener, app.into_make_service())
