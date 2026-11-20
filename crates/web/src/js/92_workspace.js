@@ -68,6 +68,7 @@
     if (!dialog || !consoleEl) return;
     closeCreateMenu();
     closeOtherConsoles("[data-workspace-dialog]");
+    if (typeof rememberMeridianToolPanel === "function") rememberMeridianToolPanel("workspace");
     const viewKind = cosmosData("data-view");
     const viewId = cosmosData("data-view-id");
     const litAgent =

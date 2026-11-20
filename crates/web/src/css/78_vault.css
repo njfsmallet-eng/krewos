@@ -47,19 +47,44 @@
   display: flex;
   flex-direction: column;
   flex: 1 1 auto;
+  width: 100%;
+  max-width: 540px;
   min-height: 0;
+  overflow-y: auto;
 }
 
 .vault__form .routines__form-body {
+  flex: 0 0 auto;
   justify-content: flex-start;
   gap: 1.15rem;
+  overflow: visible;
 }
 
 .vault__form .routines__field {
   flex: 0 0 auto;
 }
 
-.vault__form :is(.routines__input, .routines__textarea),
+.vault__form .routines__form-footer {
+  justify-content: flex-start;
+  margin-top: 0.35rem;
+  padding: 0.55rem 0.35rem 0.2rem;
+  background: none;
+}
+
+.vault__form :is(.routines__input, .routines__textarea) {
+  padding: 0.5rem 0.68rem;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--bg-recessed);
+}
+
+.vault__form :is(.routines__input, .routines__textarea):focus,
+.vault__form :is(.routines__input, .routines__textarea):focus-visible {
+  outline: none;
+  border-color: hsl(var(--sigil-hue, 200) 75% 68% / 0.55);
+  box-shadow: 0 0 0 1px hsl(var(--sigil-hue, 200) 75% 60% / 0.18);
+}
+
 .vault-card .vault-card__input {
   padding: 0.42rem 0.15rem;
   border: 0;
@@ -68,8 +93,6 @@
   background: transparent;
 }
 
-.vault__form :is(.routines__input, .routines__textarea):focus,
-.vault__form :is(.routines__input, .routines__textarea):focus-visible,
 .vault-card .vault-card__input:focus,
 .vault-card .vault-card__input:focus-visible {
   outline: none;

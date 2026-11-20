@@ -220,6 +220,83 @@
     if (details) details.open = false;
   }
 
+  let lastMeridianToolPanel = "terminal";
+
+  function rememberMeridianToolPanel(panel) {
+    if (
+      panel === "browser" ||
+      panel === "workspace" ||
+      panel === "permissions" ||
+      panel === "routines" ||
+      panel === "terminal" ||
+      panel === "vault"
+    ) {
+      lastMeridianToolPanel = panel;
+    }
+  }
+
+  function activeToolPanelName() {
+    const panels = [
+      ["browser", "[data-browser-dialog]"],
+      ["workspace", "[data-workspace-dialog]"],
+      ["permissions", "[data-permissions-dialog]"],
+      ["routines", "[data-routines-dialog]"],
+      ["terminal", "[data-terminal-dialog]"],
+      ["vault", "[data-vault-dialog]"],
+      ["diff", "[data-diff-dialog]"],
+    ];
+    for (const [name, selector] of panels) {
+      const dlg = $(selector);
+      if (dlg && dlg.open) return name;
+    }
+    return null;
+  }
+
+  async function toggleMeridianToolPanel() {
+    if (cosmosData("data-crew-empty") === "true") return;
+    if ($("[data-genesis-dialog]")?.open || $("[data-agent-edit-dialog]")?.open) return;
+
+    const openPanel = activeToolPanelName();
+    if (openPanel) {
+      if (openPanel !== "diff") rememberMeridianToolPanel(openPanel);
+      if (openPanel === "browser" && typeof closeBrowserModal === "function") {
+        closeBrowserModal(true);
+      } else if (openPanel === "workspace" && typeof closeWorkspaceModal === "function") {
+        closeWorkspaceModal(true);
+      } else if (openPanel === "permissions") {
+        if (typeof requestClosePermissionsModal === "function") {
+          await requestClosePermissionsModal(true);
+        } else if (typeof closePermissionsModal === "function") {
+          closePermissionsModal(true);
+        }
+      } else if (openPanel === "routines" && typeof closeRoutinesModal === "function") {
+        closeRoutinesModal(true);
+      } else if (openPanel === "vault" && typeof closeVaultModal === "function") {
+        closeVaultModal(true);
+      } else if (openPanel === "terminal" && typeof closeTerminalModal === "function") {
+        closeTerminalModal(true);
+      } else if (openPanel === "diff" && typeof closeDiffModal === "function") {
+        closeDiffModal(true);
+      }
+      return;
+    }
+
+    const target = lastMeridianToolPanel || "terminal";
+    if (target === "browser" && typeof openBrowserModal === "function") {
+      await openBrowserModal();
+    } else if (target === "workspace" && typeof openWorkspaceModal === "function") {
+      await openWorkspaceModal();
+    } else if (target === "permissions" && typeof openPermissionsModal === "function") {
+      await openPermissionsModal();
+    } else if (target === "routines" && typeof openRoutinesModal === "function") {
+      await openRoutinesModal();
+    } else if (target === "vault" && typeof openVaultModal === "function") {
+      await openVaultModal();
+    } else if (typeof openTerminalModal === "function") {
+      await openTerminalModal({});
+    }
+  }
+
   function closeOtherConsoles(exceptSelector) {
     clearMeridianBackdropHover();
     if (exceptSelector !== "[data-workspace-dialog]" && typeof closeWorkspaceModal === "function") {
@@ -1158,5 +1235,17 @@
 
       const createMenu = target.closest("[data-circles-create]");
       if (!createMenu) closeCreateMenu();
+    });
+
+    document.addEventListener("keydown", async (event) => {
+      if (event.defaultPrevented || event.isComposing || event.altKey || event.shiftKey) return;
+      const isAltGr =
+        (event.ctrlKey && event.altKey) ||
+        (typeof event.getModifierState === "function" && event.getModifierState("AltGraph"));
+      if (isAltGr || !(event.ctrlKey || event.metaKey)) return;
+      if ((event.key || "").toLowerCase() === "j") {
+        event.preventDefault();
+        await toggleMeridianToolPanel();
+      }
     });
   }

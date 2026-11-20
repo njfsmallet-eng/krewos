@@ -103,7 +103,10 @@ fn vault_console_renders_encrypted_metadata_and_patches_in_place() {
     };
 
     let html = vault_console_html(&bootstrap, &model);
-    assert!(html.contains(">Vault<"));
+    assert!(
+        !html.contains("<span class=\"genesis__eyebrow\">Vault</span>"),
+        "Vault header must omit the redundant uppercase 'Vault' eyebrow so agent pills align with Terminal"
+    );
     assert!(html.contains("$STRIPE_API_KEY"));
     assert!(html.contains("data-vault-filter=\"agent:helios\""));
     assert!(html.contains("data-vault-filter=\"agent:nyx\""));
@@ -162,9 +165,24 @@ fn vault_console_renders_encrypted_metadata_and_patches_in_place() {
     );
 
     let css = krewos_web::styles::APP_CSS;
+    let vault_form_rule = css
+        .split(".vault__form {")
+        .nth(1)
+        .and_then(|tail| tail.split('}').next())
+        .expect(".vault__form rule");
+    let vault_body_rule = css
+        .split(".vault__form .routines__form-body {")
+        .nth(1)
+        .and_then(|tail| tail.split('}').next())
+        .expect(".vault__form .routines__form-body rule");
     assert!(
-        css.contains(".vault__form .routines__field") && css.contains("flex: 0 0 auto;"),
-        "Vault form fields must not flex-grow vertically across the panel height"
+        vault_form_rule.contains("max-width: 540px;")
+            && vault_body_rule.contains("flex: 0 0 auto;")
+            && css.contains(".vault__form .routines__form-footer")
+            && css.contains(".vault__form .routines__field")
+            && css.contains("flex: 0 0 auto;")
+            && css.contains("background: var(--bg-recessed);"),
+        "Vault Secret form must cap width at 540px, keep Save/Clear directly beneath Description, and recess input fields with --bg-recessed"
     );
     assert!(
         !css.contains("-webkit-text-security") && !css.contains("text-security:"),

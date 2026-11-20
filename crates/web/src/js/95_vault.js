@@ -106,6 +106,7 @@
     if (!dialog || !consoleEl) return;
     closeCreateMenu();
     closeOtherConsoles("[data-vault-dialog]");
+    if (typeof rememberMeridianToolPanel === "function") rememberMeridianToolPanel("vault");
     const viewKind = cosmosData("data-view");
     const viewId = cosmosData("data-view-id");
     const firstAgent =

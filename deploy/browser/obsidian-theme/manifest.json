@@ -1,0 +1,29 @@
+{
+  "manifest_version": 3,
+  "name": "KrewOS Obsidian",
+  "version": "1.0.0",
+  "description": "Neutral obsidian chrome theme matching KrewOS luminance tokens.",
+  "theme": {
+    "colors": {
+      "frame": [6, 7, 10],
+      "frame_inactive": [6, 7, 10],
+      "frame_incognito": [6, 7, 10],
+      "frame_incognito_inactive": [6, 7, 10],
+      "toolbar": [10, 11, 15],
+      "background_tab": [6, 7, 10],
+      "background_tab_inactive": [6, 7, 10],
+      "background_tab_incognito": [6, 7, 10],
+      "background_tab_incognito_inactive": [6, 7, 10],
+      "tab_text": [232, 235, 247],
+      "tab_background_text": [163, 169, 194],
+      "tab_background_text_inactive": [122, 128, 152],
+      "bookmark_text": [163, 169, 194],
+      "toolbar_button_icon": [163, 169, 194],
+      "omnibox_background": [3, 4, 6],
+      "omnibox_text": [232, 235, 247],
+      "ntp_background": [6, 7, 10],
+      "ntp_text": [232, 235, 247],
+      "ntp_header": [10, 11, 15]
+    }
+  }
+}

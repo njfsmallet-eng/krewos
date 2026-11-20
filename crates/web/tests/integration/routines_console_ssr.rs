@@ -56,9 +56,9 @@ fn cosmos_renders_routines_meridian_station_and_modal_dialog() {
         "Frameless Split Routines header must omit obsolete Expand/Restore fullscreen controls"
     );
     assert!(
-        html.contains("<span class=\"genesis__eyebrow\">Routines</span>")
+        !html.contains("<span class=\"genesis__eyebrow\">Routines</span>")
             && !html.contains("Routines · Orbital Cadence"),
-        "eyebrow must simply be 'Routines'"
+        "Routines header must omit the redundant uppercase 'Routines' eyebrow so agent pills align with Terminal"
     );
     let routines_only = routines_console_html(
         &bootstrap,
@@ -88,12 +88,24 @@ fn cosmos_renders_routines_meridian_station_and_modal_dialog() {
             && !html.contains("Select a routine on the left"),
         "empty Routines state must remain minimalist without summary bar or placeholder instructions"
     );
+    let routines_header_rule = APP_CSS
+        .split(".routines__header {")
+        .nth(1)
+        .and_then(|tail| tail.split('}').next())
+        .expect(".routines__header rule");
     assert!(
-        APP_CSS.contains(".routines__header {\n  flex-wrap: nowrap;")
+        routines_header_rule.contains("flex-wrap: nowrap;")
+            && routines_header_rule.contains("height: 2.75rem;")
+            && routines_header_rule.contains("padding: 0 0.75rem 0 0.85rem;")
+            && routines_header_rule.contains("border-bottom: 1px solid var(--border-subtle);")
+            && APP_CSS.contains(".routines__console .routines__close {\n  display: none;")
+            && APP_CSS.contains("@media (max-width: 720px) {\n  .routines__console .routines__close {\n    display: grid;")
+            && APP_CSS.contains(".routines__icon-btn--danger {\n  opacity: 0;\n  pointer-events: none;")
+            && APP_CSS.contains(".routines__row:hover .routines__icon-btn--danger")
             && APP_CSS.contains(".routines__header-actions {\n  display: flex;")
             && APP_CSS.contains(".routines__inspector-head[hidden] {\n  display: none;")
             && !APP_CSS.contains("data-routines-fullscreen"),
-        "routines CSS must include header-actions, hidden inspector-head, and Frameless Split sizing without fullscreen rules"
+        "routines CSS must align its 2.75rem header with Terminal, hide desktop × on Meridian consoles (preserving Diff), reveal row delete × only on hover/focus, and omit fullscreen rules"
     );
 }
 

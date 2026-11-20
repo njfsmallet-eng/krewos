@@ -239,7 +239,6 @@ pub fn vault_console(
         >
             <header class="genesis__header routines__header vault__header">
                 <div class="routines__title-group">
-                    <span class="genesis__eyebrow">"Vault"</span>
                     <div class="routines__filters" role="tablist" aria-label="Agent vault">
                         {agent_pills}
                     </div>

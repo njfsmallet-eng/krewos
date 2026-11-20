@@ -97,6 +97,7 @@
     if (!dialog || !consoleEl) return;
     closeCreateMenu();
     closeOtherConsoles("[data-browser-dialog]");
+    if (typeof rememberMeridianToolPanel === "function") rememberMeridianToolPanel("browser");
     const viewKind = cosmosData("data-view");
     const viewId = cosmosData("data-view-id");
     const litAgent =
@@ -262,6 +263,19 @@
           } catch (_) {
             // Host clipboard write may be restricted without user activation.
           }
+        }
+        return;
+      }
+      if (payload.type === "krewos:toggle-panel") {
+        if (payload.shortcut === "`" && typeof openTerminalModal === "function") {
+          const termDlg = typeof terminalDialog === "function" ? terminalDialog() : null;
+          if (termDlg && termDlg.open && typeof closeTerminalModal === "function") {
+            closeTerminalModal();
+          } else {
+            await openTerminalModal({});
+          }
+        } else if (typeof toggleMeridianToolPanel === "function") {
+          await toggleMeridianToolPanel();
         }
       }
     });

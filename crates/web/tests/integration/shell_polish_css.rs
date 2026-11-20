@@ -498,9 +498,11 @@ fn tool_panels_use_inset_obsidian_panel_while_observatory_rituals_follow_golden_
         "--mc-panel-width: 76.3932vw;",
         "--mc-panel-height: 81.265dvh;",
         "--mc-panel-top: 15.6dvh;",
-        "--bg-void: #050507;",
-        "--bg-terminal: #08080b;",
-        "--bg-surface: #0c0c10;",
+        "--bg-void: #000000;",
+        "--bg-recessed: #030406;",
+        "--bg-canvas: #06070a;",
+        "--bg-surface: #0a0b0f;",
+        "--bg-active: #14161d;",
         "--border-subtle: rgb(255 255 255 / 0.06);",
         "--border-panel: rgb(255 255 255 / 0.07);",
         "--mc-split-gap: 8px;",
@@ -563,7 +565,21 @@ fn tool_panels_use_inset_obsidian_panel_while_observatory_rituals_follow_golden_
         );
     }
 
-    // Inset Panel uses neutral obsidian surface, 12px radius, subtle 7% white border, no cyan top filament, and no Expand/Restore controls.
+    // 5-step neutral obsidian luminance scale locked across all tool consoles.
+    for token_decl in [
+        "--bg-void: #000000;",
+        "--bg-recessed: #030406;",
+        "--bg-canvas: #06070a;",
+        "--bg-surface: #0a0b0f;",
+        "--bg-active: #14161d;",
+    ] {
+        assert!(
+            css.contains(token_decl),
+            "00_tokens.css must define the 5-step obsidian luminance scale token: {token_decl}"
+        );
+    }
+
+    // Inset Panel uses unified --bg-canvas base, 12px radius, subtle 7% white border, no cyan top filament, and no Expand/Restore controls.
     assert!(
         !css.contains(".console-fs-btn") && !css.contains("-fullscreen=\"true\""),
         "Inset Panel consoles must omit obsolete Expand/Restore fullscreen controls and CSS"
@@ -571,18 +587,18 @@ fn tool_panels_use_inset_obsidian_panel_while_observatory_rituals_follow_golden_
     assert!(
         css.contains("border-radius: 12px;")
             && css.contains("border: 1px solid var(--border-panel);")
-            && css.contains("background: var(--bg-surface);")
+            && css.contains("background: var(--bg-canvas);")
             && css.contains("box-shadow: none;"),
-        "Inset Panel consoles must use 12px radius, subtle neutral 1px panel border, neutral obsidian surface, and no floating shadow"
+        "Inset Panel consoles must use 12px radius, subtle neutral 1px panel border, unified --bg-canvas base, and no floating shadow"
     );
     assert!(
         css.contains(".terminal__dialog:modal")
             && css.contains(".diff__dialog:modal")
             && css.contains("> .field > .orrery[data-ready]"),
-        "opening any Inset Panel tool console must dim the 3D planet into a neutral #050507 cosmic void"
+        "opening any Inset Panel tool console must dim the 3D planet into pure --bg-void (#000000)"
     );
 
-    // Active agent pills across consoles match the monochrome Meridian station aesthetic (only the 6px dot carries hue).
+    // Active agent pills across consoles match the monochrome Meridian station aesthetic using --bg-active (only the 6px dot carries hue).
     for chosen_selector in [
         ".workspace__agent-pill[data-chosen] {",
         ".routines__filter-pill[data-chosen] {",
@@ -594,10 +610,10 @@ fn tool_panels_use_inset_obsidian_panel_while_observatory_rituals_follow_golden_
             .and_then(|tail| tail.split('}').next())
             .unwrap_or_else(|| panic!("missing active pill rule for {chosen_selector}"));
         assert!(
-            block.contains("background: rgb(255 255 255 / 0.05);")
+            block.contains("background: var(--bg-active);")
                 && block.contains("border-color: rgb(255 255 255 / 0.14);")
                 && !block.contains("--sigil-hue"),
-            "{chosen_selector} must match the monochrome Meridian active pill without cyan/hue glow: {block}"
+            "{chosen_selector} must use --bg-active without cyan/hue glow: {block}"
         );
     }
 
@@ -674,14 +690,12 @@ fn panels_use_airy_borderless_glass_horizon_inputs_and_meridian_pills() {
         "console defines dials and horizon inputs"
     );
 
-    // 2. No nested 'Russian doll' boxes inside panels (Terminal uses intentional 3-plane surface stratification).
+    // 2. No nested 'Russian doll' boxes inside Observatory rituals; tool consoles use intentional
+    // two-tone master/detail stratification (`--bg-surface` chrome/lists vs `--bg-canvas` primary reading/PTY area).
     for nested_selector in [
         ".genesis__identity,\n.genesis__forge {",
         ".genesis__morphology {",
         ".genesis__dial {",
-        ".workspace__bar {",
-        ".workspace__browser,\n.workspace__preview {",
-        ".routines__list-pane,\n.routines__detail-pane {",
     ] {
         let block = css
             .split(nested_selector)
@@ -694,26 +708,54 @@ fn panels_use_airy_borderless_glass_horizon_inputs_and_meridian_pills() {
         );
     }
 
-    let terminal_stage = css
-        .split(".terminal__stage {")
-        .nth(1)
-        .and_then(|tail| tail.split('}').next())
-        .expect(".terminal__stage rule");
-    assert!(
-        terminal_stage.contains("border: 0;")
-            && terminal_stage.contains("background: var(--bg-terminal);"),
-        ".terminal__stage must use the neutral obsidian --bg-terminal well: {terminal_stage}"
-    );
-    let terminal_drawer = css
-        .split(".terminal__drawer {")
-        .nth(1)
-        .and_then(|tail| tail.split('}').next())
-        .expect(".terminal__drawer rule");
-    assert!(
-        terminal_drawer.contains("border-left: 1px solid var(--border-subtle);")
-            && terminal_drawer.contains("background: var(--bg-surface);"),
-        ".terminal__drawer must use the neutral --bg-surface plane with a subtle vertical divider: {terminal_drawer}"
-    );
+    for (selector, expected_bg, expected_divider) in [
+        (
+            ".terminal__stage {",
+            "background: var(--bg-canvas);",
+            "border: 0;",
+        ),
+        (
+            ".terminal__drawer {",
+            "background: var(--bg-surface);",
+            "border-left: 1px solid var(--border-subtle);",
+        ),
+        (
+            ".workspace__bar {",
+            "background: var(--bg-surface);",
+            "border-bottom: 1px solid var(--border-subtle);",
+        ),
+        (
+            ".workspace__browser {",
+            "background: var(--bg-surface);",
+            "border-right: 1px solid var(--border-subtle);",
+        ),
+        (
+            "\n\n.workspace__preview {",
+            "background: var(--bg-canvas);",
+            "",
+        ),
+        (
+            "\n\n.routines__list-pane {",
+            "background: var(--bg-surface);",
+            "border-right: 1px solid var(--border-subtle);",
+        ),
+        (
+            "\n\n.routines__detail-pane {",
+            "background: var(--bg-canvas);",
+            "",
+        ),
+    ] {
+        let block = css
+            .split(selector)
+            .nth(1)
+            .and_then(|tail| tail.split('}').next())
+            .unwrap_or_else(|| panic!("missing two-tone rule for {selector}"));
+        assert!(
+            block.contains(expected_bg)
+                && (expected_divider.is_empty() || block.contains(expected_divider)),
+            "{selector} must apply the unified 5-token luminance hierarchy ({expected_bg} / {expected_divider}): {block}"
+        );
+    }
 
     // 3. Horizon-style inputs (bottom hairline only, no 4-sided box).
     for input_selector in [

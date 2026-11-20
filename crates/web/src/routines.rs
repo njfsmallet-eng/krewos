@@ -470,7 +470,6 @@ pub fn routines_console(
         >
             <header class="genesis__header routines__header">
                 <div class="routines__title-group">
-                    <span class="genesis__eyebrow">"Routines"</span>
                     <div class="routines__filters" role="tablist" aria-label="Agent routines">
                         {agent_pills}
                     </div>

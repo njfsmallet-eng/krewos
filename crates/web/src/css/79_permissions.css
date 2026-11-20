@@ -32,12 +32,19 @@
 
 .permissions__console {
   gap: 0;
-  padding: 0.55rem 1.05rem 0.75rem;
+  padding: 0;
+  background: var(--bg-canvas);
 }
 
 .permissions__header {
-  padding: 0.12rem 0.15rem 0.52rem;
-  gap: 0.85rem;
+  flex-wrap: nowrap;
+  box-sizing: border-box;
+  height: 2.75rem;
+  margin: 0;
+  padding: 0 0.75rem 0 0.85rem;
+  gap: 0.75rem;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
 }
 
 .permissions__title-group {
@@ -76,7 +83,7 @@
 }
 
 .permissions__notice {
-  margin: 0.45rem 0.15rem 0;
+  margin: 0.55rem 1.05rem 0;
 }
 
 .permissions__panel {
@@ -85,6 +92,7 @@
   flex: 1 1 auto;
   min-height: 0;
   gap: 0;
+  background: var(--bg-canvas);
 }
 
 .permissions__panel[hidden],
@@ -201,35 +209,22 @@
   content: "\00a0" attr(data-permissions-batch-count);
 }
 
-/* Band 2: Top Quick-Add Row (borderless, bottom hairline) */
+/* Band 2: Top Quick-Add Row (elevated surface bar, bottom hairline) */
 .permissions__quick-add {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 0.65rem;
-  padding: 0.42rem 0.25rem;
+  padding: 0.48rem 1.05rem;
   border: 0;
+  border-bottom: 1px solid var(--border-subtle);
   border-radius: 0;
-  background: linear-gradient(
-      90deg,
-      transparent,
-      rgb(232 235 247 / 0.1) 2%,
-      rgb(232 235 247 / 0.1) 98%,
-      transparent
-    )
-    bottom / 100% 1px no-repeat;
+  background: var(--bg-surface);
   flex-shrink: 0;
 }
 
 .permissions__quick-add:focus-within {
-  background: linear-gradient(
-      90deg,
-      transparent,
-      hsl(var(--sigil-hue, 200) 78% 68% / 0.46) 2%,
-      rgb(232 235 247 / 0.12) 78%,
-      transparent
-    )
-    bottom / 100% 1px no-repeat;
+  border-bottom-color: hsl(var(--sigil-hue, 200) 78% 68% / 0.42);
 }
 
 .permissions__add-btn,
@@ -250,10 +245,12 @@
   background: hsl(var(--sigil-hue, 200) 75% 58% / 0.16);
 }
 
-/* Band 3: Center Scrollable Rules Table (zero card frames, pure glass rows) */
+/* Band 3: Center Scrollable Rules Table (unified --bg-canvas plane, --bg-active row hover) */
 .permissions__rules-scroll {
   flex: 1 1 auto;
   min-height: 0;
+  padding: 0.25rem 0.8rem;
+  background: var(--bg-canvas);
   overflow-y: auto;
 }
 
@@ -271,7 +268,7 @@
   align-items: center;
   justify-content: space-between;
   gap: 0.65rem;
-  padding: 0.44rem 0.25rem;
+  padding: 0.44rem 0.45rem;
   border: 0;
   border-radius: calc(var(--radius) * 0.75);
   background: transparent;
@@ -280,7 +277,7 @@
 
 .permissions__rule-row:hover,
 .permissions__rule-row:focus-within {
-  background: rgb(255 255 255 / 0.04);
+  background: var(--bg-active);
 }
 
 @keyframes permissions-row-saved-halo {
@@ -434,7 +431,8 @@
   width: 1.65rem;
   height: 1.65rem;
   font-size: 0.92rem;
-  opacity: 0.42;
+  opacity: 0;
+  pointer-events: none;
   transition:
     opacity 150ms var(--ease-out),
     color 150ms var(--ease-out),
@@ -444,44 +442,40 @@
 .permissions__rule-row:hover .permissions__delete-btn,
 .permissions__rule-row:focus-within .permissions__delete-btn {
   opacity: 0.78;
+  pointer-events: auto;
 }
 
 .permissions__delete-btn:hover,
 .permissions__delete-btn:focus-visible {
   opacity: 1;
+  pointer-events: auto;
   color: hsl(0 78% 70%);
   background: hsl(0 75% 55% / 0.12);
 }
 
-/* Band 4: Bottom-Anchored Simulator Footer (quiet prompt bar, top hairline) */
+@media (hover: none) {
+  .permissions__delete-btn {
+    opacity: 0.72;
+    pointer-events: auto;
+  }
+}
+
+/* Band 4: Bottom-Anchored Simulator Footer (elevated surface bar, top hairline) */
 .permissions__simulator {
   margin-top: auto;
   display: flex;
   flex-direction: column;
   gap: 0.35rem;
-  padding: 0.42rem 0.25rem 0.05rem;
+  padding: 0.5rem 1.05rem 0.6rem;
   border: 0;
+  border-top: 1px solid var(--border-subtle);
   border-radius: 0;
-  background: linear-gradient(
-      90deg,
-      transparent,
-      rgb(232 235 247 / 0.1) 2%,
-      rgb(232 235 247 / 0.1) 98%,
-      transparent
-    )
-    top / 100% 1px no-repeat;
+  background: var(--bg-surface);
   flex-shrink: 0;
 }
 
 .permissions__simulator:focus-within {
-  background: linear-gradient(
-      90deg,
-      transparent,
-      hsl(var(--sigil-hue, 200) 78% 68% / 0.46) 2%,
-      rgb(232 235 247 / 0.12) 78%,
-      transparent
-    )
-    top / 100% 1px no-repeat;
+  border-top-color: hsl(var(--sigil-hue, 200) 78% 68% / 0.42);
 }
 
 .permissions__sim-row {
@@ -492,14 +486,16 @@
 
 /* Plain-Text Bulk Rule Editor Panel (`List <-> Text` toggle) */
 .permissions__text-panel {
-  padding-top: 0.25rem;
+  padding-top: 0;
+  background: var(--bg-canvas);
 }
 
 .permissions__console textarea.permissions__text-editor {
   flex: 1 1 auto;
   min-height: 0;
   width: 100%;
-  padding: 0.5rem 0.25rem;
+  padding: 0.75rem 1.05rem;
+  background: var(--bg-recessed);
   line-height: 1.56;
   white-space: pre;
   overflow: auto;
@@ -512,15 +508,9 @@
   align-items: center;
   justify-content: space-between;
   gap: 0.65rem;
-  padding: 0.5rem 0.25rem 0.08rem;
-  background: linear-gradient(
-      90deg,
-      transparent,
-      rgb(232 235 247 / 0.1) 2%,
-      rgb(232 235 247 / 0.1) 98%,
-      transparent
-    )
-    top / 100% 1px no-repeat;
+  padding: 0.55rem 1.05rem;
+  border-top: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
   flex-shrink: 0;
 }
 

@@ -889,13 +889,20 @@
   }
 
   function isDarkAnsiColor(color) {
-    return !color || color === ANSI_PALETTE[0] || color === "#040509" || color === "#08080b";
+    return (
+      !color ||
+      color === ANSI_PALETTE[0] ||
+      color === "#000000" ||
+      color === "#030406" ||
+      color === "#040509" ||
+      color === "#06070a"
+    );
   }
 
   function resolveTerminalCellColors(cell) {
     const defaultFg = "#dce2f2";
-    const defaultBg = "#08080b";
-    const darkHighlightBg = "#1d1d24";
+    const defaultBg = "#06070a";
+    const darkHighlightBg = "#14161d";
     const darkHighlightFg = "#f5f7ff";
     let fg = cell.fg || defaultFg;
     let bg = cell.bg || null;
@@ -1396,6 +1403,7 @@
     if (!dialog || !consoleEl) return;
     closeCreateMenu();
     closeOtherConsoles("[data-terminal-dialog]");
+    if (typeof rememberMeridianToolPanel === "function") rememberMeridianToolPanel("terminal");
     const viewKind = cosmosData("data-view");
     const viewId = cosmosData("data-view-id");
     const litAgent =
@@ -1558,11 +1566,14 @@
     );
 
     document.addEventListener("keydown", async (event) => {
+      if (event.defaultPrevented) return;
       const isAltGr = isAltGraphEvent(event);
       if (
         (event.ctrlKey || event.metaKey) &&
+        !event.altKey &&
+        !event.shiftKey &&
         !isAltGr &&
-        (event.key === "`" || event.key.toLowerCase() === "j")
+        event.key === "`"
       ) {
         const dialog = terminalDialog();
         if (!dialog) return;

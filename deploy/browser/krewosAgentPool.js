@@ -8,7 +8,9 @@ const PROFILES_ROOT = process.env.KREWOS_BROWSER_PROFILES_DIR || "/var/lib/krewo
 const RUN_DIR = path.join(path.dirname(PROFILES_ROOT), "run");
 const MAX_INSTANCES = Math.max(1, parseInt(process.env.KREWOS_BROWSER_MAX_INSTANCES || "4", 10) || 4);
 const DISPLAY_NAME = process.env.DISPLAY || ":99";
-const ROOT_BG_PIXEL = 0x05070cn;
+const ROOT_BG_PIXEL = 0x06070an;
+const THEME_EXTENSION_DIR =
+  process.env.KREWOS_BROWSER_THEME_DIR || path.join(__dirname, "obsidian-theme");
 
 if (!globalThis.__krewosCdpPipes) {
   globalThis.__krewosCdpPipes = new Map();
@@ -317,9 +319,11 @@ function prepareProfileDir(profileDir, downloadDir) {
   }
   prefs.browser = prefs.browser || {};
   delete prefs.browser.window_placement;
+  prefs.browser.custom_chrome_frame = false;
   prefs.browser.theme = Object.assign(prefs.browser.theme || {}, {
     color_scheme: 2,
     color_scheme2: 2,
+    is_grayscale: true,
   });
   prefs.extensions = prefs.extensions || {};
   prefs.extensions.theme = Object.assign(prefs.extensions.theme || {}, {
@@ -412,39 +416,40 @@ async function spawnAgentEntry(agentId, profileDir, cwd, config, clientInfo, pwD
   } catch (_) {}
   const logPath = path.join(RUN_DIR, `chromium-${agentId}.log`);
   const logFd = fs.openSync(logPath, "a", 0o600);
-  const proc = spawn(
-    "chromium",
-    [
-      `--user-data-dir=${profileDir}`,
-      "--remote-debugging-pipe",
-      "--disable-blink-features=AutomationControlled",
-      "--force-dark-mode",
-      "--enable-features=WebUIDarkMode,WebContentsForceDark",
-      "--blink-settings=forceDarkModeEnabled=true",
-      "--font-render-hinting=medium",
-      "--disable-background-timer-throttling",
-      "--disable-backgrounding-occluded-windows",
-      "--disable-renderer-backgrounding",
-      "--no-first-run",
-      "--no-default-browser-check",
-      "--hide-crash-restore-bubble",
-      "--disable-session-crashed-bubble",
-      "--disable-dev-shm-usage",
-      "--disable-background-networking",
-      "--disable-sync",
-      "--password-store=basic",
-      "--no-sandbox",
-      "--test-type",
-      "--start-maximized",
-      "--window-position=0,0",
-      `--window-size=${displayW},${displayH}`,
-      "about:blank",
-    ],
-    {
-      stdio: ["ignore", logFd, logFd, "pipe", "pipe"],
-      env: Object.assign({}, process.env, { DISPLAY: DISPLAY_NAME }),
-    }
-  );
+  const chromiumArgs = [
+    `--user-data-dir=${profileDir}`,
+    "--remote-debugging-pipe",
+    "--disable-blink-features=AutomationControlled",
+    "--force-dark-mode",
+    "--enable-features=WebUIDarkMode,WebContentsForceDark",
+    "--blink-settings=forceDarkModeEnabled=true",
+    "--font-render-hinting=medium",
+    "--disable-background-timer-throttling",
+    "--disable-backgrounding-occluded-windows",
+    "--disable-renderer-backgrounding",
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--hide-crash-restore-bubble",
+    "--disable-session-crashed-bubble",
+    "--disable-dev-shm-usage",
+    "--disable-background-networking",
+    "--disable-sync",
+    "--password-store=basic",
+    "--no-sandbox",
+    "--test-type",
+    "--start-maximized",
+    "--window-position=0,0",
+    `--window-size=${displayW},${displayH}`,
+  ];
+  if (fs.existsSync(path.join(THEME_EXTENSION_DIR, "manifest.json"))) {
+    chromiumArgs.push(`--load-extension=${THEME_EXTENSION_DIR}`);
+  }
+  chromiumArgs.push("about:blank");
+
+  const proc = spawn("chromium", chromiumArgs, {
+    stdio: ["ignore", logFd, logFd, "pipe", "pipe"],
+    env: Object.assign({}, process.env, { DISPLAY: DISPLAY_NAME }),
+  });
   try {
     fs.closeSync(logFd);
   } catch (_) {}

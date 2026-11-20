@@ -165,8 +165,8 @@
 }
 
 /* Inset Panel workspace stage: all 7 tool/inspection consoles sit inside a neutral obsidian
- * rounded card floating 8px off the viewport edges, matching the Meridian's `#050507` deep void
- * with zero full-height vertical sidebar seam and zero cold blue/cyan wash. */
+ * rounded card floating 8px off the viewport edges over pure `--bg-void` (`#000000`),
+ * unified on `--bg-canvas` (`#06070a`) with `--bg-surface` (`#0a0b0f`) chrome/master panes. */
 :is(
     .terminal__dialog,
     .workspace__dialog,
@@ -180,7 +180,7 @@
   border-radius: 12px;
   border: 1px solid var(--border-panel);
   box-shadow: none;
-  background: var(--bg-surface);
+  background: var(--bg-canvas);
   backdrop-filter: none;
   -webkit-backdrop-filter: none;
 }
@@ -864,7 +864,7 @@
 }
 
 /* When any Inset Panel tool or inspection console is open, recede the 3D scene softly into the
- * exact `#050507` neutral void so the left Meridian and outer 8px frame share one seamless black. */
+ * exact `--bg-void` (`#000000`) chassis so the left Meridian and outer 8px gutter share pure black. */
 .cosmos[data-cosmos]:has(
     .terminal__dialog:modal,
     .workspace__dialog:modal,

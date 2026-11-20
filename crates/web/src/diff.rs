@@ -682,7 +682,7 @@ pub fn diff_console(bootstrap: &ShellBootstrap, model: &DiffModalModel) -> impl 
                     </button>
                     <button
                         type="button"
-                        class="genesis__close routines__close"
+                        class="genesis__close diff__close"
                         data-diff-close
                         title="Close (Esc)"
                         aria-label="Close diff viewer"

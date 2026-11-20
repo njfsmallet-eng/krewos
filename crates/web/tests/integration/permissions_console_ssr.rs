@@ -145,6 +145,10 @@ fn permissions_console_is_strictly_per_agent_tabless_and_unified_borderless_glas
     };
 
     let html = permissions_console_html(&bootstrap, &model);
+    assert!(
+        !html.contains("<span class=\"genesis__eyebrow\">Permissions</span>"),
+        "Permissions header must omit the redundant uppercase 'Permissions' eyebrow so agent pills align with Terminal"
+    );
     assert!(html.contains(&format!(
         "data-permissions-api-path=\"{PERMISSIONS_API_PATH}\""
     )));
@@ -202,12 +206,27 @@ fn permissions_console_is_strictly_per_agent_tabless_and_unified_borderless_glas
     );
 
     let css = krewos_web::styles::APP_CSS;
+    let perm_header_rule = css
+        .split(".permissions__header {")
+        .nth(1)
+        .and_then(|tail| tail.split('}').next())
+        .expect(".permissions__header rule");
+    let perm_delete_rule = css
+        .split(".permissions__delete-btn {")
+        .nth(1)
+        .and_then(|tail| tail.split('}').next())
+        .expect(".permissions__delete-btn rule");
     assert!(
         css.contains(".permissions__console input[type=\"text\"].permissions__bare-input")
             && css.contains(".permissions__console .routines__filter-pill")
+            && perm_header_rule.contains("height: 2.75rem;")
+            && perm_header_rule.contains("padding: 0 0.75rem 0 0.85rem;")
+            && perm_header_rule.contains("border-bottom: 1px solid var(--border-subtle);")
+            && perm_delete_rule.contains("opacity: 0;")
+            && perm_delete_rule.contains("pointer-events: none;")
             && !css.contains("border-style: dashed")
             && !css.contains("border-bottom: 1px solid rgb(232 235 247 / 0.05)"),
-        "Permissions CSS must neutralize base input boxes, prevent agent pill name truncation, and omit inter-row divider lines like Explorer/Vault"
+        "Permissions CSS must align its 2.75rem header with Terminal, hide row delete × at rest until hover/focus, neutralize base input boxes, prevent agent pill name truncation, and omit inter-row divider lines like Explorer/Vault"
     );
 }
 

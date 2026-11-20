@@ -516,7 +516,6 @@ pub fn workspace_console(
         >
             <header class="genesis__header workspace__header">
                 <div class="workspace__title-group">
-                    <span class="genesis__eyebrow">"Explorer"</span>
                     <div class="workspace__agents" role="tablist" aria-label="Agent workspaces">
                         {agent_tabs}
                     </div>

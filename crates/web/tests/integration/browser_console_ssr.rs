@@ -36,9 +36,9 @@ fn cosmos_renders_browser_meridian_station_and_modal_dialog() {
         "main.cosmos must include the Frameless Split Browser dialog without obsolete fullscreen attribute"
     );
     assert!(
-        html.contains("<span class=\"genesis__eyebrow\">Browser</span>")
+        !html.contains("<span class=\"genesis__eyebrow\">Browser</span>")
             && !html.contains("Browser ·"),
-        "Browser console eyebrow must be 'Browser' without agent suffix"
+        "Browser console header must omit the redundant uppercase 'Browser' eyebrow so agent pills align with Terminal"
     );
     assert!(
         html.contains(&format!("data-browser-ui-path=\"{UI_BROWSER_PATH}\"")),
@@ -55,10 +55,24 @@ fn cosmos_renders_browser_meridian_station_and_modal_dialog() {
             && html.contains("allow=\"clipboard-read; clipboard-write\""),
         "browser iframe must lazy-load /browser/ on open and grant clipboard-read/clipboard-write permissions"
     );
+    let header_rule = APP_CSS
+        .split(".browser__header {")
+        .nth(1)
+        .and_then(|tail| tail.split('}').next())
+        .expect(".browser__header rule");
     assert!(
-        APP_CSS.contains(".browser__header {\n  flex-wrap: nowrap;")
-            && APP_CSS.contains(".browser__close {\n  flex: 0 0 auto;\n  align-self: center;"),
-        "close button (×) must stay aligned in the header"
+        header_rule.contains("flex-wrap: nowrap;")
+            && header_rule.contains("height: 2.75rem;")
+            && header_rule.contains("padding: 0 0.75rem 0 0.85rem;")
+            && header_rule.contains("border-bottom: 1px solid var(--border-subtle);"),
+        "Browser header must match Terminal's 2.75rem single-bar geometry so agent pills stay pixel-locked across tools: {header_rule}"
+    );
+    assert!(
+        APP_CSS.contains(
+            ".browser__close {\n  display: none;\n  flex: 0 0 auto;\n  align-self: center;"
+        ) && APP_CSS
+            .contains("@media (max-width: 720px) {\n  .browser__close {\n    display: grid;"),
+        "Browser close button (×) must stay hidden on desktop (Meridian + Ctrl+J toggle) and appear on narrow viewports"
     );
     let console_rule = APP_CSS
         .split(".browser__console {")
@@ -94,9 +108,9 @@ fn browser_console_renders_streamlined_header_and_offline_fallback() {
         "connected console must expose connected state"
     );
     assert!(
-        html_connected.contains("<span class=\"genesis__eyebrow\">Browser</span>")
+        !html_connected.contains("<span class=\"genesis__eyebrow\">Browser</span>")
             && !html_connected.contains("Browser ·"),
-        "eyebrow must render 'Browser' without agent name suffix"
+        "Browser console must omit the redundant 'Browser' eyebrow so agent pills start flush left"
     );
     assert!(
         !html_connected.contains("data-browser-fullscreen-toggle")
@@ -220,9 +234,26 @@ fn browser_transitions_keep_panel_opaque_preserve_live_iframe_and_bridge_clipboa
             && agent_pool.contains("--blink-settings=forceDarkModeEnabled=true")
             && agent_pool.contains("color_scheme: 2")
             && agent_pool.contains("color_scheme2: 2")
+            && agent_pool.contains("is_grayscale: true")
+            && agent_pool.contains("prefs.browser.custom_chrome_frame = false;")
+            && agent_pool.contains("ROOT_BG_PIXEL = 0x06070an")
+            && agent_pool.contains("--load-extension=")
+            && agent_pool.contains("obsidian-theme")
             && agent_pool.contains("mode: 0o2770")
             && agent_pool.contains("fs.chmodSync(downloadDir, 0o2770)"),
-        "krewosAgentPool.js must use --remote-debugging-pipe (no TCP CDP port), multiarch X11 FFI, dynamic X11 window sizing, dark mode flags, and 0o2770 group-shared downloadDir permissions"
+        "krewosAgentPool.js must use --remote-debugging-pipe (no TCP CDP port), multiarch X11 FFI, dynamic X11 window sizing, dark mode flags, obsidian Chromium theme extension (--load-extension), --bg-canvas root bg (0x06070a), disabled Chromium CSD window buttons (custom_chrome_frame = false), and 0o2770 group-shared downloadDir permissions"
+    );
+
+    let theme_manifest_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../deploy/browser/obsidian-theme/manifest.json");
+    let theme_manifest = std::fs::read_to_string(&theme_manifest_path)
+        .expect("deploy/browser/obsidian-theme/manifest.json must exist");
+    assert!(
+        theme_manifest.contains("\"manifest_version\": 3")
+            && theme_manifest.contains("\"frame\": [6, 7, 10]")
+            && theme_manifest.contains("\"toolbar\": [10, 11, 15]")
+            && theme_manifest.contains("\"omnibox_background\": [3, 4, 6]"),
+        "Chromium obsidian theme manifest must bind frame/toolbar/omnibox to KrewOS --bg-canvas/--bg-surface/--bg-recessed tokens: {theme_manifest}"
     );
 
     let patch_mcp = include_str!("../../../../deploy/browser/patch-playwright-mcp.js");
@@ -240,8 +271,32 @@ fn browser_transitions_keep_panel_opaque_preserve_live_iframe_and_bridge_clipboa
         supervisor.contains("-FrameRate")
             && supervisor.contains("-rfbunixpath")
             && supervisor.contains("-rfbport")
-            && supervisor.contains("NOVNC_INDEX_HTML"),
-        "container_supervisor.rs must run Xtigervnc at 60 fps over a Unix domain socket with TCP port disabled (-rfbport -1)"
+            && supervisor.contains("NOVNC_INDEX_HTML")
+            && supervisor.contains("GTK_SETTINGS_INI")
+            && supervisor.contains("gtk-decoration-layout=:")
+            && supervisor.contains("custom_chrome_frame")
+            && supervisor.contains("krewos:toggle-panel"),
+        "container_supervisor.rs must run Xtigervnc at 60 fps over a Unix domain socket with TCP port disabled (-rfbport -1), suppress Chromium/GTK window buttons, and forward Ctrl+J / Ctrl+` toggle shortcuts from noVNC"
+    );
+
+    let dockerfile = include_str!("../../../../Dockerfile");
+    assert!(
+        dockerfile.contains("krewos:toggle-panel")
+            && dockerfile
+                .contains("COPY deploy/browser/obsidian-theme /opt/playwright-mcp/obsidian-theme")
+            && dockerfile.contains("#06070a"),
+        "Dockerfile must bundle the Chromium obsidian theme into /opt/playwright-mcp/obsidian-theme and keep /usr/share/novnc/index.html synced with --bg-canvas (#06070a) and krewos:toggle-panel forwarding"
+    );
+
+    let browser_js = SHELL_JS_MODULES
+        .iter()
+        .find(|(name, _)| *name == "93_browser.js")
+        .map(|(_, src)| *src)
+        .expect("93_browser.js");
+    assert!(
+        browser_js.contains("krewos:toggle-panel")
+            && browser_js.contains("rememberMeridianToolPanel"),
+        "93_browser.js must remember Browser as the active Meridian panel and handle krewos:toggle-panel messages from the noVNC iframe"
     );
 }
 

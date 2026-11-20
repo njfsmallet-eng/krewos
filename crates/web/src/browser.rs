@@ -104,7 +104,6 @@ pub fn browser_console(
             <div class="browser__chrome" data-browser-chrome>
                 <header class="genesis__header browser__header">
                     <div class="browser__title-group">
-                        <span class="genesis__eyebrow">"Browser"</span>
                         <div class="browser__agents" role="tablist" aria-label="Agent browser tabs">
                             {agent_tabs}
                         </div>

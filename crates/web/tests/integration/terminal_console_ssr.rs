@@ -359,7 +359,7 @@ fn terminal_console_renders_pty_tabs_and_live_agent_activity_drawer() {
             && term_css.contains(".terminal__tabs[data-single-tab=\"true\"] .terminal__tab-group")
             && term_css.contains(".terminal__close {\n  display: none;")
             && term_css.contains(".terminal__stage {")
-            && term_css.contains("background: var(--bg-terminal);")
+            && term_css.contains("background: var(--bg-canvas);")
             && term_css.contains(".terminal__drawer {")
             && term_css.contains("background: var(--bg-surface);")
             && term_css.contains("border-left: 1px solid var(--border-subtle);")
@@ -371,9 +371,10 @@ fn terminal_console_renders_pty_tabs_and_live_agent_activity_drawer() {
             && !term_css.contains("word-break: break-all;")
             && term_css.contains(".terminal__exec-duration {\n  margin-right: auto;")
             && term_css.contains(".terminal__exec-output {")
+            && term_css.contains("background: var(--bg-recessed);")
             && term_css.contains("border: 1px solid var(--border-subtle);")
             && term_css.contains("font-size: 0.8125rem;"),
-        "79_terminal.css must use neutral obsidian tokens (--bg-terminal, --bg-surface, --border-subtle), one unified 2.75rem header row across both columns, desktop-hidden close button, single-tab '+' collapse, monochrome active tab pills, and bordered exec output wells"
+        "79_terminal.css must use the unified 5-token obsidian scale (--bg-canvas for PTY, --bg-surface for Agent Activity, --bg-recessed for exec output wells, --bg-active for active tabs), one unified 2.75rem header row across both columns, desktop-hidden close button, and single-tab '+' collapse"
     );
 }
 
@@ -1734,7 +1735,7 @@ assert.equal(pidFills.length, 3, "SGR-7 inverse cells must paint background rect
 for (const f of pidFills) {
   assert.notEqual(f.fillStyle, "#dce2f2", "SGR-7 inverse must NOT paint glaring white #dce2f2");
   assert.notEqual(f.fillStyle, "#f5f7ff", "SGR-7 inverse must NOT paint pure white #f5f7ff");
-  assert.equal(f.fillStyle, "#1d1d24", "SGR-7 inverse must paint neutral obsidian Dark UI highlight without cold blue cast");
+  assert.equal(f.fillStyle, "#14161d", "SGR-7 inverse must paint --bg-active (#14161d) obsidian Dark UI highlight");
 }
 const pidChars = fillTextCalls.filter((c) => ["P", "I", "D"].includes(c.ch));
 assert.equal(pidChars.length, 3);
@@ -1746,7 +1747,7 @@ for (const t of pidChars) {
 const usrFills = fillRectCalls.filter((c) => c.x >= 12 + 4 * 7 && c.x < 12 + 7 * 7 && c.h === 19);
 assert.equal(usrFills.length, 3);
 for (const f of usrFills) {
-  assert.equal(f.fillStyle, "#1d1d24", "ANSI 47;30 white header bar must harmonize to neutral obsidian Dark UI");
+  assert.equal(f.fillStyle, "#14161d", "ANSI 47;30 white header bar must harmonize to --bg-active (#14161d) obsidian Dark UI");
 }
 
 // 3. Explicit chromatic ANSI colors (green bg and cyan inverse) must stay faithful.
@@ -1788,6 +1789,254 @@ assert.equal(updatedTabsBar.childNodes[0].getAttribute("data-terminal-tab-id"), 
     assert!(
         output.status.success(),
         "terminal dark-UI inverse-video and tabs-bar refresh harness failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn ctrl_j_toggles_current_or_last_meridian_panel_and_chat_while_ctrl_backtick_toggles_terminal() {
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    let circles_js = SHELL_JS_MODULES
+        .iter()
+        .find(|(name, _)| *name == "90_circles.js")
+        .map(|(_, src)| *src)
+        .expect("90_circles.js");
+    let term_js = SHELL_JS_MODULES
+        .iter()
+        .find(|(name, _)| *name == "96_terminal.js")
+        .map(|(_, src)| *src)
+        .expect("96_terminal.js");
+    assert!(
+        circles_js.contains("rememberMeridianToolPanel")
+            && circles_js.contains("toggleMeridianToolPanel")
+            && !term_js.contains("event.key.toLowerCase() === \"j\""),
+        "90_circles.js must own global Ctrl+J panel<->chat toggling while 96_terminal.js reserves Ctrl+` for Terminal"
+    );
+
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = r##"
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import vm from "node:vm";
+
+const circlesSrc = fs.readFileSync(path.join(process.cwd(), "src/js/90_circles.js"), "utf8");
+const browserSrc = fs.readFileSync(path.join(process.cwd(), "src/js/93_browser.js"), "utf8");
+
+function makeDialog(selector) {
+  return {
+    selector,
+    open: false,
+    showModal() { this.open = true; },
+    close() { this.open = false; },
+    setAttribute(k) { if (k === "open") this.open = true; },
+    removeAttribute(k) { if (k === "open") this.open = false; },
+    matches() { return false; },
+  };
+}
+
+const dialogs = {
+  "[data-workspace-dialog]": makeDialog("[data-workspace-dialog]"),
+  "[data-browser-dialog]": makeDialog("[data-browser-dialog]"),
+  "[data-routines-dialog]": makeDialog("[data-routines-dialog]"),
+  "[data-vault-dialog]": makeDialog("[data-vault-dialog]"),
+  "[data-terminal-dialog]": makeDialog("[data-terminal-dialog]"),
+  "[data-permissions-dialog]": makeDialog("[data-permissions-dialog]"),
+  "[data-diff-dialog]": makeDialog("[data-diff-dialog]"),
+  "[data-genesis-dialog]": makeDialog("[data-genesis-dialog]"),
+  "[data-agent-edit-dialog]": makeDialog("[data-agent-edit-dialog]"),
+};
+
+const docListeners = [];
+const winListeners = [];
+const log = [];
+
+const sandbox = {
+  console,
+  Map,
+  Set,
+  WeakSet,
+  Element: Object,
+  URLSearchParams,
+  $: (sel) => dialogs[sel] || null,
+  $$: () => [],
+  onEvent: () => {},
+  cosmosData: (attr) => (attr === "data-crew-empty" ? "false" : ""),
+  focusComposerMessage: () => log.push("focus-composer"),
+  syncOrbitPause: () => {},
+  syncMeridianToolStations: () => {},
+  switchCosmosToAgent: async () => {},
+  copyAttributes: () => {},
+  getHtml: async () => ({}),
+  postJson: async () => ({ ok: true, json: {} }),
+  openWorkspaceModal: async () => {
+    sandbox.__test.rememberMeridianToolPanel("workspace");
+    dialogs["[data-workspace-dialog]"].open = true;
+    log.push("open:workspace");
+  },
+  closeWorkspaceModal: (moveFocus = true) => {
+    dialogs["[data-workspace-dialog]"].open = false;
+    log.push(`close:workspace:${moveFocus}`);
+    if (moveFocus) log.push("focus-composer");
+  },
+  openRoutinesModal: async () => {
+    sandbox.__test.rememberMeridianToolPanel("routines");
+    dialogs["[data-routines-dialog]"].open = true;
+    log.push("open:routines");
+  },
+  closeRoutinesModal: (moveFocus = true) => {
+    dialogs["[data-routines-dialog]"].open = false;
+    log.push(`close:routines:${moveFocus}`);
+  },
+  openVaultModal: async () => {
+    sandbox.__test.rememberMeridianToolPanel("vault");
+    dialogs["[data-vault-dialog]"].open = true;
+    log.push("open:vault");
+  },
+  closeVaultModal: (moveFocus = true) => {
+    dialogs["[data-vault-dialog]"].open = false;
+    log.push(`close:vault:${moveFocus}`);
+  },
+  openTerminalModal: async () => {
+    sandbox.__test.rememberMeridianToolPanel("terminal");
+    dialogs["[data-terminal-dialog]"].open = true;
+    log.push("open:terminal");
+  },
+  closeTerminalModal: (moveFocus = true) => {
+    dialogs["[data-terminal-dialog]"].open = false;
+    log.push(`close:terminal:${moveFocus}`);
+  },
+  openPermissionsModal: async () => {
+    sandbox.__test.rememberMeridianToolPanel("permissions");
+    dialogs["[data-permissions-dialog]"].open = true;
+    log.push("open:permissions");
+  },
+  closePermissionsModal: (moveFocus = true) => {
+    dialogs["[data-permissions-dialog]"].open = false;
+    log.push(`close:permissions:${moveFocus}`);
+  },
+  requestClosePermissionsModal: (moveFocus = true) => {
+    log.push(`guarded-close:permissions:${moveFocus}`);
+    dialogs["[data-permissions-dialog]"].open = false;
+  },
+  closeDiffModal: (moveFocus = true) => {
+    dialogs["[data-diff-dialog]"].open = false;
+    log.push(`close:diff:${moveFocus}`);
+  },
+  document: {
+    addEventListener(type, fn) { docListeners.push({ type, fn }); },
+    getElementById() { return null; },
+  },
+  window: {
+    location: { origin: "https://krewos.localhost" },
+    addEventListener(type, fn) { winListeners.push({ type, fn }); },
+  },
+  navigator: {},
+};
+
+vm.createContext(sandbox);
+vm.runInContext(
+  `(() => {\n${circlesSrc}\n${browserSrc}\nglobalThis.__test = { wireCircles, wireBrowser, rememberMeridianToolPanel, toggleMeridianToolPanel, openBrowserModal, closeBrowserModal };\n})();`,
+  sandbox,
+);
+
+sandbox.__test.wireCircles();
+sandbox.__test.wireBrowser();
+
+async function pressKey(opts) {
+  let prevented = false;
+  const ev = Object.assign(
+    {
+      key: "",
+      ctrlKey: false,
+      metaKey: false,
+      altKey: false,
+      shiftKey: false,
+      isComposing: false,
+      defaultPrevented: false,
+      preventDefault() {
+        prevented = true;
+        this.defaultPrevented = true;
+      },
+      getModifierState() { return false; },
+    },
+    opts,
+  );
+  for (const l of docListeners) {
+    if (l.type === "keydown") await l.fn(ev);
+  }
+  return prevented;
+}
+
+// 1. Fresh state with no prior panel: Ctrl+J defaults to opening Terminal.
+assert.equal(await pressKey({ key: "j", ctrlKey: true }), true);
+assert.equal(dialogs["[data-terminal-dialog]"].open, true);
+
+// 2. Pressing Ctrl+J again closes Terminal and returns focus to chat.
+assert.equal(await pressKey({ key: "j", ctrlKey: true }), true);
+assert.equal(dialogs["[data-terminal-dialog]"].open, false);
+
+// 3. Ctrl+Shift+J must NOT be hijacked (preserves browser DevTools shortcut).
+assert.equal(await pressKey({ key: "J", ctrlKey: true, shiftKey: true }), false);
+assert.equal(dialogs["[data-terminal-dialog]"].open, false);
+
+// 4. Open Explorer -> Ctrl+J closes Explorer -> Ctrl+J reopens Explorer (remembers last Meridian panel).
+await sandbox.openWorkspaceModal();
+assert.equal(dialogs["[data-workspace-dialog]"].open, true);
+assert.equal(await pressKey({ key: "j", ctrlKey: true }), true);
+assert.equal(dialogs["[data-workspace-dialog]"].open, false);
+assert.equal(await pressKey({ key: "j", ctrlKey: true }), true);
+assert.equal(dialogs["[data-workspace-dialog]"].open, true);
+dialogs["[data-workspace-dialog]"].open = false;
+
+// 5. Permissions open -> Ctrl+J goes through requestClosePermissionsModal so dirty Text edits are guarded.
+await sandbox.openPermissionsModal();
+log.length = 0;
+assert.equal(await pressKey({ key: "j", ctrlKey: true }), true);
+assert.ok(log.includes("guarded-close:permissions:true"), `expected guarded close, got ${JSON.stringify(log)}`);
+
+// 6. Browser iframe forwarding krewos:toggle-panel closes Browser and Ctrl+J reopens Browser.
+dialogs["[data-browser-dialog]"].open = true;
+sandbox.__test.rememberMeridianToolPanel("browser");
+for (const l of winListeners) {
+  if (l.type === "message") {
+    await l.fn({
+      origin: "https://krewos.localhost",
+      data: { type: "krewos:toggle-panel", shortcut: "j" },
+    });
+  }
+}
+assert.equal(dialogs["[data-browser-dialog]"].open, false);
+
+// 7. Browser iframe forwarding Ctrl+` opens Terminal directly even though last panel was Browser.
+for (const l of winListeners) {
+  if (l.type === "message") {
+    await l.fn({
+      origin: "https://krewos.localhost",
+      data: { type: "krewos:toggle-panel", shortcut: "`" },
+    });
+  }
+}
+assert.equal(dialogs["[data-terminal-dialog]"].open, true);
+"##;
+
+    let output = match Command::new("node")
+        .arg("--input-type=module")
+        .arg("-e")
+        .arg(script)
+        .current_dir(&manifest)
+        .output()
+    {
+        Ok(out) => out,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+        Err(err) => panic!("failed to run node: {err}"),
+    };
+    assert!(
+        output.status.success(),
+        "Ctrl+J panel toggle harness failed:\nstdout:\n{}\nstderr:\n{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );

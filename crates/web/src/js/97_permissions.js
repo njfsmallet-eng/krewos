@@ -460,6 +460,7 @@
     if (!dialog || !consoleEl) return;
     closeCreateMenu();
     closeOtherConsoles("[data-permissions-dialog]");
+    if (typeof rememberMeridianToolPanel === "function") rememberMeridianToolPanel("permissions");
 
     const viewKind = cosmosData("data-view");
     const viewId = cosmosData("data-view-id");
@@ -508,6 +509,15 @@
     if (typeof syncOrbitPause === "function") syncOrbitPause();
     $("[data-circles-permissions]")?.removeAttribute("data-tool-open");
     if (moveFocus) focusComposerMessage();
+  }
+
+  async function requestClosePermissionsModal(moveFocus = true) {
+    const dialog = permissionsDialog();
+    const consoleEl = permissionsConsole();
+    if (!dialog || !dialog.open) return;
+    await runWithDirtyTextGuard(consoleEl, async () => {
+      closePermissionsModal(moveFocus);
+    });
   }
 
   /** Grow an approval command textarea to its full content height: never an inner scrollbar. */

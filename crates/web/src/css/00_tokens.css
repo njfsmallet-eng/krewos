@@ -3,9 +3,12 @@
   color-scheme: dark;
   --void: #07080f;
   --void-2: #0e1120;
-  --bg-void: #050507;
-  --bg-terminal: #08080b;
-  --bg-surface: #0c0c10;
+  /* 5-step neutral obsidian luminance scale shared across all Inset Panel tool views. */
+  --bg-void: #000000;
+  --bg-recessed: #030406;
+  --bg-canvas: #06070a;
+  --bg-surface: #0a0b0f;
+  --bg-active: #14161d;
   --border-subtle: rgb(255 255 255 / 0.06);
   --border-panel: rgb(255 255 255 / 0.07);
   --ink: #e8ebf7;

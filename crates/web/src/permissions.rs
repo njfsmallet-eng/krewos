@@ -768,7 +768,6 @@ pub fn permissions_console(
         >
             <header class="genesis__header routines__header permissions__header">
                 <div class="routines__title-group permissions__title-group">
-                    <span class="genesis__eyebrow">"Permissions"</span>
                     <div class="routines__filters permissions__filters" role="tablist" aria-label="Agent permissions">
                         {agent_pills}
                         {template_agent_pill}

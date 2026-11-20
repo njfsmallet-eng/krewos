@@ -4,7 +4,15 @@ use krewos_web::styles::APP_CSS_PARTS;
 
 /// Text tokens and the surfaces they are read on.
 const TEXT: &[&str] = &["--ink", "--ink-dim", "--glow", "--danger"];
-const SURFACES: &[&str] = &["--void", "--void-2"];
+const SURFACES: &[&str] = &[
+    "--void",
+    "--void-2",
+    "--bg-void",
+    "--bg-recessed",
+    "--bg-canvas",
+    "--bg-surface",
+    "--bg-active",
+];
 const AA_NORMAL_TEXT: f64 = 4.5;
 
 fn tokens_css() -> &'static str {

@@ -61,10 +61,40 @@ fn cosmos_renders_workspace_meridian_station_and_modal_dialog() {
         APP_CSS.contains(".workspace__preview-head[hidden] {\n  display: none;"),
         "preview header must be hidden when no file is selected"
     );
+    let ws_header_rule = APP_CSS
+        .split(".workspace__header {")
+        .nth(1)
+        .and_then(|tail| tail.split('}').next())
+        .expect(".workspace__header rule");
     assert!(
-        APP_CSS.contains(".workspace__header {\n  flex-wrap: nowrap;")
-            && APP_CSS.contains(".workspace__close {\n  flex: 0 0 auto;\n  align-self: center;"),
-        "close button (×) must stay aligned in the header"
+        ws_header_rule.contains("flex-wrap: nowrap;")
+            && ws_header_rule.contains("height: 2.75rem;")
+            && ws_header_rule.contains("padding: 0 0.75rem 0 0.85rem;")
+            && ws_header_rule.contains("border-bottom: 1px solid var(--border-subtle);"),
+        "Explorer header must match Terminal's 2.75rem single-bar geometry so agent pills never shift horizontally: {ws_header_rule}"
+    );
+    assert!(
+        APP_CSS.contains(
+            ".workspace__close {\n  display: none;\n  flex: 0 0 auto;\n  align-self: center;"
+        ) && APP_CSS
+            .contains("@media (max-width: 720px) {\n  .workspace__close {\n    display: grid;"),
+        "Explorer close button (×) must stay hidden on desktop and appear on narrow viewports"
+    );
+    let glyph_slot_rule = APP_CSS
+        .split(".workspace__glyph-slot {")
+        .nth(1)
+        .and_then(|tail| tail.split('}').next())
+        .expect(".workspace__glyph-slot rule");
+    assert!(
+        !glyph_slot_rule.contains("--sigil-hue")
+            && APP_CSS.contains(".workspace__entry[data-chosen] .workspace__glyph-slot"),
+        "Explorer folder/file icons must sit in neutral gray at rest and reserve --sigil-hue for the active entry: {glyph_slot_rule}"
+    );
+    assert!(
+        APP_CSS.contains(".workspace__icon-btn--danger {\n  opacity: 0;\n  pointer-events: none;")
+            && APP_CSS.contains(".workspace__row:hover .workspace__icon-btn--danger")
+            && APP_CSS.contains(".workspace__row:focus-within .workspace__icon-btn--danger"),
+        "Explorer delete (×) buttons must stay hidden at rest and reveal on row hover or keyboard focus"
     );
 }
 
@@ -124,9 +154,9 @@ fn workspace_console_filters_hidden_entries_and_renders_markdown_preview() {
 
     let html_default = workspace_console_html(&bootstrap, &model);
     assert!(
-        html_default.contains("<span class=\"genesis__eyebrow\">Explorer</span>")
+        !html_default.contains("<span class=\"genesis__eyebrow\">Explorer</span>")
             && !html_default.contains("Workspace ·"),
-        "Explorer console eyebrow must be 'Explorer' without agent suffix"
+        "Explorer console header must omit the redundant uppercase 'Explorer' eyebrow so agent pills align with Terminal"
     );
     assert!(
         html_default.contains("data-workspace-dir=\".agents\"")

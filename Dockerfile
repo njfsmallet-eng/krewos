@@ -125,8 +125,9 @@ RUN printf '{"name":"krewos-browser-mcp","private":true}\n' > package.json \
     && /usr/local/bin/bun add --exact "@playwright/mcp@${PLAYWRIGHT_MCP_VERSION}" \
     && rm -rf /root/.bun
 COPY deploy/browser/krewosAgentPool.js /opt/playwright-mcp/krewosAgentPool.js
+COPY deploy/browser/obsidian-theme /opt/playwright-mcp/obsidian-theme
 COPY deploy/browser/patch-playwright-mcp.js /tmp/patch-playwright-mcp.js
-RUN sed -i 's/\r$//' /opt/playwright-mcp/krewosAgentPool.js /tmp/patch-playwright-mcp.js \
+RUN sed -i 's/\r$//' /opt/playwright-mcp/krewosAgentPool.js /opt/playwright-mcp/obsidian-theme/manifest.json /tmp/patch-playwright-mcp.js \
     && /usr/local/bin/bun /tmp/patch-playwright-mcp.js \
     && rm -f /tmp/patch-playwright-mcp.js \
     && chmod -R a+rX /opt/playwright-mcp
@@ -313,7 +314,7 @@ RUN cat <<'EOF' > /usr/share/novnc/index.html
       padding: 0;
       width: 100%;
       height: 100%;
-      background: #05070c;
+      background: #06070a;
       color: #e8ebf7;
       font-family: system-ui, -apple-system, sans-serif;
       overflow: hidden;
@@ -322,7 +323,7 @@ RUN cat <<'EOF' > /usr/share/novnc/index.html
       width: 100vw;
       height: 100vh;
       display: flex;
-      background: #05070c;
+      background: #06070a;
     }
   </style>
 </head>
@@ -371,7 +372,7 @@ RUN cat <<'EOF' > /usr/share/novnc/index.html
       rfb.resizeSession = true;
       rfb.scaleViewport = true;
       rfb.clipViewport = false;
-      rfb.background = "#05070c";
+      rfb.background = "#06070a";
       rfb.focusOnClick = true;
 
       rfb.addEventListener("connect", () => {
@@ -432,8 +433,22 @@ RUN cat <<'EOF' > /usr/share/novnc/index.html
     window.addEventListener(
       "keydown",
       (event) => {
-        if (!rfb || event.altKey) return;
+        if (event.altKey || event.shiftKey) return;
         const key = (event.key || "").toLowerCase();
+        if ((event.ctrlKey || event.metaKey) && (key === "j" || key === "`")) {
+          event.stopImmediatePropagation();
+          event.preventDefault();
+          try {
+            if (window.parent && window.parent !== window) {
+              window.parent.postMessage(
+                { type: "krewos:toggle-panel", shortcut: key },
+                window.location.origin
+              );
+            }
+          } catch (_) {}
+          return;
+        }
+        if (!rfb) return;
 
         if (event.metaKey && !event.ctrlKey && Object.prototype.hasOwnProperty.call(MAC_KEY_MAP, key)) {
           event.stopImmediatePropagation();

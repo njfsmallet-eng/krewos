@@ -67,7 +67,7 @@ pub const NOVNC_INDEX_HTML: &str = r##"<!DOCTYPE html>
       padding: 0;
       width: 100%;
       height: 100%;
-      background: #05070c;
+      background: #06070a;
       color: #e8ebf7;
       font-family: system-ui, -apple-system, sans-serif;
       overflow: hidden;
@@ -76,7 +76,7 @@ pub const NOVNC_INDEX_HTML: &str = r##"<!DOCTYPE html>
       width: 100vw;
       height: 100vh;
       display: flex;
-      background: #05070c;
+      background: #06070a;
     }
   </style>
 </head>
@@ -125,7 +125,7 @@ pub const NOVNC_INDEX_HTML: &str = r##"<!DOCTYPE html>
       rfb.resizeSession = true;
       rfb.scaleViewport = true;
       rfb.clipViewport = false;
-      rfb.background = "#05070c";
+      rfb.background = "#06070a";
       rfb.focusOnClick = true;
 
       rfb.addEventListener("connect", () => {
@@ -186,8 +186,22 @@ pub const NOVNC_INDEX_HTML: &str = r##"<!DOCTYPE html>
     window.addEventListener(
       "keydown",
       (event) => {
-        if (!rfb || event.altKey) return;
+        if (event.altKey || event.shiftKey) return;
         const key = (event.key || "").toLowerCase();
+        if ((event.ctrlKey || event.metaKey) && (key === "j" || key === "`")) {
+          event.stopImmediatePropagation();
+          event.preventDefault();
+          try {
+            if (window.parent && window.parent !== window) {
+              window.parent.postMessage(
+                { type: "krewos:toggle-panel", shortcut: key },
+                window.location.origin
+              );
+            }
+          } catch (_) {}
+          return;
+        }
+        if (!rfb) return;
 
         if (event.metaKey && !event.ctrlKey && Object.prototype.hasOwnProperty.call(MAC_KEY_MAP, key)) {
           event.stopImmediatePropagation();
@@ -219,6 +233,11 @@ pub const OPENBOX_RC_XML: &str = r##"<?xml version="1.0" encoding="UTF-8"?>
   </applications>
 </openbox_config>
 "##;
+
+/// GTK3/GTK4 settings for the unprivileged `browser` user: prefer dark mode and clear CSD window
+/// controls (`_`, `□`, `×`) so Chromium fills the VNC viewport without duplicate titlebar buttons.
+pub const GTK_SETTINGS_INI: &str =
+    "[Settings]\ngtk-application-prefer-dark-theme=1\ngtk-decoration-layout=:\n";
 
 static INTERNAL_BROWSER_MCP_TOKEN: OnceLock<String> = OnceLock::new();
 
@@ -302,6 +321,7 @@ pub fn normalize_chromium_preferences_json(
         .as_object_mut();
     if let Some(browser_obj) = browser {
         browser_obj.remove("window_placement");
+        browser_obj.insert("custom_chrome_frame".into(), json!(false));
         let theme = browser_obj
             .entry("theme")
             .or_insert_with(|| json!({}))
@@ -309,6 +329,7 @@ pub fn normalize_chromium_preferences_json(
         if let Some(theme_obj) = theme {
             theme_obj.insert("color_scheme".into(), json!(2));
             theme_obj.insert("color_scheme2".into(), json!(2));
+            theme_obj.insert("is_grayscale".into(), json!(true));
         }
     }
 
@@ -1154,6 +1175,8 @@ mod unix_supervisor {
         let run_dir = Path::new(DEFAULT_BROWSER_RUN_DIR);
         let vnc_dir = browser_home.join(".vnc");
         let openbox_dir = browser_home.join(".config/openbox");
+        let gtk3_dir = browser_home.join(".config/gtk-3.0");
+        let gtk4_dir = browser_home.join(".config/gtk-4.0");
         let mcp_out_dir = Path::new("/tmp/playwright-mcp-output/traces");
         let workspace_dir = Path::new("/workspace");
         let downloads_dir = Path::new("/workspace/downloads");
@@ -1179,6 +1202,8 @@ mod unix_supervisor {
             DEFAULT_BROWSER_GID,
             0o700,
         )?;
+        ensure_dir_owner_mode(&gtk3_dir, DEFAULT_BROWSER_UID, DEFAULT_BROWSER_GID, 0o700)?;
+        ensure_dir_owner_mode(&gtk4_dir, DEFAULT_BROWSER_UID, DEFAULT_BROWSER_GID, 0o700)?;
         ensure_dir_owner_mode(
             Path::new("/tmp/playwright-mcp-output"),
             DEFAULT_BROWSER_UID,
@@ -1218,6 +1243,20 @@ mod unix_supervisor {
         write_file_owner_mode(
             &openbox_dir.join("rc.xml"),
             OPENBOX_RC_XML.as_bytes(),
+            DEFAULT_BROWSER_UID,
+            DEFAULT_BROWSER_GID,
+            0o600,
+        )?;
+        write_file_owner_mode(
+            &gtk3_dir.join("settings.ini"),
+            GTK_SETTINGS_INI.as_bytes(),
+            DEFAULT_BROWSER_UID,
+            DEFAULT_BROWSER_GID,
+            0o600,
+        )?;
+        write_file_owner_mode(
+            &gtk4_dir.join("settings.ini"),
+            GTK_SETTINGS_INI.as_bytes(),
             DEFAULT_BROWSER_UID,
             DEFAULT_BROWSER_GID,
             0o600,
@@ -1578,6 +1617,8 @@ mod tests {
         assert_eq!(parsed["browser"]["custom_flag"], json!(true));
         assert_eq!(parsed["browser"]["theme"]["color_scheme"], json!(2));
         assert_eq!(parsed["browser"]["theme"]["color_scheme2"], json!(2));
+        assert_eq!(parsed["browser"]["theme"]["is_grayscale"], json!(true));
+        assert_eq!(parsed["browser"]["custom_chrome_frame"], json!(false));
         assert_eq!(parsed["extensions"]["theme"]["system_theme"], json!(0));
         assert_eq!(
             parsed["download"]["default_directory"],
@@ -1592,6 +1633,22 @@ mod tests {
         assert_eq!(parsed["profile"]["exited_cleanly"], json!(true));
         assert_eq!(parsed["exit_type"], json!("Normal"));
         assert_eq!(parsed["exited_cleanly"], json!(true));
+    }
+
+    #[test]
+    fn gtk_settings_and_novnc_hide_window_controls_and_forward_panel_shortcut() {
+        assert!(
+            GTK_SETTINGS_INI.contains("gtk-decoration-layout=:")
+                && GTK_SETTINGS_INI.contains("gtk-application-prefer-dark-theme=1"),
+            "GTK settings must disable Linux CSD window controls while keeping dark theme"
+        );
+        assert!(
+            NOVNC_INDEX_HTML.contains("krewos:toggle-panel")
+                && NOVNC_INDEX_HTML.contains("key === \"j\"")
+                && NOVNC_INDEX_HTML.contains("key === \"`\"")
+                && NOVNC_INDEX_HTML.contains("#06070a"),
+            "noVNC landing page must use --bg-canvas (#06070a) and forward Ctrl+J / Cmd+J and Ctrl+` / Cmd+` to the parent shell"
+        );
     }
 
     #[test]

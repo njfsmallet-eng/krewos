@@ -54,6 +54,7 @@
     if (!dialog || !consoleEl) return;
     closeCreateMenu();
     closeOtherConsoles("[data-routines-dialog]");
+    if (typeof rememberMeridianToolPanel === "function") rememberMeridianToolPanel("routines");
     const viewKind = cosmosData("data-view");
     const viewId = cosmosData("data-view-id");
     const firstAgent =
