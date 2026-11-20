@@ -1442,6 +1442,29 @@
     return el.matches("input, textarea, select, [contenteditable='true']");
   }
 
+  function selectedTerminalDomText(dialog) {
+    if (typeof window === "undefined" || typeof window.getSelection !== "function") return "";
+    const sel = window.getSelection();
+    if (!sel || sel.isCollapsed) return "";
+    const text = typeof sel.toString === "function" ? sel.toString() : "";
+    if (!text) return "";
+    if (!dialog || typeof dialog.contains !== "function") return text;
+    const anchor = sel.anchorNode;
+    const focus = sel.focusNode;
+    if ((anchor && dialog.contains(anchor)) || (focus && dialog.contains(focus))) {
+      return text;
+    }
+    return "";
+  }
+
+  function clearTerminalDomSelection(dialog) {
+    if (!selectedTerminalDomText(dialog)) return;
+    const sel = window.getSelection();
+    if (sel && typeof sel.removeAllRanges === "function") {
+      sel.removeAllRanges();
+    }
+  }
+
   function focusTerminalSink() {
     const dialog = terminalDialog();
     if (!dialog || !dialog.open) return;
@@ -1667,6 +1690,33 @@
 
       const sink = terminalKeySink();
       const sinkWasFocused = Boolean(sink && document.activeElement === sink);
+      const domSelected = selectedTerminalDomText(dialog);
+      if (domSelected) {
+        if (
+          event.key === "Control" ||
+          event.key === "Meta" ||
+          event.key === "Shift" ||
+          event.key === "Alt"
+        ) {
+          return;
+        }
+        if ((event.ctrlKey || event.metaKey) && !isAltGr && event.key.toLowerCase() === "c") {
+          if (!sinkWasFocused) {
+            return;
+          }
+          if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+            event.preventDefault();
+            try {
+              await navigator.clipboard.writeText(domSelected);
+            } catch (_) {
+              // Clipboard write may require explicit permission.
+            }
+            return;
+          }
+        }
+        clearTerminalDomSelection(dialog);
+      }
+
       if (sink && !sinkWasFocused) {
         sink.focus({ preventScroll: true });
       }
@@ -1773,6 +1823,7 @@
       const target = event.target instanceof Element ? event.target : null;
       if (!target || !target.closest("[data-terminal-viewport]")) return;
       event.preventDefault();
+      clearTerminalDomSelection(terminalDialog());
       const coords = canvasCellCoords(event);
       terminalSelection = null;
       terminalDragging = Boolean(coords);
@@ -1899,9 +1950,12 @@
       const dialog = terminalDialog();
       if (!dialog || !dialog.open) return;
 
-      if (target === dialog || target.closest("[data-terminal-close]")) {
+      const wasBackdrop =
+        typeof isDialogBackdropClick === "function"
+          ? isDialogBackdropClick(event, dialog)
+          : target === dialog;
+      if (wasBackdrop || target.closest("[data-terminal-close]")) {
         event.preventDefault();
-        const wasBackdrop = target === dialog;
         closeTerminalModal(!wasBackdrop);
         if (wasBackdrop) {
           forwardMeridianBackdropClick(event, "[data-circles-terminal]");
@@ -1999,7 +2053,11 @@
         return;
       }
 
-      if (target.closest("[data-terminal-dialog]") && !isAuxiliaryTerminalInput(target)) {
+      if (
+        target.closest("[data-terminal-dialog]") &&
+        !isAuxiliaryTerminalInput(target) &&
+        !selectedTerminalDomText(dialog)
+      ) {
         focusTerminalSink();
       }
     });

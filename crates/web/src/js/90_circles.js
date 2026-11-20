@@ -489,7 +489,9 @@
       !event ||
       event.target?.tagName !== "DIALOG" ||
       typeof event.clientX !== "number" ||
-      typeof event.clientY !== "number"
+      typeof event.clientY !== "number" ||
+      (typeof event.buttons === "number" && event.buttons !== 0) ||
+      (typeof isDialogPointerDragging === "function" && isDialogPointerDragging())
     ) {
       clearMeridianBackdropHover();
       return;
@@ -542,10 +544,18 @@
     const hit = document.elementFromPoint(event.clientX, event.clientY);
     clearMeridianBackdropHover();
     if (!(hit instanceof Element)) return false;
-    const station = hit.closest(
-      "[data-circles] a, [data-circles] button, [data-circles] summary, [data-circles] input, [data-circles] label",
-    );
+    const stationSelector =
+      "[data-circles] a, [data-circles] button, [data-circles] summary, [data-circles] input, [data-circles] label";
+    const station = hit.closest(stationSelector);
     if (!station) return false;
+    if (typeof dialogBackdropPressPoint === "function") {
+      const press = dialogBackdropPressPoint(event);
+      if (press) {
+        const downHit = document.elementFromPoint(press.x, press.y);
+        const downStation = downHit instanceof Element ? downHit.closest(stationSelector) : null;
+        if (downStation !== station) return false;
+      }
+    }
     if (closedStationAttr && station.closest(closedStationAttr)) {
       return true;
     }
@@ -1182,21 +1192,33 @@
       }
 
       if (target.matches && target.matches("[data-circle-dialog]")) {
-        const ritual = target.closest("#circle-form");
-        if (ritual) {
-          cancelCircleRitual(ritual, false);
-          forwardMeridianBackdropClick(event, "[data-circles-create]");
-          focusComposerMessage();
+        const wasBackdrop =
+          typeof isDialogBackdropClick === "function"
+            ? isDialogBackdropClick(event, target)
+            : true;
+        if (wasBackdrop) {
+          const ritual = target.closest("#circle-form");
+          if (ritual) {
+            cancelCircleRitual(ritual, false);
+            forwardMeridianBackdropClick(event, "[data-circles-create]");
+            focusComposerMessage();
+          }
         }
         return;
       }
 
       if (target.matches && target.matches("[data-circle-rename-dialog]")) {
-        const row = target.closest("[data-circle-row]");
-        if (row) {
-          cancelCircleRename(row, false);
-          forwardMeridianBackdropClick(event, null);
-          focusComposerMessage();
+        const wasBackdrop =
+          typeof isDialogBackdropClick === "function"
+            ? isDialogBackdropClick(event, target)
+            : true;
+        if (wasBackdrop) {
+          const row = target.closest("[data-circle-row]");
+          if (row) {
+            cancelCircleRename(row, false);
+            forwardMeridianBackdropClick(event, null);
+            focusComposerMessage();
+          }
         }
         return;
       }

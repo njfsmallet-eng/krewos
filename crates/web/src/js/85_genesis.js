@@ -346,8 +346,11 @@
       const reshaping = target.closest("[data-agent-edit-dialog]");
       if (reshaping) {
         // A click on the backdrop lands on the dialog itself.
-        if (target === reshaping || target.closest("[data-agent-edit-close]")) {
-          const wasBackdrop = target === reshaping;
+        const wasBackdrop =
+          typeof isDialogBackdropClick === "function"
+            ? isDialogBackdropClick(event, reshaping)
+            : target === reshaping;
+        if (wasBackdrop || target.closest("[data-agent-edit-close]")) {
           reshaping.close();
           if (wasBackdrop && typeof forwardMeridianBackdropClick === "function") {
             forwardMeridianBackdropClick(event, "");
@@ -376,12 +379,16 @@
       }
       const dialog = target.closest("[data-genesis-dialog]");
       // A click on the backdrop lands on the dialog itself; an empty crew keeps genesis open inline.
+      const wasBackdrop =
+        Boolean(dialog) &&
+        (typeof isDialogBackdropClick === "function"
+          ? isDialogBackdropClick(event, dialog)
+          : target === dialog);
       if (
         dialog &&
         cosmosData("data-crew-empty") !== "true" &&
-        (target === dialog || target.closest("[data-genesis-close]"))
+        (wasBackdrop || target.closest("[data-genesis-close]"))
       ) {
-        const wasBackdrop = target === dialog;
         dialog.close();
         if (wasBackdrop && typeof forwardMeridianBackdropClick === "function") {
           forwardMeridianBackdropClick(event, "[data-circles-create]");

@@ -5,6 +5,7 @@
     // CSS reveals what only the script can do (e.g. reshaping an agent through the API).
     document.documentElement.setAttribute("data-scripted", "");
     wireWindowLifecycle();
+    wireDialogBackdropGuard();
     const root = cosmosRoot();
     if (!root) {
       const userField = $(".login__field input[name=\"username\"]");

@@ -178,3 +178,185 @@
       }
     };
   }
+
+  /* ---- dialog backdrop guard: distinguish intentional outside clicks from boundary drags ---- */
+
+  const DIALOG_BACKDROP_DRAG_PX = 8;
+  let dialogBackdropGuardWired = false;
+  let activeDialogGesture = null;
+  let lastDialogPressEvent = null;
+  let lastDialogReleaseEvent = null;
+  let boundDialogClickEvent = null;
+  let boundDialogClickGesture = null;
+
+  function pointInsideDialogBox(dialog, clientX, clientY) {
+    if (
+      !dialog ||
+      typeof dialog.getBoundingClientRect !== "function" ||
+      typeof clientX !== "number" ||
+      typeof clientY !== "number"
+    ) {
+      return false;
+    }
+    // Lightbox spans the full viewport (`100vw x 100dvh`), so its backdrop sits inside its box
+    // anywhere `event.target === dialog` rather than its image or controls.
+    if (typeof dialog.matches === "function" && dialog.matches("[data-lightbox]")) {
+      return false;
+    }
+    const rect = dialog.getBoundingClientRect();
+    return (
+      Boolean(rect) &&
+      rect.width > 0 &&
+      rect.height > 0 &&
+      clientX >= rect.left &&
+      clientX <= rect.right &&
+      clientY >= rect.top &&
+      clientY <= rect.bottom
+    );
+  }
+
+  function recordDialogPress(event, fromPointer) {
+    if (!event || event === lastDialogPressEvent) return;
+    if (typeof event.button === "number" && event.button !== 0) return;
+    if (
+      !fromPointer &&
+      activeDialogGesture &&
+      activeDialogGesture.fromPointer &&
+      activeDialogGesture.pressed
+    ) {
+      return;
+    }
+    lastDialogPressEvent = event;
+    activeDialogGesture = {
+      fromPointer: Boolean(fromPointer),
+      pressed: true,
+      dragged: false,
+      cancelled: false,
+      downTarget: event.target || null,
+      downX: typeof event.clientX === "number" ? event.clientX : null,
+      downY: typeof event.clientY === "number" ? event.clientY : null,
+      upTarget: null,
+      upX: null,
+      upY: null,
+    };
+  }
+
+  function recordDialogMove(event) {
+    if (!event || !activeDialogGesture || !activeDialogGesture.pressed) return;
+    if (
+      typeof activeDialogGesture.downX === "number" &&
+      typeof activeDialogGesture.downY === "number" &&
+      typeof event.clientX === "number" &&
+      typeof event.clientY === "number" &&
+      Math.hypot(
+        event.clientX - activeDialogGesture.downX,
+        event.clientY - activeDialogGesture.downY,
+      ) > DIALOG_BACKDROP_DRAG_PX
+    ) {
+      activeDialogGesture.dragged = true;
+    }
+  }
+
+  function recordDialogRelease(event, fromPointer) {
+    if (!event || event === lastDialogReleaseEvent || !activeDialogGesture) return;
+    if (!fromPointer && activeDialogGesture.fromPointer) return;
+    lastDialogReleaseEvent = event;
+    activeDialogGesture.pressed = false;
+    activeDialogGesture.upTarget = event.target || null;
+    activeDialogGesture.upX = typeof event.clientX === "number" ? event.clientX : null;
+    activeDialogGesture.upY = typeof event.clientY === "number" ? event.clientY : null;
+    if (
+      typeof activeDialogGesture.downX === "number" &&
+      typeof activeDialogGesture.downY === "number" &&
+      typeof activeDialogGesture.upX === "number" &&
+      typeof activeDialogGesture.upY === "number" &&
+      Math.hypot(
+        activeDialogGesture.upX - activeDialogGesture.downX,
+        activeDialogGesture.upY - activeDialogGesture.downY,
+      ) > DIALOG_BACKDROP_DRAG_PX
+    ) {
+      activeDialogGesture.dragged = true;
+    }
+  }
+
+  function cancelDialogGesture() {
+    if (activeDialogGesture) {
+      activeDialogGesture.pressed = false;
+      activeDialogGesture.cancelled = true;
+    }
+  }
+
+  function wireDialogBackdropGuard() {
+    if (dialogBackdropGuardWired) return;
+    dialogBackdropGuardWired = true;
+    window.addEventListener("pointerdown", (event) => recordDialogPress(event, true), true);
+    window.addEventListener("mousedown", (event) => recordDialogPress(event, false), true);
+    window.addEventListener("pointermove", recordDialogMove, true);
+    window.addEventListener("mousemove", recordDialogMove, true);
+    window.addEventListener("pointerup", (event) => recordDialogRelease(event, true), true);
+    window.addEventListener("mouseup", (event) => recordDialogRelease(event, false), true);
+    window.addEventListener("pointercancel", cancelDialogGesture, true);
+    window.addEventListener("blur", cancelDialogGesture);
+    document.addEventListener("pointerdown", (event) => recordDialogPress(event, true), true);
+    document.addEventListener("mousedown", (event) => recordDialogPress(event, false), true);
+    document.addEventListener("pointermove", recordDialogMove, true);
+    document.addEventListener("mousemove", recordDialogMove, true);
+    document.addEventListener("pointerup", (event) => recordDialogRelease(event, true), true);
+    document.addEventListener("mouseup", (event) => recordDialogRelease(event, false), true);
+    document.addEventListener("pointercancel", cancelDialogGesture, true);
+  }
+
+  function dialogGestureForClick(event) {
+    if (boundDialogClickEvent !== event) {
+      boundDialogClickEvent = event;
+      boundDialogClickGesture = activeDialogGesture;
+      activeDialogGesture = null;
+    }
+    return boundDialogClickGesture;
+  }
+
+  /** Whether a primary pointer button is currently held down during an in-flight drag. */
+  function isDialogPointerDragging() {
+    return Boolean(activeDialogGesture && activeDialogGesture.pressed);
+  }
+
+  /** Return `{ x, y }` where the pointer press began for `click` `event`, or `null` if unavailable. */
+  function dialogBackdropPressPoint(event) {
+    const gesture = dialogGestureForClick(event);
+    if (!gesture || typeof gesture.downX !== "number" || typeof gesture.downY !== "number") {
+      return null;
+    }
+    return { x: gesture.downX, y: gesture.downY };
+  }
+
+  /**
+   * True only when `event` is an intentional click on `dialog`'s backdrop:
+   * - rejects drags that started inside `dialog` and released outside (e.g. text selection),
+   * - rejects reverse drags that started on the backdrop and released inside `dialog`,
+   * - rejects any pointer drag exceeding `DIALOG_BACKDROP_DRAG_PX` (even backdrop-to-backdrop),
+   * - fails closed for real browser clicks (`isTrusted === true`) if the gesture was cancelled or
+   *   unobserved, while keeping bare synthetic untrusted clicks compatible with unit harnesses.
+   */
+  function isDialogBackdropClick(event, dialog) {
+    if (!event || !dialog || event.target !== dialog) return false;
+    const gesture = dialogGestureForClick(event);
+    if (pointInsideDialogBox(dialog, event.clientX, event.clientY)) return false;
+    if (!gesture) return event.isTrusted !== true;
+    if (gesture.cancelled || gesture.dragged) return false;
+    if (gesture.downTarget !== dialog) return false;
+    if (pointInsideDialogBox(dialog, gesture.downX, gesture.downY)) return false;
+    if (gesture.upTarget && gesture.upTarget !== dialog) return false;
+    if (pointInsideDialogBox(dialog, gesture.upX, gesture.upY)) return false;
+    const endX = typeof gesture.upX === "number" ? gesture.upX : event.clientX;
+    const endY = typeof gesture.upY === "number" ? gesture.upY : event.clientY;
+    if (
+      typeof gesture.downX === "number" &&
+      typeof gesture.downY === "number" &&
+      typeof endX === "number" &&
+      typeof endY === "number" &&
+      Math.hypot(endX - gesture.downX, endY - gesture.downY) > DIALOG_BACKDROP_DRAG_PX
+    ) {
+      return false;
+    }
+    return true;
+  }

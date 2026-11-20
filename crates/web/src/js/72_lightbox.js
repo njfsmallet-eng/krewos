@@ -52,7 +52,11 @@
       const target = event.target;
       const dialog = lightboxDialog();
       if (dialog?.open && dialog.contains(target)) {
-        if (target === dialog) dialog.close(); // the backdrop, outside the dialog's content
+        const wasBackdrop =
+          typeof isDialogBackdropClick === "function"
+            ? isDialogBackdropClick(event, dialog)
+            : target === dialog;
+        if (wasBackdrop) dialog.close(); // the backdrop, outside the dialog's content
         else if (target.closest("[data-lightbox-close]")) dialog.close();
         else if (target.closest("[data-lightbox-prev]")) stepLightbox(-1);
         else if (target.closest("[data-lightbox-next]")) stepLightbox(1);

@@ -917,3 +917,67 @@ fn constellation_morph_invalidates_orbit_cache_and_reprojects_synchronously() {
         "62_orrery.js must preserve spring continuity when dt == 0 and guard behind-camera NDC inversion (scratch.z > 1)"
     );
 }
+
+#[test]
+fn dialog_backdrop_guard_covers_all_modals_and_panels() {
+    let core = module("10_core");
+    for symbol in [
+        "function wireDialogBackdropGuard(",
+        "function isDialogBackdropClick(",
+        "function isDialogPointerDragging(",
+        "function dialogBackdropPressPoint(",
+    ] {
+        assert!(
+            core.contains(symbol),
+            "10_core.js must define shared backdrop-click guard helper: {symbol}"
+        );
+    }
+    assert!(
+        module("99_boot").contains("wireDialogBackdropGuard()"),
+        "99_boot.js must initialize wireDialogBackdropGuard() on boot"
+    );
+    for panel_module in [
+        "72_lightbox",
+        "85_genesis",
+        "90_circles",
+        "92_workspace",
+        "93_browser",
+        "94_routines",
+        "95_vault",
+        "96_terminal",
+        "97_permissions",
+        "98_diff",
+    ] {
+        let src = module(panel_module);
+        assert!(
+            src.contains("isDialogBackdropClick("),
+            "{panel_module} must validate backdrop clicks via isDialogBackdropClick()"
+        );
+    }
+}
+
+#[test]
+fn node_dialog_backdrop_guard_harness_executes_production_js() {
+    let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let harness = manifest.join("tests/dialog_backdrop_guard_harness.mjs");
+    let output = match std::process::Command::new("node")
+        .arg(&harness)
+        .current_dir(&manifest)
+        .output()
+    {
+        Ok(output) => output,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!(
+                "SKIP node_dialog_backdrop_guard_harness_executes_production_js: `node` not found ({error})"
+            );
+            return;
+        }
+        Err(error) => panic!("failed to spawn node for dialog backdrop guard harness: {error}"),
+    };
+    assert!(
+        output.status.success(),
+        "dialog backdrop guard harness failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

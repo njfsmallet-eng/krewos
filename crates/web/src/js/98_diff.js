@@ -367,9 +367,12 @@
         armModalRevert(consoleEl, false);
       }
 
-      if (target === dialog || target.closest("[data-diff-close]")) {
+      const wasBackdrop =
+        typeof isDialogBackdropClick === "function"
+          ? isDialogBackdropClick(event, dialog)
+          : target === dialog;
+      if (wasBackdrop || target.closest("[data-diff-close]")) {
         event.preventDefault();
-        const wasBackdrop = target === dialog;
         closeDiffModal(!wasBackdrop);
         if (wasBackdrop) {
           if (typeof forwardMeridianBackdropClick === "function") {

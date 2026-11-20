@@ -985,9 +985,12 @@
       if (!dialog || !dialog.open) return;
       const consoleEl = permissionsConsole();
 
-      if (target === dialog || target.closest("[data-permissions-close]")) {
+      const wasBackdrop =
+        typeof isDialogBackdropClick === "function"
+          ? isDialogBackdropClick(event, dialog)
+          : target === dialog;
+      if (wasBackdrop || target.closest("[data-permissions-close]")) {
         event.preventDefault();
-        const wasBackdrop = target === dialog;
         await runWithDirtyTextGuard(consoleEl, async () => {
           closePermissionsModal(!wasBackdrop);
           if (wasBackdrop) {

@@ -307,9 +307,12 @@
       const dialog = vaultDialog();
       if (!dialog || !dialog.open) return;
 
-      if (target === dialog || target.closest("[data-vault-close]")) {
+      const wasBackdrop =
+        typeof isDialogBackdropClick === "function"
+          ? isDialogBackdropClick(event, dialog)
+          : target === dialog;
+      if (wasBackdrop || target.closest("[data-vault-close]")) {
         event.preventDefault();
-        const wasBackdrop = target === dialog;
         closeVaultModal(!wasBackdrop);
         if (wasBackdrop) {
           forwardMeridianBackdropClick(event, "[data-circles-vault]");

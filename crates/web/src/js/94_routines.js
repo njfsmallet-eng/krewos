@@ -179,9 +179,12 @@
       const dialog = routinesDialog();
       if (!dialog || !dialog.open) return;
 
-      if (target === dialog || target.closest("[data-routines-close]")) {
+      const wasBackdrop =
+        typeof isDialogBackdropClick === "function"
+          ? isDialogBackdropClick(event, dialog)
+          : target === dialog;
+      if (wasBackdrop || target.closest("[data-routines-close]")) {
         event.preventDefault();
-        const wasBackdrop = target === dialog;
         closeRoutinesModal(!wasBackdrop);
         if (wasBackdrop) {
           forwardMeridianBackdropClick(event, "[data-circles-routines]");
