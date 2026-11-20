@@ -2097,6 +2097,178 @@ assert.equal(dialogs["[data-terminal-dialog]"].open, true);
 }
 
 #[test]
+fn meridian_renders_dynamic_ctrl_j_obsidian_keycap_and_persists_last_panel_across_reloads() {
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    let bootstrap = sample_bootstrap(CosmosView::Intimate("helios".into()));
+    let html = cosmos_html(&bootstrap);
+
+    for tool in [
+        "browser",
+        "workspace",
+        "permissions",
+        "routines",
+        "terminal",
+        "vault",
+    ] {
+        assert!(
+            html.contains(&format!("data-meridian-tool=\"{tool}\"")),
+            "Meridian must tag the {tool} station with data-meridian-tool=\"{tool}\""
+        );
+    }
+    assert_eq!(
+        html.matches("class=\"meridian__shortcut\"").count(),
+        6,
+        "all 6 Meridian tool stations must render the obsidian <kbd class=\"meridian__shortcut\"> slot"
+    );
+    assert!(
+        html.contains("data-meridian-shortcut-os=\"default\"")
+            && html.contains("<span class=\"meridian__shortcut-default\">Ctrl+J</span>")
+            && html.contains("<span class=\"meridian__shortcut-mac\">⌘J</span>")
+            && html.contains("data-tool-shortcut-target")
+            && html.contains("aria-keyshortcuts=\"Control+J Meta+J\""),
+        "SSR Meridian must render server-owned Ctrl+J and ⌘J keycap variants and mark the default target (Terminal) with data-tool-shortcut-target"
+    );
+
+    let circles_css = APP_CSS_PARTS
+        .iter()
+        .find(|(name, _)| *name == "70_circles.css")
+        .map(|(_, src)| *src)
+        .expect("70_circles.css");
+    let keycap_rule = circles_css
+        .split(".meridian__shortcut {")
+        .nth(1)
+        .and_then(|tail| tail.split('}').next())
+        .expect(".meridian__shortcut rule");
+    assert!(
+        keycap_rule.contains("display: none;")
+            && keycap_rule.contains("margin-left: auto;")
+            && keycap_rule.contains("background: var(--bg-recessed);")
+            && keycap_rule.contains("font-family: var(--font-mono);")
+            && keycap_rule.contains("opacity: 0.42;")
+            && !circles_css.contains("width: fit-content;")
+            && circles_css.contains(":root[data-scripted]")
+            && circles_css.contains("[data-tool-shortcut-target]")
+            && circles_css.contains(".meridian__station[data-tool-open] .meridian__shortcut")
+            && circles_css.contains("opacity: 0.78;")
+            && circles_css.contains("@media (hover: none), (max-width: 720px)"),
+        "70_circles.css must standardize all Meridian station widths to 100% (no fit-content) and right-align .meridian__shortcut via margin-left: auto as a recessed obsidian micro-keycap: {keycap_rule}"
+    );
+
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = r##"
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import vm from "node:vm";
+
+const circlesSrc = fs.readFileSync(path.join(process.cwd(), "src/js/90_circles.js"), "utf8");
+
+function makeStation(tool) {
+  const attrs = new Map([["data-meridian-tool", tool]]);
+  if (tool === "terminal") attrs.set("data-tool-shortcut-target", "");
+  return {
+    tool,
+    attrs,
+    getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+    setAttribute(k, v) { attrs.set(k, String(v)); },
+    removeAttribute(k) { attrs.delete(k); },
+    hasAttribute(k) { return attrs.has(k); },
+  };
+}
+
+function runSession(platform, storageBacking) {
+  const stations = ["browser", "workspace", "permissions", "routines", "terminal", "vault"].map(makeStation);
+  const toolsAttrs = new Map([["data-meridian-shortcut-os", "default"]]);
+  const toolsGroup = {
+    getAttribute(k) { return toolsAttrs.has(k) ? toolsAttrs.get(k) : null; },
+    setAttribute(k, v) { toolsAttrs.set(k, String(v)); },
+  };
+  const storage = {
+    getItem(k) { return storageBacking.has(k) ? storageBacking.get(k) : null; },
+    setItem(k, v) { storageBacking.set(k, String(v)); },
+  };
+  const sandbox = {
+    console,
+    Map,
+    Set,
+    WeakSet,
+    Element: Object,
+    sessionStorage: storage,
+    navigator: { platform },
+    onEvent: () => {},
+    cosmosData: () => "false",
+    $: (sel) => (sel === "[data-circles-tools]" ? toolsGroup : null),
+    $$: (sel) => (sel === "[data-meridian-tool]" ? stations : []),
+    document: {
+      addEventListener() {},
+      getElementById() { return null; },
+    },
+    window: {
+      location: { origin: "https://krewos.localhost" },
+      addEventListener() {},
+    },
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(
+    `(() => {\n${circlesSrc}\nglobalThis.__test = { wireCircles, rememberMeridianToolPanel, syncMeridianShortcutCue };\n})();`,
+    sandbox,
+  );
+  sandbox.__test.wireCircles();
+  return { stations, toolsGroup, test: sandbox.__test };
+}
+
+const backing = new Map();
+
+// 1. Fresh Win32 session defaults to Terminal with "default" OS (Ctrl+J).
+const win = runSession("Win32", backing);
+const winTerm = win.stations.find((s) => s.tool === "terminal");
+const winWs = win.stations.find((s) => s.tool === "workspace");
+assert.equal(win.toolsGroup.getAttribute("data-meridian-shortcut-os"), "default");
+assert.equal(winTerm.hasAttribute("data-tool-shortcut-target"), true);
+assert.equal(winTerm.getAttribute("title"), "Toggle Terminal / Chat (Ctrl+J)");
+assert.equal(winTerm.getAttribute("aria-keyshortcuts"), "Control+J Meta+J");
+assert.equal(winWs.hasAttribute("data-tool-shortcut-target"), false);
+
+// 2. Switching to Explorer moves the cue and persists "workspace" in sessionStorage.
+win.test.rememberMeridianToolPanel("workspace");
+assert.equal(winTerm.hasAttribute("data-tool-shortcut-target"), false);
+assert.equal(winTerm.hasAttribute("aria-keyshortcuts"), false);
+assert.equal(winWs.hasAttribute("data-tool-shortcut-target"), true);
+assert.equal(winWs.getAttribute("title"), "Toggle Explorer / Chat (Ctrl+J)");
+assert.equal(backing.get("krewos.lastToolPanel"), "workspace");
+
+// 3. Reload on macOS restores "workspace" from sessionStorage and switches keycap OS to "mac" (⌘J).
+const mac = runSession("MacIntel", backing);
+const macWs = mac.stations.find((s) => s.tool === "workspace");
+const macTerm = mac.stations.find((s) => s.tool === "terminal");
+assert.equal(mac.toolsGroup.getAttribute("data-meridian-shortcut-os"), "mac");
+assert.equal(macWs.hasAttribute("data-tool-shortcut-target"), true);
+assert.equal(macWs.getAttribute("title"), "Toggle Explorer / Chat (⌘J)");
+assert.equal(macTerm.hasAttribute("data-tool-shortcut-target"), false);
+"##;
+
+    let output = match Command::new("node")
+        .arg("--input-type=module")
+        .arg("-e")
+        .arg(script)
+        .current_dir(&manifest)
+        .output()
+    {
+        Ok(out) => out,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+        Err(err) => panic!("failed to run node: {err}"),
+    };
+    assert!(
+        output.status.success(),
+        "Meridian Ctrl+J shortcut cue harness failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
 fn events_source_reconnects_after_permanent_close_and_resyncs_terminal() {
     use std::path::PathBuf;
     use std::process::Command;

@@ -360,8 +360,20 @@ fn circle_labels_dissolve_softly_when_truncated_even_when_active_or_hovered() {
 fn circle_rows_normalize_width_across_the_meridian_column_so_edit_icons_align_vertically() {
     let station = css_rule("\n.meridian__station {");
     assert!(
-        station.contains("width: fit-content;"),
-        "non-circle stations (Cosmos, Create, Sign out) stay fitted to their label: {station}"
+        station.contains("width: 100%;") && !station.contains("width: fit-content;"),
+        "every Meridian station (Cosmos, circles, Create, tools, Sign out) must standardize to 100% column width: {station}"
+    );
+    let create_trigger = css_rule("\n.circles__create-trigger {");
+    assert!(
+        !create_trigger.contains("width: fit-content;"),
+        "Create station must inherit the standardized 100% Meridian width: {create_trigger}"
+    );
+    let tool_reset = css_rule(
+        "\n.circles__workspace,\n.circles__terminal,\n.circles__browser,\n.circles__routines,\n.circles__vault,\n.circles__permissions,\n.circles__logout-button {",
+    );
+    assert!(
+        tool_reset.contains("width: 100%;") && !tool_reset.contains("width: fit-content;"),
+        "tools and Sign out stations must standardize to 100% Meridian width: {tool_reset}"
     );
     let row = css_rule("\n.circles__row {");
     assert!(

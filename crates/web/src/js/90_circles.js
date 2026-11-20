@@ -220,19 +220,87 @@
     if (details) details.open = false;
   }
 
+  const MERIDIAN_TOOL_STORAGE_KEY = "krewos.lastToolPanel";
+  const MERIDIAN_TOOL_LABELS = {
+    browser: "Browser",
+    workspace: "Explorer",
+    permissions: "Permissions",
+    routines: "Routines",
+    terminal: "Terminal",
+    vault: "Vault",
+  };
+
+  function isMeridianToolPanel(panel) {
+    return typeof panel === "string" && Object.prototype.hasOwnProperty.call(MERIDIAN_TOOL_LABELS, panel);
+  }
+
+  function isMacPlatform() {
+    try {
+      const platform =
+        (typeof navigator !== "undefined" &&
+          ((navigator.userAgentData && navigator.userAgentData.platform) ||
+            navigator.platform ||
+            navigator.userAgent)) ||
+        "";
+      return /mac/i.test(String(platform));
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function loadRememberedMeridianToolPanel() {
+    try {
+      if (typeof sessionStorage !== "undefined") {
+        const saved = sessionStorage.getItem(MERIDIAN_TOOL_STORAGE_KEY);
+        if (isMeridianToolPanel(saved)) return saved;
+      }
+    } catch (_) {
+      // Private browsing / restricted storage: stay in memory.
+    }
+    return "terminal";
+  }
+
   let lastMeridianToolPanel = "terminal";
 
-  function rememberMeridianToolPanel(panel) {
-    if (
-      panel === "browser" ||
-      panel === "workspace" ||
-      panel === "permissions" ||
-      panel === "routines" ||
-      panel === "terminal" ||
-      panel === "vault"
-    ) {
-      lastMeridianToolPanel = panel;
+  function syncMeridianShortcutCue() {
+    const openPanel = activeToolPanelName();
+    const targetPanel = isMeridianToolPanel(openPanel)
+      ? openPanel
+      : isMeridianToolPanel(lastMeridianToolPanel)
+        ? lastMeridianToolPanel
+        : "terminal";
+    const isMac = isMacPlatform();
+    const keyLabel = isMac ? "⌘J" : "Ctrl+J";
+    const toolsGroup = $("[data-circles-tools]");
+    if (toolsGroup) {
+      toolsGroup.setAttribute("data-meridian-shortcut-os", isMac ? "mac" : "default");
     }
+    for (const station of $$("[data-meridian-tool]")) {
+      const tool = station.getAttribute("data-meridian-tool") || "";
+      if (tool === targetPanel) {
+        station.setAttribute("data-tool-shortcut-target", "");
+        station.setAttribute("aria-keyshortcuts", "Control+J Meta+J");
+        const toolName = MERIDIAN_TOOL_LABELS[tool] || "Panel";
+        station.setAttribute("title", `Toggle ${toolName} / Chat (${keyLabel})`);
+      } else {
+        station.removeAttribute("data-tool-shortcut-target");
+        station.removeAttribute("aria-keyshortcuts");
+        station.removeAttribute("title");
+      }
+    }
+  }
+
+  function rememberMeridianToolPanel(panel) {
+    if (!isMeridianToolPanel(panel)) return;
+    lastMeridianToolPanel = panel;
+    try {
+      if (typeof sessionStorage !== "undefined") {
+        sessionStorage.setItem(MERIDIAN_TOOL_STORAGE_KEY, panel);
+      }
+    } catch (_) {
+      // Ignore restricted sessionStorage errors.
+    }
+    syncMeridianShortcutCue();
   }
 
   function activeToolPanelName() {
@@ -806,6 +874,7 @@
 
     const permissionsStation = $("[data-circles-permissions]");
     setMeridianToolStation(permissionsStation, "", "");
+    syncMeridianShortcutCue();
   }
 
   onEvent("presence.changed", (event) => {
@@ -902,6 +971,8 @@
   }
 
   function wireCircles() {
+    lastMeridianToolPanel = loadRememberedMeridianToolPanel();
+    syncMeridianShortcutCue();
     wireCircleOrder();
     document.addEventListener("pointermove", syncMeridianBackdropHover);
     document.addEventListener("pointerleave", clearMeridianBackdropHover);

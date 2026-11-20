@@ -48,6 +48,7 @@
 .circles__bar {
   flex: 0 0 auto;
   display: flex;
+  width: 100%;
   min-width: 0;
   margin-bottom: 0;
 }
@@ -59,7 +60,7 @@
   display: flex;
   align-items: center;
   gap: 0.75rem;
-  width: fit-content;
+  width: 100%;
   max-width: 100%;
   min-width: 0;
   padding: 0.35rem var(--station-pad-end) 0.35rem calc(var(--meridian-x) - var(--glyph-size) / 2);
@@ -586,7 +587,6 @@
 }
 
 .circles__create-trigger {
-  width: fit-content;
   cursor: pointer;
   list-style: none;
 }
@@ -1278,7 +1278,7 @@
 .circles__vault,
 .circles__permissions,
 .circles__logout-button {
-  width: fit-content;
+  width: 100%;
   border: 0;
   background: none;
   cursor: pointer;
@@ -1397,6 +1397,80 @@
 .circles__routines[data-tool-state="busy"] .meridian__glyph--routines .orbit__path {
   opacity: 1;
   animation: mc-orbit-flow 4s linear infinite;
+}
+
+/* Recessed obsidian micro-keycap signaling the active or remembered Ctrl+J / ⌘J target. */
+.meridian__shortcut {
+  display: none;
+  flex: 0 0 auto;
+  margin-left: auto;
+  padding: 0.08rem 0.34rem;
+  border: 1px solid rgb(255 255 255 / 0.1);
+  border-radius: 5px;
+  background: var(--bg-recessed);
+  color: var(--ink-dim);
+  font-family: var(--font-mono);
+  font-size: 0.66rem;
+  font-weight: 500;
+  line-height: 1.25;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+  opacity: 0.42;
+  pointer-events: none;
+  transition:
+    opacity 180ms var(--ease-out),
+    color 180ms var(--ease-out),
+    border-color 180ms var(--ease-out);
+}
+
+.meridian__shortcut-mac {
+  display: none;
+}
+
+.circles__tools[data-meridian-shortcut-os="mac"] .meridian__shortcut-default {
+  display: none;
+}
+
+.circles__tools[data-meridian-shortcut-os="mac"] .meridian__shortcut-mac {
+  display: inline;
+}
+
+:root[data-scripted]
+  .cosmos[data-crew-empty="false"]
+  .circles__tools
+  .meridian__station:is([data-tool-open], [data-tool-shortcut-target])
+  .meridian__shortcut {
+  display: inline-flex;
+  align-items: center;
+}
+
+.circles__tools:has(.meridian__station[data-tool-open])
+  .meridian__station:not([data-tool-open])
+  .meridian__shortcut {
+  display: none;
+}
+
+.circles__tools
+  .meridian__station[data-tool-shortcut-target]:is(:hover, :focus-visible, [data-meridian-hover])
+  .meridian__shortcut {
+  opacity: 0.72;
+  border-color: rgb(255 255 255 / 0.16);
+}
+
+.circles__tools .meridian__station[data-tool-open] .meridian__shortcut {
+  opacity: 0.78;
+  color: var(--ink);
+  border-color: rgb(255 255 255 / 0.16);
+}
+
+@media (hover: none), (max-width: 720px) {
+  :root[data-scripted]
+    .cosmos[data-crew-empty="false"]
+    .circles__tools
+    .meridian__station:is([data-tool-open], [data-tool-shortcut-target])
+    .meridian__shortcut {
+    display: none;
+  }
 }
 
 @keyframes mc-tool-bead-pulse {

@@ -771,70 +771,109 @@ pub fn circles_nav(bootstrap: &ShellBootstrap) -> impl IntoView + use<> {
                     </form>
                 </div>
             </details>
-            <div class="circles__tools" data-circles-tools role="group" aria-label="Tools">
+            <div
+                class="circles__tools"
+                data-circles-tools
+                data-meridian-shortcut-os="default"
+                role="group"
+                aria-label="Tools"
+            >
                 <button
                     type="button"
                     class="circles__browser meridian__station"
                     data-circles-browser
+                    data-meridian-tool="browser"
                     aria-haspopup="dialog"
                     data-tool-state=browser_hue.map(|_| "busy")
                     style=browser_hue.map(|h| format!("--sigil-hue:{h};"))
                 >
                     <span class="meridian__glyph-slot" inner_html=BROWSER_GLYPH></span>
                     {inscription("Browser".to_string())}
+                    <kbd class="meridian__shortcut">
+                        <span class="meridian__shortcut-default">"Ctrl+J"</span>
+                        <span class="meridian__shortcut-mac">"⌘J"</span>
+                    </kbd>
                 </button>
                 <button
                     type="button"
                     class="circles__workspace meridian__station"
                     data-circles-workspace
+                    data-meridian-tool="workspace"
                     aria-haspopup="dialog"
                     data-tool-state=workspace_hue.map(|_| "busy")
                     style=workspace_hue.map(|h| format!("--sigil-hue:{h};"))
                 >
                     <span class="meridian__glyph-slot" inner_html=WORKSPACE_GLYPH></span>
                     {inscription("Explorer".to_string())}
+                    <kbd class="meridian__shortcut">
+                        <span class="meridian__shortcut-default">"Ctrl+J"</span>
+                        <span class="meridian__shortcut-mac">"⌘J"</span>
+                    </kbd>
                 </button>
                 <button
                     type="button"
                     class="circles__permissions meridian__station"
                     data-circles-permissions
+                    data-meridian-tool="permissions"
                     aria-haspopup="dialog"
                 >
                     <span class="meridian__glyph-slot" inner_html=PERMISSIONS_GLYPH></span>
                     {inscription("Permissions".to_string())}
+                    <kbd class="meridian__shortcut">
+                        <span class="meridian__shortcut-default">"Ctrl+J"</span>
+                        <span class="meridian__shortcut-mac">"⌘J"</span>
+                    </kbd>
                 </button>
                 <button
                     type="button"
                     class="circles__routines meridian__station"
                     data-circles-routines
+                    data-meridian-tool="routines"
                     aria-haspopup="dialog"
                     data-tool-state=routines_state
                     style=routines_hue.map(|h| format!("--sigil-hue:{h};"))
                 >
                     <span class="meridian__glyph-slot" inner_html=ROUTINES_GLYPH></span>
                     {inscription("Routines".to_string())}
+                    <kbd class="meridian__shortcut">
+                        <span class="meridian__shortcut-default">"Ctrl+J"</span>
+                        <span class="meridian__shortcut-mac">"⌘J"</span>
+                    </kbd>
                 </button>
                 <button
                     type="button"
                     class="circles__terminal meridian__station"
                     data-circles-terminal
+                    data-meridian-tool="terminal"
+                    data-tool-shortcut-target=""
+                    aria-keyshortcuts="Control+J Meta+J"
+                    title="Toggle Terminal / Chat (Ctrl+J)"
                     aria-haspopup="dialog"
                     data-tool-state=terminal_hue.map(|_| "busy")
                     style=terminal_hue.map(|h| format!("--sigil-hue:{h};"))
                 >
                     <span class="meridian__glyph-slot" inner_html=TERMINAL_GLYPH></span>
                     {inscription("Terminal".to_string())}
+                    <kbd class="meridian__shortcut">
+                        <span class="meridian__shortcut-default">"Ctrl+J"</span>
+                        <span class="meridian__shortcut-mac">"⌘J"</span>
+                    </kbd>
                 </button>
                 <button
                     type="button"
                     class="circles__vault meridian__station"
                     data-circles-vault
+                    data-meridian-tool="vault"
                     aria-haspopup="dialog"
                     data-tool-state=vault_state
                     style=vault_hue.map(|h| format!("--sigil-hue:{h};"))
                 >
                     <span class="meridian__glyph-slot" inner_html=VAULT_GLYPH></span>
                     {inscription("Vault".to_string())}
+                    <kbd class="meridian__shortcut">
+                        <span class="meridian__shortcut-default">"Ctrl+J"</span>
+                        <span class="meridian__shortcut-mac">"⌘J"</span>
+                    </kbd>
                 </button>
             </div>
             <form action="/logout" method="post" class="circles__logout">
