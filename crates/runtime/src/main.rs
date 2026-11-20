@@ -16,14 +16,17 @@ struct Args {
 
 fn main() {
     let mut raw_args = std::env::args().skip(1);
-    if let Some(first) = raw_args.next()
-        && first == "--brew-proxy"
-    {
-        let mut forwarded: Vec<String> = raw_args.collect();
-        if forwarded.first().map(String::as_str) == Some("--") {
-            forwarded.remove(0);
+    if let Some(first) = raw_args.next() {
+        if first == "--brew-proxy" {
+            let mut forwarded: Vec<String> = raw_args.collect();
+            if forwarded.first().map(String::as_str) == Some("--") {
+                forwarded.remove(0);
+            }
+            std::process::exit(krewos_runtime::shell_exec::run_brew_proxy_client(forwarded));
         }
-        std::process::exit(krewos_runtime::shell_exec::run_brew_proxy_client(forwarded));
+        if first == "--browser-stream" {
+            std::process::exit(krewos_runtime::browser_stream::run_browser_stream_daemon());
+        }
     }
 
     let rt = match tokio::runtime::Builder::new_multi_thread()

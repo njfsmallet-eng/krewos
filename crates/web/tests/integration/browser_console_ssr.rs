@@ -202,20 +202,18 @@ fn browser_transitions_keep_panel_opaque_preserve_live_iframe_and_bridge_clipboa
     let dockerfile = include_str!("../../../../Dockerfile");
     assert!(
         dockerfile.contains("gcr.io/distroless/cc-debian13")
-            && dockerfile.contains("import RFB from \"./core/rfb.js\"")
-            && !dockerfile.contains("vnc.html?autoconnect=true")
-            && dockerfile.contains("rfb.qualityLevel = 9;")
-            && dockerfile.contains("rfb.compressionLevel = 1;")
-            && dockerfile.contains("rfb.clipboardPasteFrom(")
-            && dockerfile.contains("krewos:browser-clipboard")
-            && dockerfile.contains("krewos:host-clipboard")
-            && !dockerfile.contains("readText")
+            && dockerfile.contains("xserver-xorg-core")
+            && dockerfile.contains("xserver-xorg-video-dummy")
+            && !dockerfile.contains("libkrewos_x264.so")
+            && !dockerfile.contains("libx264-dev")
+            && !dockerfile.contains("tigervnc-standalone-server")
+            && !dockerfile.contains("novnc")
             && dockerfile.contains("GTK_THEME=Adwaita:dark")
             && dockerfile.contains("fonts-noto-core")
             && dockerfile.contains("fonts-dejavu-core")
             && dockerfile.contains("/etc/fonts/local.conf")
             && dockerfile.contains("sed -i 's/\\r$//'"),
-        "Distroless Dockerfile must configure max RFB quality, fontconfig antialiasing, dark GTK theme, and CRLF stripping"
+        "Distroless Dockerfile must replace TigerVNC/noVNC with rootless Xorg dummy (pure-Rust lossless, no libx264) while keeping fontconfig antialiasing, dark GTK theme, and CRLF stripping"
     );
 
     let agent_pool = include_str!("../../../../deploy/browser/krewosAgentPool.js");
@@ -226,6 +224,7 @@ fn browser_transitions_keep_panel_opaque_preserve_live_iframe_and_bridge_clipboa
             && agent_pool.contains("/usr/lib/x86_64-linux-gnu/libX11.so.6")
             && agent_pool.contains("/usr/lib/aarch64-linux-gnu/libX11.so.6")
             && !agent_pool.contains("\"--window-size=1920,1080\"")
+            && agent_pool.contains("--disable-gpu-rasterization")
             && agent_pool.contains("--font-render-hinting=medium")
             && agent_pool.contains("--remote-debugging-pipe")
             && !agent_pool.contains("--remote-debugging-port")
@@ -242,7 +241,7 @@ fn browser_transitions_keep_panel_opaque_preserve_live_iframe_and_bridge_clipboa
             && agent_pool.contains("dismissStartupThemeInfobar")
             && agent_pool.contains("mode: 0o2770")
             && agent_pool.contains("fs.chmodSync(downloadDir, 0o2770)"),
-        "krewosAgentPool.js must use --remote-debugging-pipe (no TCP CDP port), multiarch X11 FFI, dynamic X11 window sizing, dark mode flags, obsidian Chromium theme extension (--load-extension) with startup theme-infobar dismissal, --bg-canvas root bg (0x06070a), disabled Chromium CSD window buttons (custom_chrome_frame = false), and 0o2770 group-shared downloadDir permissions"
+        "krewosAgentPool.js must use --remote-debugging-pipe (no TCP CDP port), --disable-gpu-rasterization, multiarch X11 FFI, dynamic X11 window sizing, dark mode flags, obsidian Chromium theme extension (--load-extension) with startup theme-infobar dismissal, --bg-canvas root bg (0x06070a), disabled Chromium CSD window buttons (custom_chrome_frame = false), and 0o2770 group-shared downloadDir permissions"
     );
 
     let spawn_body = agent_pool
@@ -287,25 +286,32 @@ fn browser_transitions_keep_panel_opaque_preserve_live_iframe_and_bridge_clipboa
     );
 
     let supervisor = include_str!("../../../runtime/src/container_supervisor.rs");
+    let viewer_html = include_str!("../../../runtime/src/browser_stream/client_html.rs");
     assert!(
-        supervisor.contains("-FrameRate")
-            && supervisor.contains("-rfbunixpath")
-            && supervisor.contains("-rfbport")
-            && supervisor.contains("NOVNC_INDEX_HTML")
+        supervisor.contains("/usr/lib/xorg/Xorg")
+            && supervisor.contains("--browser-stream")
+            && supervisor.contains("XORG_DUMMY_CONF")
+            && supervisor.contains("BROWSER_STREAM_INDEX_HTML")
             && supervisor.contains("GTK_SETTINGS_INI")
             && supervisor.contains("gtk-decoration-layout=:")
             && supervisor.contains("custom_chrome_frame")
-            && supervisor.contains("krewos:toggle-panel"),
-        "container_supervisor.rs must run Xtigervnc at 60 fps over a Unix domain socket with TCP port disabled (-rfbport -1), suppress Chromium/GTK window buttons, and forward Ctrl+J / Ctrl+` toggle shortcuts from noVNC"
+            && viewer_html.contains("createImageBitmap")
+            && viewer_html.contains("FRAME_OP_COPY_RECT")
+            && !viewer_html.contains("VideoDecoder")
+            && viewer_html.contains("/browser/stream")
+            && viewer_html.contains("krewos:browser-clipboard")
+            && viewer_html.contains("krewos:host-clipboard")
+            && !viewer_html.contains("readText")
+            && viewer_html.contains("krewos:toggle-panel")
+            && viewer_html.contains("#06070a"),
+        "container_supervisor.rs must supervise rootless Xorg dummy + krewos --browser-stream, suppress Chromium/GTK window buttons, and serve the 100% lossless Obsidian viewer with CopyRect, clipboard sync, and Ctrl+J / Ctrl+` forwarding"
     );
 
     let dockerfile = include_str!("../../../../Dockerfile");
     assert!(
-        dockerfile.contains("krewos:toggle-panel")
-            && dockerfile
-                .contains("COPY deploy/browser/obsidian-theme /opt/playwright-mcp/obsidian-theme")
-            && dockerfile.contains("#06070a"),
-        "Dockerfile must bundle the Chromium obsidian theme into /opt/playwright-mcp/obsidian-theme and keep /usr/share/novnc/index.html synced with --bg-canvas (#06070a) and krewos:toggle-panel forwarding"
+        dockerfile
+            .contains("COPY deploy/browser/obsidian-theme /opt/playwright-mcp/obsidian-theme"),
+        "Dockerfile must bundle the Chromium obsidian theme"
     );
 
     let browser_js = SHELL_JS_MODULES

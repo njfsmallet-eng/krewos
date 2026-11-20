@@ -564,8 +564,8 @@ async fn ca_crt_is_public_while_browser_routes_require_session_authentication() 
         .expect("response");
     assert_eq!(ca_unauth.status(), StatusCode::NOT_FOUND);
 
-    // 2. Unauthenticated GET /browser/ and /browser/websockify redirect to /login (303 See Other)
-    for path in ["/browser", "/browser/", "/browser/websockify"] {
+    // 2. Unauthenticated GET /browser/ and /browser/stream redirect to /login (303 See Other)
+    for path in ["/browser", "/browser/", "/browser/stream"] {
         let unauth = router
             .clone()
             .oneshot(
@@ -586,7 +586,7 @@ async fn ca_crt_is_public_while_browser_routes_require_session_authentication() 
         );
     }
 
-    // 3. Authenticated GET /browser redirects to /browser/, and GET /browser/ serves NOVNC_INDEX_HTML
+    // 3. Authenticated GET /browser redirects to /browser/, and GET /browser/ serves BROWSER_STREAM_INDEX_HTML
     let br_redirect = router
         .clone()
         .oneshot(
@@ -615,5 +615,5 @@ async fn ca_crt_is_public_while_browser_routes_require_session_authentication() 
         .await
         .expect("body");
     let body_text = String::from_utf8(body_bytes.to_vec()).expect("utf8");
-    assert!(body_text.contains("import RFB from \"./core/rfb.js\""));
+    assert!(body_text.contains("createImageBitmap") && body_text.contains("/browser/stream"));
 }

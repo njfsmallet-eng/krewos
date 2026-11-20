@@ -458,6 +458,7 @@ async function spawnAgentEntry(agentId, profileDir, cwd, config, clientInfo, pwD
     "--force-dark-mode",
     "--enable-features=WebUIDarkMode,WebContentsForceDark",
     "--blink-settings=forceDarkModeEnabled=true",
+    "--disable-gpu-rasterization",
     "--font-render-hinting=medium",
     "--disable-background-timer-throttling",
     "--disable-backgrounding-occluded-windows",
@@ -476,6 +477,10 @@ async function spawnAgentEntry(agentId, profileDir, cwd, config, clientInfo, pwD
     "--window-position=0,0",
     `--window-size=${displayW},${displayH}`,
   ];
+  const rawScale = Number.parseFloat(process.env.KREWOS_BROWSER_SCALE_FACTOR || "");
+  if (Number.isFinite(rawScale) && rawScale > 1.0 && rawScale <= 2.0) {
+    chromiumArgs.push(`--force-device-scale-factor=${rawScale.toFixed(2)}`);
+  }
   if (fs.existsSync(path.join(THEME_EXTENSION_DIR, "manifest.json"))) {
     chromiumArgs.push(`--load-extension=${THEME_EXTENSION_DIR}`);
   }

@@ -65,6 +65,7 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.31", default-features = false, features = ["fs", "ioctl", "process", "signal", "term", "user"] }
+x11rb = { version = "0.13", default-features = false, features = ["shm", "damage", "randr", "xtest", "xfixes"] }
 
 [dev-dependencies]
 krewos-runtime = { path = ".", features = ["test-seams"] }

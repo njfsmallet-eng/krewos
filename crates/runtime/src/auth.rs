@@ -600,7 +600,7 @@ mod tests {
     async fn websocket_upgrade_requires_exact_same_origin_even_on_get() {
         let (_dir, auth, token) = test_auth();
         let app = secure_router(
-            Router::new().route("/browser/websockify", get(|| async { StatusCode::OK })),
+            Router::new().route("/browser/stream", get(|| async { StatusCode::OK })),
             auth,
         );
 
@@ -610,7 +610,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("GET")
-                    .uri("/browser/websockify")
+                    .uri("/browser/stream")
                     .header("host", "krewos.localhost:8443")
                     .header("upgrade", "websocket")
                     .header("cookie", format!("krewos_session={token}"))
@@ -627,7 +627,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("GET")
-                    .uri("/browser/websockify")
+                    .uri("/browser/stream")
                     .header("host", "krewos.localhost:8443")
                     .header("upgrade", "websocket")
                     .header("origin", "http://krewos.localhost:3000")
@@ -644,7 +644,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("GET")
-                    .uri("/browser/websockify")
+                    .uri("/browser/stream")
                     .header("host", "krewos.localhost:8443")
                     .header("upgrade", "websocket")
                     .header("origin", "https://krewos.localhost:8443")

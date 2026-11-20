@@ -1,9 +1,9 @@
 # syntax=docker/dockerfile:1.7
 #
 # KrewOS single-container Distroless/Hardened runtime image (`gcr.io/distroless/cc-debian13`):
-# - `krewos` Rust binary (Axum + SSR Leptos + 3D Orrery + RFC 6455 VNC WebSocket bridge + supervisor)
+# - `krewos` Rust binary (Axum + SSR Leptos + 3D Orrery + RFC 6455 browser stream WebSocket bridge + supervisor)
 # - Unprivileged `nginx` (10004:10004) terminating TLS on :8443 (and HTTP :8080 -> HTTPS + /ca.crt)
-# - Unprivileged `browser` (10002:10002) running Xtigervnc (:99, Unix socket), Openbox, and @playwright/mcp (:8931)
+# - Unprivileged `browser` (10002:10002) running rootless Xorg (dummy :99), `krewos --browser-stream` (100% lossless CopyRect + dirty-rect PNG), Openbox, and @playwright/mcp (:8931)
 # - Per-agent `shell_exec` sandboxes (20001+), MCP stdio sandbox (10001), and Linuxbrew (10003)
 # Hardening flags live in compose.yaml.
 
@@ -150,9 +150,9 @@ COPY --from=bun /usr/local/bin/bun /usr/local/bin/bun
 
 # Install runtime + C/C++ build packages and `-dev` libraries, create system identities
 # (10001=mcp, 10002=browser, 10003=linuxbrew, 10004=nginx; agent sandboxes run under numeric
-# UIDs/GIDs 20001+ without /etc/passwd entries), and purge package managers, Python/websockify,
-# admin tools, and setuid/setgid bits in a single layer so multi-arch builds never commit purged
-# packages to BuildKit/GHA cache.
+# UIDs/GIDs 20001+ without /etc/passwd entries), and purge package managers, Python, admin tools,
+# and setuid/setgid bits in a single layer so multi-arch builds never commit purged packages to
+# BuildKit/GHA cache.
 RUN ln -sf /usr/local/bin/bun /usr/local/bin/bunx \
     && apt-get update \
     && apt-get install -y --no-install-recommends \
@@ -192,22 +192,26 @@ RUN ln -sf /usr/local/bin/bun /usr/local/bin/bunx \
         mold \
         nginx-light \
         ninja-build \
-        novnc \
         openbox \
         openssl \
         pkg-config \
         pkgconf \
         procps \
         protobuf-compiler \
-        tigervnc-standalone-server \
         tini \
         util-linux \
         x11-utils \
+        x11-xkb-utils \
+        xkb-data \
+        xserver-xorg-core \
+        xserver-xorg-video-dummy \
         zlib1g-dev \
     && rm -rf /var/lib/apt/lists/* \
     && LIBCLANG_DIR="$(dirname "$(find /usr/lib/llvm-* -name 'libclang*.so*' \( -type f -o -type l \) | head -n 1)")" \
     && test -n "${LIBCLANG_DIR}" \
     && ln -sfn "${LIBCLANG_DIR}" /usr/lib/krewos-libclang \
+    && rm -rf /var/lib/xkb \
+    && ln -sfn /tmp/krewos-xkb /var/lib/xkb \
     && install -d -m 0755 /usr/local/bin \
     && printf '#!/bin/sh\nexec /usr/bin/cc -fuse-ld=mold "$@"\n' > /usr/local/bin/krewos-cc-mold \
     && chmod 0755 /usr/local/bin/krewos-cc-mold \
@@ -231,9 +235,9 @@ RUN ln -sf /usr/local/bin/bun /usr/local/bin/bunx \
         /var/lib/krewos-browser/run \
     && install -d -m 1775 -o root -g browser /workspace-stage/workspace \
     && install -d -m 0775 -o browser -g browser /workspace-stage/workspace/downloads \
-    && install -d -m 0755 /app /etc/fonts /usr/share/novnc \
+    && install -d -m 0755 /app /etc/fonts \
     && dpkg --purge --force-all \
-        python3 python3-minimal libpython3-stdlib python3-novnc python3-websockify websockify 2>/dev/null || true \
+        python3 python3-minimal libpython3-stdlib 2>/dev/null || true \
     && rm -rf \
         /var/lib/apt \
         /var/lib/dpkg \
@@ -299,177 +303,10 @@ RUN cat <<'EOF' > /etc/fonts/local.conf
 EOF
 RUN fc-cache -f
 
-# Clean Obsidian noVNC landing page using RFB directly (no orange sidebar) with
-# dynamic remote resize (`resizeSession = true`) and bidirectional clipboard sync.
-RUN cat <<'EOF' > /usr/share/novnc/index.html
-<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>KrewOS Browser</title>
-  <style>
-    html, body {
-      margin: 0;
-      padding: 0;
-      width: 100%;
-      height: 100%;
-      background: #06070a;
-      color: #e8ebf7;
-      font-family: system-ui, -apple-system, sans-serif;
-      overflow: hidden;
-    }
-    #screen {
-      width: 100vw;
-      height: 100vh;
-      display: flex;
-      background: #06070a;
-    }
-  </style>
-</head>
-<body>
-  <div id="screen"></div>
-  <script type="module">
-    import RFB from "./core/rfb.js";
-
-    const screen = document.getElementById("screen");
-    const proto = window.location.protocol === "https:" ? "wss" : "ws";
-    const wsUrl = `${proto}://${window.location.host}/browser/websockify`;
-
-    let rfb = null;
-    let lastClipboardText = "";
-
-    const XK_Control_L = 0xffe3;
-    const MAC_KEY_MAP = {
-      c: [0x0063, "KeyC"],
-      x: [0x0078, "KeyX"],
-      a: [0x0061, "KeyA"],
-      z: [0x007a, "KeyZ"],
-    };
-
-    function pushToRemoteClipboard(text) {
-      if (!rfb || typeof text !== "string" || !text) return;
-      lastClipboardText = text;
-      try {
-        rfb.clipboardPasteFrom(text);
-      } catch (_) {}
-    }
-
-    function sendCtrlKeyCombo(keysym, code) {
-      if (!rfb) return;
-      try {
-        rfb.sendKey(XK_Control_L, "ControlLeft", true);
-        rfb.sendKey(keysym, code, true);
-        rfb.sendKey(keysym, code, false);
-        rfb.sendKey(XK_Control_L, "ControlLeft", false);
-      } catch (_) {}
-    }
-
-    function connect() {
-      rfb = new RFB(screen, wsUrl, { shared: true });
-      rfb.qualityLevel = 9;
-      rfb.compressionLevel = 1;
-      rfb.resizeSession = true;
-      rfb.scaleViewport = true;
-      rfb.clipViewport = false;
-      rfb.background = "#06070a";
-      rfb.focusOnClick = true;
-
-      rfb.addEventListener("connect", () => {
-        try {
-          if (window.parent && window.parent !== window) {
-            window.parent.postMessage({ type: "krewos:browser-ready" }, window.location.origin);
-          }
-        } catch (_) {}
-      });
-
-      rfb.addEventListener("clipboard", async (event) => {
-        const text = event.detail && typeof event.detail.text === "string" ? event.detail.text : "";
-        if (!text) return;
-        lastClipboardText = text;
-        if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
-          try {
-            await navigator.clipboard.writeText(text);
-          } catch (_) {}
-        }
-        try {
-          if (window.parent && window.parent !== window) {
-            window.parent.postMessage(
-              { type: "krewos:browser-clipboard", text },
-              window.location.origin
-            );
-          }
-        } catch (_) {}
-      });
-
-      rfb.addEventListener("disconnect", () => {
-        rfb = null;
-        window.setTimeout(connect, 1000);
-      });
-    }
-
-    window.addEventListener("message", (event) => {
-      if (event.origin && event.origin !== window.location.origin) return;
-      const payload = event.data;
-      if (payload && payload.type === "krewos:host-clipboard" && typeof payload.text === "string") {
-        pushToRemoteClipboard(payload.text);
-        sendCtrlKeyCombo(0x0076, "KeyV");
-      }
-    });
-
-    window.addEventListener(
-      "paste",
-      (event) => {
-        const text = event.clipboardData ? event.clipboardData.getData("text/plain") : "";
-        if (text) {
-          pushToRemoteClipboard(text);
-          sendCtrlKeyCombo(0x0076, "KeyV");
-          event.preventDefault();
-        }
-      },
-      true
-    );
-
-    window.addEventListener(
-      "keydown",
-      (event) => {
-        if (event.altKey || event.shiftKey) return;
-        const key = (event.key || "").toLowerCase();
-        if ((event.ctrlKey || event.metaKey) && (key === "j" || key === "`")) {
-          event.stopImmediatePropagation();
-          event.preventDefault();
-          try {
-            if (window.parent && window.parent !== window) {
-              window.parent.postMessage(
-                { type: "krewos:toggle-panel", shortcut: key },
-                window.location.origin
-              );
-            }
-          } catch (_) {}
-          return;
-        }
-        if (!rfb) return;
-
-        if (event.metaKey && !event.ctrlKey && Object.prototype.hasOwnProperty.call(MAC_KEY_MAP, key)) {
-          event.stopImmediatePropagation();
-          event.preventDefault();
-          const [keysym, code] = MAC_KEY_MAP[key];
-          sendCtrlKeyCombo(keysym, code);
-        }
-      },
-      true
-    );
-
-    connect();
-  </script>
-</body>
-</html>
-EOF
-
 COPY --chmod=0644 deploy/nginx/nginx.conf /etc/nginx/nginx.conf
 COPY --chmod=0644 mcp.json /app/mcp.json
 COPY --chmod=0644 LICENSE NOTICE /usr/share/doc/krewos/
-RUN sed -i 's/\r$//' /etc/nginx/nginx.conf /app/mcp.json /etc/fonts/local.conf /usr/share/novnc/index.html
+RUN sed -i 's/\r$//' /etc/nginx/nginx.conf /app/mcp.json /etc/fonts/local.conf
 
 # -----------------------------------------------------------------------------
 # Stage 5: runtime — hardened `gcr.io/distroless/cc-debian13` image

@@ -1,24 +1,27 @@
-//! Unified single-container Distroless/Hardened supervisor and embedded noVNC/CA routes.
+//! Unified single-container Distroless/Hardened supervisor and embedded Browser/CA routes.
 //!
 //! When `KREWOS_CONTAINER_MODE=1` is set in the container image, `krewos` natively supervises:
 //! - TLS certificate provisioning in `<KREWOS_DATA_DIR>/tls` (`0700` `root:root`) and public
 //!   download of the root CA at `GET /ca.crt`.
 //! - Unprivileged `nginx` (`10004:10004`) terminating TLS on `:8443` and redirecting `:8080`.
-//! - Unprivileged interactive `browser` stack (`10002:10002`): `Xtigervnc :99` (locked with
-//!   `0600` `.Xauthority` and Unix socket `/var/lib/krewos-browser/run/vnc.sock` with `-rfbport -1`),
-//!   `openbox`, and `@playwright/mcp` on `127.0.0.1:8931` (locked with an ephemeral 256-bit
-//!   `x-krewos-mcp-token` header and anonymous `--remote-debugging-pipe` Chromium channels).
-//! - Session-authenticated `/browser/` static assets and `/browser/websockify` RFC 6455 binary
-//!   WebSocket <-> VNC Unix socket bridge (eliminating `websockify` and `python3` from the image).
+//! - Unprivileged interactive `browser` stack (`10002:10002`): rootless `Xorg` (`dummy` driver on
+//!   `:99` with `0600` `.Xauthority` and dynamic `XRandR` resize), `krewos --browser-stream`
+//!   (`x11rb` `XDamage`/`MIT-SHM` → pure-Rust 100% lossless `CopyRect` + dirty-rect PNG on Unix
+//!   socket `/var/lib/krewos-browser/run/stream.sock`), `openbox`, and `@playwright/mcp` on
+//!   `127.0.0.1:8931` (locked with an ephemeral 256-bit `x-krewos-mcp-token` header and anonymous
+//!   `--remote-debugging-pipe` Chromium channels).
+//! - Session-authenticated `/browser/` lossless HTML viewer and `/browser/stream` full-duplex
+//!   RFC 6455 binary WebSocket <-> framed Unix socket bridge (zero `Xtigervnc`, `noVNC`, `python3`,
+//!   or `websockify`).
 
-use std::path::{Component, Path, PathBuf};
+use std::path::Path;
 use std::sync::OnceLock;
 
 use axum::{
     Router,
     body::Body,
     extract::Request,
-    http::{HeaderValue, StatusCode, header},
+    http::{StatusCode, header},
     response::{IntoResponse, Redirect, Response},
     routing::get,
 };
@@ -27,25 +30,30 @@ use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
+use crate::browser_stream::protocol::{
+    MAX_C2S_FRAME_BYTES, MAX_S2C_FRAME_BYTES, read_framed_packet, write_framed_packet,
+};
+pub use crate::browser_stream::{
+    BROWSER_STREAM_INDEX_HTML, DEFAULT_BROWSER_STREAM_SOCKET, KREWOS_BROWSER_STREAM_SOCKET_ENV,
+};
+
 pub const KREWOS_CONTAINER_MODE_ENV: &str = "KREWOS_CONTAINER_MODE";
 pub const KREWOS_BROWSER_ENABLED_ENV: &str = "KREWOS_BROWSER_ENABLED";
-pub const KREWOS_NOVNC_WEB_DIR_ENV: &str = "KREWOS_NOVNC_WEB_DIR";
-pub const KREWOS_BROWSER_VNC_SOCKET_ENV: &str = "KREWOS_BROWSER_VNC_SOCKET";
-pub const KREWOS_BROWSER_VNC_TCP_ADDR_ENV: &str = "KREWOS_BROWSER_VNC_TCP_ADDR";
+pub const KREWOS_BROWSER_STREAM_TCP_ADDR_ENV: &str = "KREWOS_BROWSER_STREAM_TCP_ADDR";
 
 pub const CA_CERT_ROUTE_PATH: &str = "/ca.crt";
 pub const BROWSER_ROOT_EXACT_PATH: &str = "/browser";
 pub const BROWSER_INDEX_PATH: &str = "/browser/";
-pub const BROWSER_WEBSOCKIFY_PATH: &str = "/browser/websockify";
-pub const BROWSER_WILDCARD_PATH: &str = "/browser/*path";
+pub const BROWSER_INDEX_HTML_PATH: &str = "/browser/index.html";
+pub const BROWSER_STREAM_PATH: &str = "/browser/stream";
 
 pub const DEFAULT_TLS_HOSTNAME: &str = "krewos.localhost";
-pub const DEFAULT_NOVNC_WEB_DIR: &str = "/usr/share/novnc";
 pub const DEFAULT_BROWSER_HOME_DIR: &str = "/var/lib/krewos-browser";
 pub const DEFAULT_BROWSER_PROFILES_DIR: &str = "/var/lib/krewos-browser/profiles";
 pub const DEFAULT_BROWSER_RUN_DIR: &str = "/var/lib/krewos-browser/run";
-pub const DEFAULT_BROWSER_VNC_SOCKET: &str = "/var/lib/krewos-browser/run/vnc.sock";
 pub const DEFAULT_BROWSER_XAUTHORITY: &str = "/var/lib/krewos-browser/.Xauthority";
+pub const DEFAULT_BROWSER_XORG_CONF: &str = "/var/lib/krewos-browser/.config/xorg.conf";
+pub const DEFAULT_BROWSER_XKB_DIR: &str = "/tmp/krewos-xkb";
 pub const DEFAULT_NGINX_RUNTIME_DIR: &str = "/tmp/krewos-nginx";
 
 pub const DEFAULT_BROWSER_UID: u32 = 10_002;
@@ -53,170 +61,39 @@ pub const DEFAULT_BROWSER_GID: u32 = 10_002;
 pub const DEFAULT_NGINX_UID: u32 = 10_004;
 pub const DEFAULT_NGINX_GID: u32 = 10_004;
 
-/// Clean Obsidian noVNC landing page using RFB directly (no orange sidebar) with
-/// dynamic remote resize (`resizeSession = true`) and bidirectional clipboard sync.
-pub const NOVNC_INDEX_HTML: &str = r##"<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>KrewOS Browser</title>
-  <style>
-    html, body {
-      margin: 0;
-      padding: 0;
-      width: 100%;
-      height: 100%;
-      background: #06070a;
-      color: #e8ebf7;
-      font-family: system-ui, -apple-system, sans-serif;
-      overflow: hidden;
-    }
-    #screen {
-      width: 100vw;
-      height: 100vh;
-      display: flex;
-      background: #06070a;
-    }
-  </style>
-</head>
-<body>
-  <div id="screen"></div>
-  <script type="module">
-    import RFB from "./core/rfb.js";
+/// Rootless Xorg dummy-driver configuration supporting dynamic `XRandR` modes up to 4K (`3840x2160`)
+/// without `/dev/dri`, setuid, or hardware input devices.
+pub const XORG_DUMMY_CONF: &str = r##"Section "ServerFlags"
+    Option "AutoAddDevices" "false"
+    Option "AutoEnableDevices" "false"
+    Option "AutoAddGPU" "false"
+    Option "DontVTSwitch" "true"
+    Option "AllowMouseOpenFail" "true"
+EndSection
 
-    const screen = document.getElementById("screen");
-    const proto = window.location.protocol === "https:" ? "wss" : "ws";
-    const wsUrl = `${proto}://${window.location.host}/browser/websockify`;
+Section "Device"
+    Identifier "DummyDevice"
+    Driver "dummy"
+    VideoRam 131072
+EndSection
 
-    let rfb = null;
-    let lastClipboardText = "";
+Section "Monitor"
+    Identifier "DummyMonitor"
+    HorizSync 1.0 - 1000.0
+    VertRefresh 1.0 - 200.0
+EndSection
 
-    const XK_Control_L = 0xffe3;
-    const MAC_KEY_MAP = {
-      c: [0x0063, "KeyC"],
-      x: [0x0078, "KeyX"],
-      a: [0x0061, "KeyA"],
-      z: [0x007a, "KeyZ"],
-    };
-
-    function pushToRemoteClipboard(text) {
-      if (!rfb || typeof text !== "string" || !text) return;
-      lastClipboardText = text;
-      try {
-        rfb.clipboardPasteFrom(text);
-      } catch (_) {}
-    }
-
-    function sendCtrlKeyCombo(keysym, code) {
-      if (!rfb) return;
-      try {
-        rfb.sendKey(XK_Control_L, "ControlLeft", true);
-        rfb.sendKey(keysym, code, true);
-        rfb.sendKey(keysym, code, false);
-        rfb.sendKey(XK_Control_L, "ControlLeft", false);
-      } catch (_) {}
-    }
-
-    function connect() {
-      rfb = new RFB(screen, wsUrl, { shared: true });
-      rfb.qualityLevel = 9;
-      rfb.compressionLevel = 1;
-      rfb.resizeSession = true;
-      rfb.scaleViewport = true;
-      rfb.clipViewport = false;
-      rfb.background = "#06070a";
-      rfb.focusOnClick = true;
-
-      rfb.addEventListener("connect", () => {
-        try {
-          if (window.parent && window.parent !== window) {
-            window.parent.postMessage({ type: "krewos:browser-ready" }, window.location.origin);
-          }
-        } catch (_) {}
-      });
-
-      rfb.addEventListener("clipboard", async (event) => {
-        const text = event.detail && typeof event.detail.text === "string" ? event.detail.text : "";
-        if (!text) return;
-        lastClipboardText = text;
-        if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
-          try {
-            await navigator.clipboard.writeText(text);
-          } catch (_) {}
-        }
-        try {
-          if (window.parent && window.parent !== window) {
-            window.parent.postMessage(
-              { type: "krewos:browser-clipboard", text },
-              window.location.origin
-            );
-          }
-        } catch (_) {}
-      });
-
-      rfb.addEventListener("disconnect", () => {
-        rfb = null;
-        window.setTimeout(connect, 1000);
-      });
-    }
-
-    window.addEventListener("message", (event) => {
-      if (event.origin && event.origin !== window.location.origin) return;
-      const payload = event.data;
-      if (payload && payload.type === "krewos:host-clipboard" && typeof payload.text === "string") {
-        pushToRemoteClipboard(payload.text);
-        sendCtrlKeyCombo(0x0076, "KeyV");
-      }
-    });
-
-    window.addEventListener(
-      "paste",
-      (event) => {
-        const text = event.clipboardData ? event.clipboardData.getData("text/plain") : "";
-        if (text) {
-          pushToRemoteClipboard(text);
-          sendCtrlKeyCombo(0x0076, "KeyV");
-          event.preventDefault();
-        }
-      },
-      true
-    );
-
-    window.addEventListener(
-      "keydown",
-      (event) => {
-        if (event.altKey || event.shiftKey) return;
-        const key = (event.key || "").toLowerCase();
-        if ((event.ctrlKey || event.metaKey) && (key === "j" || key === "`")) {
-          event.stopImmediatePropagation();
-          event.preventDefault();
-          try {
-            if (window.parent && window.parent !== window) {
-              window.parent.postMessage(
-                { type: "krewos:toggle-panel", shortcut: key },
-                window.location.origin
-              );
-            }
-          } catch (_) {}
-          return;
-        }
-        if (!rfb) return;
-
-        if (event.metaKey && !event.ctrlKey && Object.prototype.hasOwnProperty.call(MAC_KEY_MAP, key)) {
-          event.stopImmediatePropagation();
-          event.preventDefault();
-          const [keysym, code] = MAC_KEY_MAP[key];
-          sendCtrlKeyCombo(keysym, code);
-        }
-      },
-      true
-    );
-
-    connect();
-  </script>
-</body>
-</html>
+Section "Screen"
+    Identifier "DummyScreen"
+    Device "DummyDevice"
+    Monitor "DummyMonitor"
+    DefaultDepth 24
+    SubSection "Display"
+        Depth 24
+        Virtual 3840 2160
+        Modes "1920x1080"
+    EndSubSection
+EndSection
 "##;
 
 /// Minimal Openbox config: maximize normal browser windows cleanly without titlebar clutter or focus stealing.
@@ -450,9 +327,9 @@ where
             BROWSER_ROOT_EXACT_PATH,
             get(|| async { Redirect::permanent(BROWSER_INDEX_PATH) }),
         )
-        .route(BROWSER_INDEX_PATH, get(get_novnc_index))
-        .route(BROWSER_WEBSOCKIFY_PATH, get(get_browser_websockify))
-        .route(BROWSER_WILDCARD_PATH, get(get_novnc_static))
+        .route(BROWSER_INDEX_PATH, get(get_browser_index))
+        .route(BROWSER_INDEX_HTML_PATH, get(get_browser_index))
+        .route(BROWSER_STREAM_PATH, get(get_browser_stream))
 }
 
 async fn get_ca_crt() -> Response {
@@ -475,80 +352,15 @@ async fn get_ca_crt() -> Response {
     }
 }
 
-async fn get_novnc_index() -> impl IntoResponse {
+async fn get_browser_index() -> impl IntoResponse {
     (
         StatusCode::OK,
         [
             (header::CONTENT_TYPE, "text/html; charset=utf-8"),
             (header::CACHE_CONTROL, "no-cache"),
         ],
-        NOVNC_INDEX_HTML,
+        BROWSER_STREAM_INDEX_HTML,
     )
-}
-
-fn sanitize_novnc_relative_path(raw: &str) -> Option<PathBuf> {
-    let trimmed = raw.trim_start_matches('/');
-    if trimmed.is_empty() {
-        return None;
-    }
-    let mut clean = PathBuf::new();
-    for comp in Path::new(trimmed).components() {
-        match comp {
-            Component::Normal(part) => {
-                let s = part.to_str()?;
-                if s.starts_with('.') || s.contains('\\') {
-                    return None;
-                }
-                clean.push(part);
-            }
-            _ => return None,
-        }
-    }
-    if clean.as_os_str().is_empty() {
-        None
-    } else {
-        Some(clean)
-    }
-}
-
-fn content_type_for_path(path: &Path) -> &'static str {
-    match path.extension().and_then(|e| e.to_str()) {
-        Some("js" | "mjs") => "text/javascript; charset=utf-8",
-        Some("css") => "text/css; charset=utf-8",
-        Some("html") => "text/html; charset=utf-8",
-        Some("json") => "application/json; charset=utf-8",
-        Some("svg") => "image/svg+xml",
-        Some("png") => "image/png",
-        Some("woff2") => "font/woff2",
-        _ => "application/octet-stream",
-    }
-}
-
-async fn get_novnc_static(axum::extract::Path(rel): axum::extract::Path<String>) -> Response {
-    if rel == "index.html" {
-        return get_novnc_index().await.into_response();
-    }
-    let Some(clean_rel) = sanitize_novnc_relative_path(&rel) else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    let root = std::env::var(KREWOS_NOVNC_WEB_DIR_ENV)
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| DEFAULT_NOVNC_WEB_DIR.to_string());
-    let full_path = Path::new(&root).join(&clean_rel);
-    match tokio::fs::read(&full_path).await {
-        Ok(bytes) => (
-            StatusCode::OK,
-            [
-                (header::CONTENT_TYPE, content_type_for_path(&clean_rel)),
-                (header::CACHE_CONTROL, "public, max-age=86400"),
-            ],
-            bytes,
-        )
-            .into_response(),
-        Err(_) => StatusCode::NOT_FOUND.into_response(),
-    }
 }
 
 /// Pure-Rust SHA-1 (RFC 3174) used exclusively for RFC 6455 `Sec-WebSocket-Accept` computation.
@@ -620,7 +432,7 @@ pub fn websocket_accept_key(sec_websocket_key: &str) -> String {
     BASE64_STANDARD.encode(sha1_digest(&input))
 }
 
-async fn get_browser_websockify(mut request: Request) -> Response {
+async fn get_browser_stream(mut request: Request) -> Response {
     let is_upgrade = request
         .headers()
         .get(header::UPGRADE)
@@ -638,12 +450,6 @@ async fn get_browser_websockify(mut request: Request) -> Response {
         return StatusCode::BAD_REQUEST.into_response();
     }
 
-    let wants_binary_proto = request
-        .headers()
-        .get(header::SEC_WEBSOCKET_PROTOCOL)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.split(',').any(|p| p.trim() == "binary"));
-
     let accept = websocket_accept_key(&ws_key);
     let on_upgrade = hyper::upgrade::on(&mut request);
 
@@ -652,24 +458,25 @@ async fn get_browser_websockify(mut request: Request) -> Response {
             return;
         };
         let ws_io = TokioIo::new(upgraded);
-        if let Some(trimmed) = std::env::var(KREWOS_BROWSER_VNC_TCP_ADDR_ENV)
+        if let Some(trimmed) = std::env::var(KREWOS_BROWSER_STREAM_TCP_ADDR_ENV)
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
         {
-            if let Ok(vnc_tcp) = tokio::net::TcpStream::connect(&trimmed).await {
-                let _ = bridge_websocket_and_vnc(ws_io, vnc_tcp).await;
+            if let Ok(stream_tcp) = tokio::net::TcpStream::connect(&trimmed).await {
+                let _ = stream_tcp.set_nodelay(true);
+                let _ = bridge_websocket_and_framed_stream(ws_io, stream_tcp).await;
             }
         } else {
             #[cfg(unix)]
             {
-                let sock_path = std::env::var(KREWOS_BROWSER_VNC_SOCKET_ENV)
+                let sock_path = std::env::var(KREWOS_BROWSER_STREAM_SOCKET_ENV)
                     .ok()
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| DEFAULT_BROWSER_VNC_SOCKET.to_string());
-                if let Ok(vnc_unix) = tokio::net::UnixStream::connect(&sock_path).await {
-                    let _ = bridge_websocket_and_vnc(ws_io, vnc_unix).await;
+                    .unwrap_or_else(|| DEFAULT_BROWSER_STREAM_SOCKET.to_string());
+                if let Ok(stream_unix) = tokio::net::UnixStream::connect(&sock_path).await {
+                    let _ = bridge_websocket_and_framed_stream(ws_io, stream_unix).await;
                 }
             }
             #[cfg(not(unix))]
@@ -677,138 +484,184 @@ async fn get_browser_websockify(mut request: Request) -> Response {
         }
     });
 
-    let mut response = Response::builder()
+    Response::builder()
         .status(StatusCode::SWITCHING_PROTOCOLS)
         .header(header::UPGRADE, "websocket")
         .header(header::CONNECTION, "Upgrade")
         .header(header::SEC_WEBSOCKET_ACCEPT, accept)
         .body(Body::empty())
-        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
-
-    if wants_binary_proto {
-        response.headers_mut().insert(
-            header::SEC_WEBSOCKET_PROTOCOL,
-            HeaderValue::from_static("binary"),
-        );
-    }
-    response
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
-const MAX_VNC_CLIENT_FRAME_BYTES: u64 = 256 * 1024;
-const WS_RELAY_CHUNK_BYTES: usize = 8 * 1024;
-
-/// Bidirectional RFC 6455 binary WebSocket <-> raw VNC stream relay.
-pub async fn bridge_websocket_and_vnc<W, V>(ws_stream: W, vnc_stream: V) -> std::io::Result<()>
+/// Full-duplex, cancel-safe RFC 6455 binary WebSocket <-> length-prefixed browser stream bridge.
+///
+/// Server->Client frames (H.264 access units, lossless PNGs, cursors, clipboard) and
+/// Client->Server frames (mouse, wheel, keyboard, resize, clipboard) run concurrently without
+/// head-of-line blocking, and each outbound WebSocket frame is written in a single contiguous buffer.
+pub async fn bridge_websocket_and_framed_stream<W, S>(
+    ws_stream: W,
+    ipc_stream: S,
+) -> std::io::Result<()>
 where
     W: AsyncRead + AsyncWrite + Unpin,
-    V: AsyncRead + AsyncWrite + Unpin,
+    S: AsyncRead + AsyncWrite + Unpin,
 {
     let (mut ws_read, mut ws_write) = tokio::io::split(ws_stream);
-    let (mut vnc_read, mut vnc_write) = tokio::io::split(vnc_stream);
+    let (mut ipc_read, mut ipc_write) = tokio::io::split(ipc_stream);
+    let (ws_tx, mut ws_rx) = tokio::sync::mpsc::channel::<(u8, Vec<u8>)>(16);
 
-    let mut vnc_buf = vec![0u8; 32 * 1024];
-    let mut header_buf = [0u8; 2];
-    let mut relay_chunk = [0u8; WS_RELAY_CHUNK_BYTES];
-
-    loop {
-        tokio::select! {
-            read_res = vnc_read.read(&mut vnc_buf) => {
-                let n = read_res?;
-                if n == 0 {
-                    let _ = write_ws_frame(&mut ws_write, 0x8, &[]).await;
-                    break;
-                }
-                write_ws_frame(&mut ws_write, 0x2, &vnc_buf[..n]).await?;
+    let ws_writer = async move {
+        while let Some((opcode, payload)) = ws_rx.recv().await {
+            if write_ws_frame(&mut ws_write, opcode, &payload)
+                .await
+                .is_err()
+            {
+                break;
             }
-            hdr_res = ws_read.read_exact(&mut header_buf) => {
-                if hdr_res.is_err() {
-                    break;
-                }
-                let fin = (header_buf[0] & 0x80) != 0;
-                let rsv = header_buf[0] & 0x70;
-                let opcode = header_buf[0] & 0x0f;
-                let masked = (header_buf[1] & 0x80) != 0;
-                if rsv != 0 || !masked {
-                    let _ = write_ws_frame(&mut ws_write, 0x8, &1002u16.to_be_bytes()).await;
-                    break;
-                }
-
-                let len_code = header_buf[1] & 0x7f;
-                let raw_len: u64 = if len_code < 126 {
-                    len_code as u64
-                } else if len_code == 126 {
-                    let mut ext = [0u8; 2];
-                    ws_read.read_exact(&mut ext).await?;
-                    u16::from_be_bytes(ext) as u64
-                } else {
-                    let mut ext = [0u8; 8];
-                    ws_read.read_exact(&mut ext).await?;
-                    let parsed = u64::from_be_bytes(ext);
-                    if (parsed >> 63) != 0 {
-                        let _ = write_ws_frame(&mut ws_write, 0x8, &1002u16.to_be_bytes()).await;
-                        break;
-                    }
-                    parsed
-                };
-
-                if opcode >= 0x8 {
-                    if !fin || raw_len > 125 {
-                        let _ = write_ws_frame(&mut ws_write, 0x8, &1002u16.to_be_bytes()).await;
-                        break;
-                    }
-                    let mut mask = [0u8; 4];
-                    ws_read.read_exact(&mut mask).await?;
-                    let ctrl_len = raw_len as usize;
-                    let mut ctrl_buf = [0u8; 125];
-                    if ctrl_len > 0 {
-                        ws_read.read_exact(&mut ctrl_buf[..ctrl_len]).await?;
-                        for (i, byte) in ctrl_buf[..ctrl_len].iter_mut().enumerate() {
-                            *byte ^= mask[i & 3];
-                        }
-                    }
-                    match opcode {
-                        0x8 => {
-                            let _ = write_ws_frame(&mut ws_write, 0x8, &[]).await;
-                            break;
-                        }
-                        0x9 => {
-                            write_ws_frame(&mut ws_write, 0xA, &ctrl_buf[..ctrl_len]).await?;
-                        }
-                        0xA => {}
-                        _ => {
-                            let _ = write_ws_frame(&mut ws_write, 0x8, &1002u16.to_be_bytes()).await;
-                            break;
-                        }
-                    }
-                } else if matches!(opcode, 0x0..=0x2) {
-                    if raw_len > MAX_VNC_CLIENT_FRAME_BYTES {
-                        let _ = write_ws_frame(&mut ws_write, 0x8, &1009u16.to_be_bytes()).await;
-                        break;
-                    }
-                    let mut mask = [0u8; 4];
-                    ws_read.read_exact(&mut mask).await?;
-                    let mut remaining = raw_len as usize;
-                    let mut mask_offset = 0usize;
-                    while remaining > 0 {
-                        let step = remaining.min(WS_RELAY_CHUNK_BYTES);
-                        ws_read.read_exact(&mut relay_chunk[..step]).await?;
-                        for (i, byte) in relay_chunk[..step].iter_mut().enumerate() {
-                            *byte ^= mask[(mask_offset + i) & 3];
-                        }
-                        vnc_write.write_all(&relay_chunk[..step]).await?;
-                        mask_offset = mask_offset.wrapping_add(step);
-                        remaining -= step;
-                    }
-                    if raw_len > 0 {
-                        vnc_write.flush().await?;
-                    }
-                } else {
-                    let _ = write_ws_frame(&mut ws_write, 0x8, &1002u16.to_be_bytes()).await;
-                    break;
-                }
+            if opcode == 0x8 {
+                break;
             }
         }
-    }
+    };
+
+    let ws_tx_ipc = ws_tx.clone();
+    let ipc_to_ws = async move {
+        while let Ok(Some(payload)) = read_framed_packet(&mut ipc_read, MAX_S2C_FRAME_BYTES).await {
+            if ws_tx_ipc.send((0x2, payload)).await.is_err() {
+                break;
+            }
+        }
+        let _ = ws_tx_ipc.send((0x8, Vec::new())).await;
+    };
+
+    let ws_tx_ctrl = ws_tx;
+    let ws_to_ipc = async move {
+        let mut header_buf = [0u8; 2];
+        let mut assembled: Vec<u8> = Vec::new();
+        let mut assembling = false;
+
+        loop {
+            if ws_read.read_exact(&mut header_buf).await.is_err() {
+                break;
+            }
+            let fin = (header_buf[0] & 0x80) != 0;
+            let rsv = header_buf[0] & 0x70;
+            let opcode = header_buf[0] & 0x0f;
+            let masked = (header_buf[1] & 0x80) != 0;
+            if rsv != 0 || !masked {
+                let _ = ws_tx_ctrl.send((0x8, 1002u16.to_be_bytes().to_vec())).await;
+                break;
+            }
+
+            let len_code = header_buf[1] & 0x7f;
+            let raw_len: u64 = if len_code < 126 {
+                u64::from(len_code)
+            } else if len_code == 126 {
+                let mut ext = [0u8; 2];
+                if ws_read.read_exact(&mut ext).await.is_err() {
+                    break;
+                }
+                u64::from(u16::from_be_bytes(ext))
+            } else {
+                let mut ext = [0u8; 8];
+                if ws_read.read_exact(&mut ext).await.is_err() {
+                    break;
+                }
+                let parsed = u64::from_be_bytes(ext);
+                if (parsed >> 63) != 0 {
+                    let _ = ws_tx_ctrl.send((0x8, 1002u16.to_be_bytes().to_vec())).await;
+                    break;
+                }
+                parsed
+            };
+
+            if opcode >= 0x8 {
+                if !fin || raw_len > 125 {
+                    let _ = ws_tx_ctrl.send((0x8, 1002u16.to_be_bytes().to_vec())).await;
+                    break;
+                }
+                let mut mask = [0u8; 4];
+                if ws_read.read_exact(&mut mask).await.is_err() {
+                    break;
+                }
+                let ctrl_len = raw_len as usize;
+                let mut ctrl_buf = vec![0u8; ctrl_len];
+                if ctrl_len > 0 {
+                    if ws_read.read_exact(&mut ctrl_buf).await.is_err() {
+                        break;
+                    }
+                    for (i, byte) in ctrl_buf.iter_mut().enumerate() {
+                        *byte ^= mask[i & 3];
+                    }
+                }
+                match opcode {
+                    0x8 => {
+                        let _ = ws_tx_ctrl.send((0x8, Vec::new())).await;
+                        break;
+                    }
+                    0x9 => {
+                        if ws_tx_ctrl.send((0xA, ctrl_buf)).await.is_err() {
+                            break;
+                        }
+                    }
+                    0xA => {}
+                    _ => {
+                        let _ = ws_tx_ctrl.send((0x8, 1002u16.to_be_bytes().to_vec())).await;
+                        break;
+                    }
+                }
+            } else if matches!(opcode, 0x0..=0x2) {
+                if (opcode == 0x0 && !assembling) || (opcode != 0x0 && assembling) {
+                    let _ = ws_tx_ctrl.send((0x8, 1002u16.to_be_bytes().to_vec())).await;
+                    break;
+                }
+                let chunk_len = raw_len as usize;
+                if raw_len > MAX_C2S_FRAME_BYTES as u64
+                    || assembled.len().saturating_add(chunk_len) > MAX_C2S_FRAME_BYTES
+                {
+                    let _ = ws_tx_ctrl.send((0x8, 1009u16.to_be_bytes().to_vec())).await;
+                    break;
+                }
+                let mut mask = [0u8; 4];
+                if ws_read.read_exact(&mut mask).await.is_err() {
+                    break;
+                }
+                let start = assembled.len();
+                assembled.resize(start + chunk_len, 0);
+                if chunk_len > 0 {
+                    if ws_read.read_exact(&mut assembled[start..]).await.is_err() {
+                        break;
+                    }
+                    for (i, byte) in assembled[start..].iter_mut().enumerate() {
+                        *byte ^= mask[i & 3];
+                    }
+                }
+                if fin {
+                    assembling = false;
+                    if write_framed_packet(&mut ipc_write, &assembled)
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    assembled.clear();
+                } else {
+                    assembling = true;
+                }
+            } else {
+                let _ = ws_tx_ctrl.send((0x8, 1002u16.to_be_bytes().to_vec())).await;
+                break;
+            }
+        }
+    };
+
+    let relay = async {
+        tokio::select! {
+            _ = ipc_to_ws => {}
+            _ = ws_to_ipc => {}
+        }
+    };
+    tokio::join!(relay, ws_writer);
     Ok(())
 }
 
@@ -819,22 +672,20 @@ async fn write_ws_frame<W: AsyncWrite + Unpin>(
 ) -> std::io::Result<()> {
     let first = 0x80 | (opcode & 0x0f);
     let len = payload.len();
+    let mut frame = Vec::with_capacity(10 + len);
     if len < 126 {
-        writer.write_all(&[first, len as u8]).await?;
+        frame.extend_from_slice(&[first, len as u8]);
     } else if len <= u16::MAX as usize {
         let ext = (len as u16).to_be_bytes();
-        writer.write_all(&[first, 126, ext[0], ext[1]]).await?;
+        frame.extend_from_slice(&[first, 126, ext[0], ext[1]]);
     } else {
         let ext = (len as u64).to_be_bytes();
-        let mut hdr = [0u8; 10];
-        hdr[0] = first;
-        hdr[1] = 127;
-        hdr[2..10].copy_from_slice(&ext);
-        writer.write_all(&hdr).await?;
+        frame.push(first);
+        frame.push(127);
+        frame.extend_from_slice(&ext);
     }
-    if !payload.is_empty() {
-        writer.write_all(payload).await?;
-    }
+    frame.extend_from_slice(payload);
+    writer.write_all(&frame).await?;
     writer.flush().await
 }
 
@@ -1194,11 +1045,12 @@ mod unix_supervisor {
         let browser_home = Path::new(DEFAULT_BROWSER_HOME_DIR);
         let profiles_dir = Path::new(DEFAULT_BROWSER_PROFILES_DIR);
         let run_dir = Path::new(DEFAULT_BROWSER_RUN_DIR);
-        let vnc_dir = browser_home.join(".vnc");
-        let openbox_dir = browser_home.join(".config/openbox");
-        let gtk3_dir = browser_home.join(".config/gtk-3.0");
-        let gtk4_dir = browser_home.join(".config/gtk-4.0");
+        let config_dir = browser_home.join(".config");
+        let openbox_dir = config_dir.join("openbox");
+        let gtk3_dir = config_dir.join("gtk-3.0");
+        let gtk4_dir = config_dir.join("gtk-4.0");
         let mcp_out_dir = Path::new("/tmp/playwright-mcp-output/traces");
+        let xkb_dir = Path::new(DEFAULT_BROWSER_XKB_DIR);
         let workspace_dir = Path::new("/workspace");
         let downloads_dir = Path::new("/workspace/downloads");
         let x11_unix = Path::new("/tmp/.X11-unix");
@@ -1216,7 +1068,7 @@ mod unix_supervisor {
             0o700,
         )?;
         ensure_dir_owner_mode(run_dir, DEFAULT_BROWSER_UID, DEFAULT_BROWSER_GID, 0o770)?;
-        ensure_dir_owner_mode(&vnc_dir, DEFAULT_BROWSER_UID, DEFAULT_BROWSER_GID, 0o700)?;
+        ensure_dir_owner_mode(&config_dir, DEFAULT_BROWSER_UID, DEFAULT_BROWSER_GID, 0o700)?;
         ensure_dir_owner_mode(
             &openbox_dir,
             DEFAULT_BROWSER_UID,
@@ -1225,6 +1077,7 @@ mod unix_supervisor {
         )?;
         ensure_dir_owner_mode(&gtk3_dir, DEFAULT_BROWSER_UID, DEFAULT_BROWSER_GID, 0o700)?;
         ensure_dir_owner_mode(&gtk4_dir, DEFAULT_BROWSER_UID, DEFAULT_BROWSER_GID, 0o700)?;
+        ensure_dir_owner_mode(xkb_dir, DEFAULT_BROWSER_UID, DEFAULT_BROWSER_GID, 0o700)?;
         ensure_dir_owner_mode(
             Path::new("/tmp/playwright-mcp-output"),
             DEFAULT_BROWSER_UID,
@@ -1244,10 +1097,10 @@ mod unix_supervisor {
         let _ = run_as_uid_gid(
             DEFAULT_BROWSER_UID,
             DEFAULT_BROWSER_GID,
-            r#"rm -rf -- /tmp/.X99-lock /tmp/.X11-unix/X99 "$1/profile" "$2" "$3"/SingletonLock "$3"/*/SingletonLock "$3"/*/SingletonCookie "$3"/*/SingletonSocket 2>/dev/null || true"#,
+            r#"rm -rf -- /tmp/.X99-lock /tmp/.X11-unix/X99 "$1/profile" "$1/run/vnc.sock" "$2" "$3"/SingletonLock "$3"/*/SingletonLock "$3"/*/SingletonCookie "$3"/*/SingletonSocket 2>/dev/null || true"#,
             &[
                 DEFAULT_BROWSER_HOME_DIR,
-                DEFAULT_BROWSER_VNC_SOCKET,
+                DEFAULT_BROWSER_STREAM_SOCKET,
                 DEFAULT_BROWSER_PROFILES_DIR,
             ],
             None,
@@ -1257,6 +1110,13 @@ mod unix_supervisor {
         write_file_owner_mode(
             Path::new(DEFAULT_BROWSER_XAUTHORITY),
             &xauth_bytes,
+            DEFAULT_BROWSER_UID,
+            DEFAULT_BROWSER_GID,
+            0o600,
+        )?;
+        write_file_owner_mode(
+            Path::new(DEFAULT_BROWSER_XORG_CONF),
+            XORG_DUMMY_CONF.as_bytes(),
             DEFAULT_BROWSER_UID,
             DEFAULT_BROWSER_GID,
             0o600,
@@ -1285,12 +1145,13 @@ mod unix_supervisor {
         Ok(())
     }
 
-    fn spawn_as_user(
+    fn spawn_as_user_io(
         program: &str,
         args: &[&str],
         uid: u32,
         gid: u32,
         env_vars: &[(&str, &str)],
+        stderr: Stdio,
     ) -> Result<tokio::process::Child, String> {
         let mut cmd = tokio::process::Command::new("/usr/bin/setpriv");
         cmd.arg(format!("--reuid={uid}"))
@@ -1303,7 +1164,7 @@ mod unix_supervisor {
             .env_clear()
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stderr(stderr);
         for (k, v) in env_vars {
             cmd.env(k, v);
         }
@@ -1320,6 +1181,8 @@ mod unix_supervisor {
             "SSL_CERT_DIR",
             "CURL_CA_BUNDLE",
             "KREWOS_BROWSER_MAX_INSTANCES",
+            crate::browser_stream::KREWOS_BROWSER_FPS_ENV,
+            crate::browser_stream::KREWOS_BROWSER_SCALE_FACTOR_ENV,
         ] {
             if let Ok(val) = std::env::var(passthrough)
                 && !val.trim().is_empty()
@@ -1331,7 +1194,20 @@ mod unix_supervisor {
             .map_err(|e| format!("failed to spawn {program}: {e}"))
     }
 
+    fn spawn_as_user(
+        program: &str,
+        args: &[&str],
+        uid: u32,
+        gid: u32,
+        env_vars: &[(&str, &str)],
+    ) -> Result<tokio::process::Child, String> {
+        spawn_as_user_io(program, args, uid, gid, env_vars, Stdio::null())
+    }
+
     pub async fn start_unix_container_supervisor() -> Result<ContainerSupervisorHandle, String> {
+        if let Some(browser_gid) = crate::shell_exec::SandboxGid::new(DEFAULT_BROWSER_GID) {
+            crate::shell_exec::ensure_runtime_in_workspace_group(browser_gid);
+        }
         let data_dir = crate::server_settings::app_data_dir_from_env();
         ensure_dir_owner_mode(&data_dir, 0, 0, 0o700)?;
 
@@ -1367,27 +1243,43 @@ mod unix_supervisor {
             let _ = getrandom::getrandom(&mut xauth_cookie);
             prepare_browser_filesystem(&xauth_cookie)?;
 
-            let (mut xvnc, mut openbox, mut mcp) = spawn_browser_stack(&token).await?;
+            let (mut xorg, mut stream, mut openbox, mut mcp) = spawn_browser_stack(&token).await?;
 
             tokio::spawn(async move {
                 loop {
                     tokio::select! {
                         changed = shutdown_rx.changed() => {
                             if changed.is_err() || *shutdown_rx.borrow() {
-                                terminate_browser_children(&mut xvnc, &mut openbox, &mut mcp).await;
+                                terminate_browser_children(&mut xorg, &mut stream, &mut openbox, &mut mcp).await;
                                 break;
                             }
                         }
-                        _ = xvnc.wait() => {
+                        _ = xorg.wait() => {
                             if *shutdown_rx.borrow() {
                                 break;
                             }
-                            tracing::warn!("Xtigervnc exited unexpectedly; restarting browser stack");
-                            terminate_browser_children(&mut xvnc, &mut openbox, &mut mcp).await;
+                            tracing::warn!("Xorg exited unexpectedly; restarting browser stack");
+                            terminate_browser_children(&mut xorg, &mut stream, &mut openbox, &mut mcp).await;
                             tokio::time::sleep(Duration::from_millis(500)).await;
                             let _ = prepare_browser_filesystem(&xauth_cookie);
-                            if let Ok((nx, no, nm)) = spawn_browser_stack(&token).await {
-                                xvnc = nx;
+                            if let Ok((nx, ns, no, nm)) = spawn_browser_stack(&token).await {
+                                xorg = nx;
+                                stream = ns;
+                                openbox = no;
+                                mcp = nm;
+                            }
+                        }
+                        _ = stream.wait() => {
+                            if *shutdown_rx.borrow() {
+                                break;
+                            }
+                            tracing::warn!("browser-stream daemon exited unexpectedly; restarting browser stack");
+                            terminate_browser_children(&mut xorg, &mut stream, &mut openbox, &mut mcp).await;
+                            tokio::time::sleep(Duration::from_millis(500)).await;
+                            let _ = prepare_browser_filesystem(&xauth_cookie);
+                            if let Ok((nx, ns, no, nm)) = spawn_browser_stack(&token).await {
+                                xorg = nx;
+                                stream = ns;
                                 openbox = no;
                                 mcp = nm;
                             }
@@ -1397,11 +1289,12 @@ mod unix_supervisor {
                                 break;
                             }
                             tracing::warn!("@playwright/mcp exited unexpectedly; restarting browser stack");
-                            terminate_browser_children(&mut xvnc, &mut openbox, &mut mcp).await;
+                            terminate_browser_children(&mut xorg, &mut stream, &mut openbox, &mut mcp).await;
                             tokio::time::sleep(Duration::from_millis(500)).await;
                             let _ = prepare_browser_filesystem(&xauth_cookie);
-                            if let Ok((nx, no, nm)) = spawn_browser_stack(&token).await {
-                                xvnc = nx;
+                            if let Ok((nx, ns, no, nm)) = spawn_browser_stack(&token).await {
+                                xorg = nx;
+                                stream = ns;
                                 openbox = no;
                                 mcp = nm;
                             }
@@ -1463,6 +1356,7 @@ mod unix_supervisor {
             tokio::process::Child,
             tokio::process::Child,
             tokio::process::Child,
+            tokio::process::Child,
         ),
         String,
     > {
@@ -1475,33 +1369,36 @@ mod unix_supervisor {
             ("GTK_THEME", "Adwaita:dark"),
             ("PLAYWRIGHT_MCP_ALLOWED_HOSTS", "*"),
             ("PLAYWRIGHT_MCP_OUTPUT_DIR", "/tmp/playwright-mcp-output"),
+            (
+                KREWOS_BROWSER_STREAM_SOCKET_ENV,
+                DEFAULT_BROWSER_STREAM_SOCKET,
+            ),
             (crate::mcp_config::KREWOS_BROWSER_MCP_TOKEN_ENV, mcp_token),
         ];
 
-        let xvnc = spawn_as_user(
-            "/usr/bin/Xtigervnc",
+        let xorg = spawn_as_user(
+            "/usr/lib/xorg/Xorg",
             &[
                 ":99",
-                "-desktop",
-                "KrewOS Browser",
-                "-geometry",
-                "1920x1080",
-                "-depth",
-                "24",
-                "-FrameRate",
-                "60",
-                "-rfbunixpath",
-                DEFAULT_BROWSER_VNC_SOCKET,
-                "-rfbport",
-                "-1",
-                "-SecurityTypes",
-                "None",
-                "-AlwaysShared",
-                "-AcceptSetDesktopSize=1",
-                "-AcceptCutText=1",
-                "-SendCutText=1",
+                "-nolisten",
+                "tcp",
+                "-noreset",
+                "-config",
+                DEFAULT_BROWSER_XORG_CONF,
+                "-logfile",
+                "/tmp/krewos-xorg.log",
                 "-auth",
                 DEFAULT_BROWSER_XAUTHORITY,
+                "+extension",
+                "RANDR",
+                "+extension",
+                "DAMAGE",
+                "+extension",
+                "MIT-SHM",
+                "+extension",
+                "XTEST",
+                "+extension",
+                "XFIXES",
             ],
             DEFAULT_BROWSER_UID,
             DEFAULT_BROWSER_GID,
@@ -1509,16 +1406,27 @@ mod unix_supervisor {
         )?;
 
         for _ in 0..50 {
-            if Path::new("/tmp/.X11-unix/X99").exists()
-                && Path::new(DEFAULT_BROWSER_VNC_SOCKET).exists()
-            {
-                let _ = run_as_uid_gid(
-                    DEFAULT_BROWSER_UID,
-                    DEFAULT_BROWSER_GID,
-                    r#"chmod 0660 -- "$1""#,
-                    &[DEFAULT_BROWSER_VNC_SOCKET],
-                    None,
-                );
+            if Path::new("/tmp/.X11-unix/X99").exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        let krewos_bin = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.to_str().map(str::to_owned))
+            .unwrap_or_else(|| "/usr/local/bin/krewos".to_string());
+        let stream = spawn_as_user_io(
+            &krewos_bin,
+            &["--browser-stream"],
+            DEFAULT_BROWSER_UID,
+            DEFAULT_BROWSER_GID,
+            &base_env,
+            Stdio::inherit(),
+        )?;
+
+        for _ in 0..50 {
+            if Path::new(DEFAULT_BROWSER_STREAM_SOCKET).exists() {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1569,17 +1477,19 @@ mod unix_supervisor {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
 
-        Ok((xvnc, openbox, mcp))
+        Ok((xorg, stream, openbox, mcp))
     }
 
     async fn terminate_browser_children(
-        xvnc: &mut tokio::process::Child,
+        xorg: &mut tokio::process::Child,
+        stream: &mut tokio::process::Child,
         openbox: &mut tokio::process::Child,
         mcp: &mut tokio::process::Child,
     ) {
         let _ = mcp.kill().await;
         let _ = openbox.kill().await;
-        let _ = xvnc.kill().await;
+        let _ = stream.kill().await;
+        let _ = xorg.kill().await;
         if let Ok(entries) = std::fs::read_dir("/proc") {
             for entry in entries.flatten() {
                 let status_path = entry.path().join("status");
@@ -1667,18 +1577,31 @@ mod tests {
     }
 
     #[test]
-    fn gtk_settings_and_novnc_hide_window_controls_and_forward_panel_shortcut() {
+    fn gtk_settings_xorg_dummy_and_lossless_viewer_satisfy_contracts() {
         assert!(
             GTK_SETTINGS_INI.contains("gtk-decoration-layout=:")
                 && GTK_SETTINGS_INI.contains("gtk-application-prefer-dark-theme=1"),
             "GTK settings must disable Linux CSD window controls while keeping dark theme"
         );
         assert!(
-            NOVNC_INDEX_HTML.contains("krewos:toggle-panel")
-                && NOVNC_INDEX_HTML.contains("key === \"j\"")
-                && NOVNC_INDEX_HTML.contains("key === \"`\"")
-                && NOVNC_INDEX_HTML.contains("#06070a"),
-            "noVNC landing page must use --bg-canvas (#06070a) and forward Ctrl+J / Cmd+J and Ctrl+` / Cmd+` to the parent shell"
+            XORG_DUMMY_CONF.contains("Driver \"dummy\"")
+                && XORG_DUMMY_CONF.contains("Virtual 3840 2160"),
+            "Xorg dummy config must enable dynamic XRandR up to 4K"
+        );
+        assert!(
+            BROWSER_STREAM_INDEX_HTML.contains("createImageBitmap")
+                && BROWSER_STREAM_INDEX_HTML.contains("FRAME_OP_COPY_RECT")
+                && BROWSER_STREAM_INDEX_HTML.contains("TAG_C2S_FRAME_ACK")
+                && !BROWSER_STREAM_INDEX_HTML.contains("VideoDecoder")
+                && BROWSER_STREAM_INDEX_HTML.contains("/browser/stream")
+                && BROWSER_STREAM_INDEX_HTML.contains("krewos:toggle-panel")
+                && BROWSER_STREAM_INDEX_HTML.contains("krewos:browser-clipboard")
+                && BROWSER_STREAM_INDEX_HTML.contains("krewos:host-clipboard")
+                && !BROWSER_STREAM_INDEX_HTML.contains("readText")
+                && BROWSER_STREAM_INDEX_HTML.contains("lower === \"j\"")
+                && BROWSER_STREAM_INDEX_HTML.contains("lower === \"`\"")
+                && BROWSER_STREAM_INDEX_HTML.contains("#06070a"),
+            "native lossless viewer must use --bg-canvas (#06070a), connect to /browser/stream with CopyRect + FrameAck (no VideoDecoder), bridge clipboard without readText, and forward Ctrl+J / Ctrl+` toggle shortcuts"
         );
     }
 
@@ -1772,46 +1695,56 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn browser_websockify_bridges_binary_frames_bidirectionally() {
-        let (ws_client, ws_server) = tokio::io::duplex(4096);
-        let (mut vnc_server, vnc_client) = tokio::io::duplex(4096);
+    async fn browser_stream_bridges_framed_binary_messages_bidirectionally() {
+        let (ws_client, ws_server) = tokio::io::duplex(8192);
+        let (mut daemon_side, bridge_side) = tokio::io::duplex(8192);
 
         let bridge = tokio::spawn(async move {
-            bridge_websocket_and_vnc(ws_server, vnc_client)
+            bridge_websocket_and_framed_stream(ws_server, bridge_side)
                 .await
                 .expect("bridge ok");
         });
 
         let (mut ws_rx, mut ws_tx) = tokio::io::split(ws_client);
 
-        // 1. VNC server sends RFB banner -> client receives unmasked binary WebSocket frame (0x82)
-        vnc_server
-            .write_all(b"RFB 003.008\n")
+        // 1. Daemon sends length-prefixed ServerInfo -> client receives single binary WS frame (0x82)
+        let s2c_payload = crate::browser_stream::protocol::S2CMessage::ServerInfo {
+            width: 2058,
+            height: 958,
+            scale_milli: 1000,
+        }
+        .encode();
+        write_framed_packet(&mut daemon_side, &s2c_payload)
             .await
-            .expect("vnc write");
+            .expect("daemon write");
         let mut frame_hdr = [0u8; 2];
         ws_rx.read_exact(&mut frame_hdr).await.expect("ws hdr");
         assert_eq!(frame_hdr[0], 0x82);
-        assert_eq!(frame_hdr[1] as usize, b"RFB 003.008\n".len());
+        assert_eq!(frame_hdr[1] as usize, s2c_payload.len());
         let mut payload = vec![0u8; frame_hdr[1] as usize];
         ws_rx.read_exact(&mut payload).await.expect("ws payload");
-        assert_eq!(&payload, b"RFB 003.008\n");
+        assert_eq!(payload, s2c_payload);
 
-        // 2. Client sends masked binary frame -> VNC server receives unmasked bytes
+        // 2. Client sends masked binary Wheel frame -> daemon receives exact length-prefixed packet
         let mask = [0x12, 0x34, 0x56, 0x78];
-        let plain = b"ClientInit";
-        let mut masked_frame = vec![0x82, 0x80 | (plain.len() as u8)];
+        let c2s_payload = crate::browser_stream::protocol::C2SMessage::Wheel {
+            x: 640,
+            y: 480,
+            steps_x: 0,
+            steps_y: 3,
+        }
+        .encode();
+        let mut masked_frame = vec![0x82, 0x80 | (c2s_payload.len() as u8)];
         masked_frame.extend_from_slice(&mask);
-        for (i, b) in plain.iter().enumerate() {
+        for (i, b) in c2s_payload.iter().enumerate() {
             masked_frame.push(b ^ mask[i & 3]);
         }
         ws_tx.write_all(&masked_frame).await.expect("ws write");
-        let mut vnc_recv = vec![0u8; plain.len()];
-        vnc_server
-            .read_exact(&mut vnc_recv)
+        let recv = read_framed_packet(&mut daemon_side, MAX_C2S_FRAME_BYTES)
             .await
-            .expect("vnc read");
-        assert_eq!(&vnc_recv, plain);
+            .expect("daemon read")
+            .expect("frame");
+        assert_eq!(recv, c2s_payload);
 
         // 3. Client sends close frame (0x88) -> bridge terminates cleanly
         ws_tx
@@ -1823,12 +1756,12 @@ mod tests {
 
     #[tokio::test]
     async fn bridge_websocket_rejects_unmasked_client_frames_and_oversized_control_frames() {
-        // Case 1: Unmasked client binary frame must be rejected without forwarding to VNC.
+        // Case 1: Unmasked client binary frame must be rejected without forwarding to daemon.
         {
             let (mut ws_client, ws_server) = tokio::io::duplex(4096);
-            let (mut vnc_server, vnc_client) = tokio::io::duplex(4096);
+            let (mut daemon_side, bridge_side) = tokio::io::duplex(4096);
             let bridge = tokio::spawn(async move {
-                let _ = bridge_websocket_and_vnc(ws_server, vnc_client).await;
+                let _ = bridge_websocket_and_framed_stream(ws_server, bridge_side).await;
             });
             // Unmasked binary frame: opcode=0x2, FIN=1, MASK=0, len=4
             ws_client
@@ -1840,16 +1773,16 @@ mod tests {
                 .expect("bridge did not terminate on unmasked frame")
                 .expect("bridge join");
             let mut leak = [0u8; 8];
-            let n = vnc_server.read(&mut leak).await.expect("vnc eof");
-            assert_eq!(n, 0, "unmasked client frame must never reach VNC socket");
+            let n = daemon_side.read(&mut leak).await.expect("daemon eof");
+            assert_eq!(n, 0, "unmasked client frame must never reach stream socket");
         }
 
         // Case 2: Masked Ping control frame with payload > 125 bytes (126 bytes) violates RFC 6455 §5.5.
         {
             let (mut ws_client, ws_server) = tokio::io::duplex(4096);
-            let (_vnc_server, vnc_client) = tokio::io::duplex(4096);
+            let (_daemon_side, bridge_side) = tokio::io::duplex(4096);
             let bridge = tokio::spawn(async move {
-                let _ = bridge_websocket_and_vnc(ws_server, vnc_client).await;
+                let _ = bridge_websocket_and_framed_stream(ws_server, bridge_side).await;
             });
             let mut bad_ping = vec![0x89, 0x80 | 126, 0x00, 126, 0xAA, 0xBB, 0xCC, 0xDD];
             bad_ping.extend_from_slice(&[0u8; 126]);
