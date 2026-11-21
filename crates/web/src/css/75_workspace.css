@@ -144,7 +144,7 @@
   border: 0;
   border-bottom: 1px solid var(--border-subtle);
   border-radius: 0;
-  background: var(--bg-surface);
+  background: var(--bg-canvas);
 }
 
 .workspace__crumbs {
@@ -239,7 +239,7 @@
   border: 0;
   border-bottom: 1px solid var(--border-subtle);
   border-radius: 0;
-  background: var(--bg-surface);
+  background: var(--bg-canvas);
 }
 
 .workspace__mkdir-form[hidden] {
@@ -292,13 +292,13 @@
 }
 
 .workspace__browser {
-  background: var(--bg-surface);
+  background: var(--bg-canvas);
   border-right: 1px solid var(--border-subtle);
   padding: 0.35rem 0.35rem 0.65rem;
 }
 
 .workspace__preview {
-  background: var(--bg-canvas);
+  background: var(--bg-surface);
   padding: 0.65rem 1.25rem 0.85rem;
 }
 
@@ -578,6 +578,12 @@
   overflow-x: auto;
   white-space: pre-wrap;
   word-break: break-word;
+}
+
+.workspace__markdown pre,
+.workspace__markdown .markdown-table {
+  background: var(--bg-recessed);
+  border-color: var(--border-subtle);
 }
 
 .workspace__raw {

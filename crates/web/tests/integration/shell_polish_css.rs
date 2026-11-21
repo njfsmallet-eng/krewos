@@ -708,6 +708,9 @@ fn panels_use_airy_borderless_glass_horizon_inputs_and_meridian_pills() {
         );
     }
 
+    // Monotonic left -> right luminance gradient across all 2-column tool views:
+    // Meridian (--bg-void #000000) -> left pane (--bg-canvas #06070a) -> right pane (--bg-surface #0a0b0f),
+    // with recessed wells (--bg-recessed #030406) inside the elevated right surface.
     for (selector, expected_bg, expected_divider) in [
         (
             ".terminal__stage {",
@@ -721,27 +724,27 @@ fn panels_use_airy_borderless_glass_horizon_inputs_and_meridian_pills() {
         ),
         (
             ".workspace__bar {",
-            "background: var(--bg-surface);",
+            "background: var(--bg-canvas);",
             "border-bottom: 1px solid var(--border-subtle);",
         ),
         (
             ".workspace__browser {",
-            "background: var(--bg-surface);",
+            "background: var(--bg-canvas);",
             "border-right: 1px solid var(--border-subtle);",
         ),
         (
             "\n\n.workspace__preview {",
-            "background: var(--bg-canvas);",
+            "background: var(--bg-surface);",
             "",
         ),
         (
             "\n\n.routines__list-pane {",
-            "background: var(--bg-surface);",
+            "background: var(--bg-canvas);",
             "border-right: 1px solid var(--border-subtle);",
         ),
         (
             "\n\n.routines__detail-pane {",
-            "background: var(--bg-canvas);",
+            "background: var(--bg-surface);",
             "",
         ),
     ] {

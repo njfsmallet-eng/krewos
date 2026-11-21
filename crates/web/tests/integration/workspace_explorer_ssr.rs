@@ -93,8 +93,9 @@ fn cosmos_renders_workspace_meridian_station_and_modal_dialog() {
     assert!(
         APP_CSS.contains(".workspace__icon-btn--danger {\n  opacity: 0;\n  pointer-events: none;")
             && APP_CSS.contains(".workspace__row:hover .workspace__icon-btn--danger")
-            && APP_CSS.contains(".workspace__row:focus-within .workspace__icon-btn--danger"),
-        "Explorer delete (×) buttons must stay hidden at rest and reveal on row hover or keyboard focus"
+            && APP_CSS.contains(".workspace__row:focus-within .workspace__icon-btn--danger")
+            && APP_CSS.contains(".workspace__markdown pre,\n.workspace__markdown .markdown-table {\n  background: var(--bg-recessed);"),
+        "Explorer delete (×) buttons must stay hidden at rest and reveal on hover/focus, and Markdown code/table wells in the elevated right pane must use --bg-recessed"
     );
 }
 

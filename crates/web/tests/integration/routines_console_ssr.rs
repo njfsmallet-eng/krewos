@@ -93,11 +93,18 @@ fn cosmos_renders_routines_meridian_station_and_modal_dialog() {
         .nth(1)
         .and_then(|tail| tail.split('}').next())
         .expect(".routines__header rule");
+    let prompt_text_rule = APP_CSS
+        .split(".routines__prompt-text {")
+        .nth(1)
+        .and_then(|tail| tail.split('}').next())
+        .expect(".routines__prompt-text rule");
     assert!(
         routines_header_rule.contains("flex-wrap: nowrap;")
             && routines_header_rule.contains("height: 2.75rem;")
             && routines_header_rule.contains("padding: 0 0.75rem 0 0.85rem;")
             && routines_header_rule.contains("border-bottom: 1px solid var(--border-subtle);")
+            && prompt_text_rule.contains("background: var(--bg-recessed);")
+            && prompt_text_rule.contains("border: 1px solid var(--border-subtle);")
             && APP_CSS.contains(".routines__console .routines__close {\n  display: none;")
             && APP_CSS.contains("@media (max-width: 720px) {\n  .routines__console .routines__close {\n    display: grid;")
             && APP_CSS.contains(".routines__icon-btn--danger {\n  opacity: 0;\n  pointer-events: none;")

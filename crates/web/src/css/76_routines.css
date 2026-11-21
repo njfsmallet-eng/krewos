@@ -220,13 +220,13 @@
 }
 
 .routines__list-pane {
-  background: var(--bg-surface);
+  background: var(--bg-canvas);
   border-right: 1px solid var(--border-subtle);
   padding: 0.35rem 0.35rem 0.65rem;
 }
 
 .routines__detail-pane {
-  background: var(--bg-canvas);
+  background: var(--bg-surface);
   padding: 0.7rem 1.35rem 0.85rem;
 }
 
@@ -585,9 +585,9 @@
 .routines__prompt-text {
   margin: 0;
   padding: 0.65rem 0.75rem;
-  border: 0;
+  border: 1px solid var(--border-subtle);
   border-radius: calc(var(--radius) * 0.75);
-  background: rgb(255 255 255 / 0.025);
+  background: var(--bg-recessed);
   color: var(--ink);
   font-size: 0.78rem;
   line-height: 1.45;
