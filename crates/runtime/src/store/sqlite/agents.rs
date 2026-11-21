@@ -116,10 +116,33 @@ pub fn prepare_agent_display_name(name: &str) -> Result<String, StoreError> {
     Ok(nfc)
 }
 
-/// NFC-normalized trim + lowercase for case-insensitive agent name comparison.
-pub fn normalize_agent_name(name: &str) -> String {
+/// Unicode combining diacritical marks folded out during case- and accent-insensitive
+/// agent name matching (`Élodie`, `E\u{0301}lodie`, `elodie` → `elodie`), while keeping
+/// non-diacritic scripts (CJK, Hangul, Japanese dakuten, emoji) distinct.
+pub fn is_agent_name_combining_diacritic(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0300}'..='\u{036F}'
+            | '\u{1AB0}'..='\u{1AFF}'
+            | '\u{1DC0}'..='\u{1DFF}'
+            | '\u{FE20}'..='\u{FE2F}'
+    )
+}
+
+/// Diacritic-folded, NFC-normalized lowercase without trimming (used by `@mention` prefix windows).
+pub fn normalize_agent_name_no_trim(name: &str) -> String {
     use unicode_normalization::UnicodeNormalization;
-    name.trim().nfc().collect::<String>().to_lowercase()
+    name.nfd()
+        .filter(|c| !is_agent_name_combining_diacritic(*c))
+        .nfc()
+        .collect::<String>()
+        .to_lowercase()
+}
+
+/// Diacritic-folded, NFC-normalized trim + lowercase for case- and accent-insensitive
+/// agent name uniqueness and resolution (`Élodie`, `E\u{0301}lodie`, `elodie` → `elodie`).
+pub fn normalize_agent_name(name: &str) -> String {
+    normalize_agent_name_no_trim(name.trim())
 }
 
 /// Soft slug from a display name (`Research Bot` → `research-bot`, `Élodie` → `elodie`).

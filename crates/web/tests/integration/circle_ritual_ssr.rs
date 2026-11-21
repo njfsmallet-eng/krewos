@@ -438,3 +438,56 @@ fn navigating_to_cosmos_or_closing_circle_console_clears_council_preview_and_res
         "62_orrery.js must self-heal stale councilPreviewMembers when #circle-form is closed and resync field haloStars after intimate navigation"
     );
 }
+
+#[test]
+fn circle_forms_render_inline_alerts_for_member_count_and_title_refusals() {
+    use krewos_web::bootstrap::{CircleSummary, UiNotice};
+
+    let mut bootstrap = crew();
+    bootstrap.circles.push(CircleSummary {
+        id: "t1".into(),
+        title: "Lab".into(),
+        member_ids: vec!["rook".into(), "iris".into()],
+    });
+    let html = cosmos_html(&bootstrap);
+
+    // Check both New Circle (#circle-form) and Reshape Circle (data-circle-rename-form).
+    for (label, section_marker) in [
+        ("new circle", "data-group-create-form"),
+        ("reshape circle", "data-circle-rename-form"),
+    ] {
+        let start = html
+            .find(section_marker)
+            .unwrap_or_else(|| panic!("missing {label}"));
+        let end = html[start..].find("</form>").expect("form end") + start;
+        let form = &html[start..end];
+        for (kind, needle) in [
+            ("members", UiNotice::CircleRejected.message()),
+            ("title", "Circle name is invalid"),
+            ("rejected", "This circle could not be saved"),
+        ] {
+            let marker = format!("data-circle-form-error=\"{kind}\"");
+            let at = form
+                .find(&marker)
+                .unwrap_or_else(|| panic!("{label} missing {marker}: {form}"));
+            let p_start = form[..at].rfind("<p").expect("p start");
+            let p_end = form[at..].find("</p>").expect("p end") + at + 4;
+            let alert = &form[p_start..p_end];
+            assert!(
+                alert.contains("class=\"genesis__error\"")
+                    && alert.contains("role=\"alert\"")
+                    && alert.contains("hidden")
+                    && alert.contains(needle),
+                "{label} alert {kind} mismatch: {alert}"
+            );
+        }
+    }
+
+    let circles = module("90_circles");
+    assert!(
+        circles.contains("data-circle-form-error")
+            && circles.contains("clearCircleFormError")
+            && circles.contains("showCircleFormError"),
+        "90_circles.js must toggle server-rendered inline error alerts for circle create/rename refusals"
+    );
+}

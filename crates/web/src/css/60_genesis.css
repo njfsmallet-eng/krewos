@@ -424,6 +424,12 @@
   box-shadow: 0 0 0 1px hsl(var(--sigil-hue, 200) 75% 60% / 0.18);
 }
 
+.genesis__field input[aria-invalid="true"] {
+  border-color: hsl(0 75% 62%);
+  box-shadow: 0 0 0 1px hsl(0 75% 62% / 0.32);
+  animation: mc-shiver 360ms var(--ease-out);
+}
+
 .genesis__field :is(input, textarea)::placeholder {
   font-family: var(--font);
   letter-spacing: normal;

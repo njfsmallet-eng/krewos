@@ -71,6 +71,34 @@ async fn nfd_and_nfc_elodie_collide_with_409() {
 }
 
 #[tokio::test]
+async fn diacritic_folded_agent_names_collide_with_409() {
+    let app = app("diacritic-fold");
+
+    let (status, body) = post_agent(&app, json!({ "name": "Élodie" })).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["id"].as_str(), Some("elodie"));
+
+    for duplicate in ["elodie", "ELODIE", "Elodie", "E\u{0301}lodie", "ÉLODIE"] {
+        let (status, dup) = post_agent(&app, json!({ "name": duplicate })).await;
+        assert_eq!(
+            status,
+            StatusCode::CONFLICT,
+            "expected 409 for duplicate {duplicate:?}, got {status} {dup}"
+        );
+        assert_eq!(dup["error"].as_str(), Some("agent_name_taken"));
+    }
+
+    // Reverse direction: unaccented first, then accented variant collides.
+    let (status, francois) = post_agent(&app, json!({ "name": "Francois" })).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(francois["id"].as_str(), Some("francois"));
+
+    let (status, dup) = post_agent(&app, json!({ "name": "François" })).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(dup["error"].as_str(), Some("agent_name_taken"));
+}
+
+#[tokio::test]
 async fn empty_or_whitespace_name_is_invalid_name_not_json_error() {
     let app = app("empty");
     for name in ["", "   ", "\t"] {

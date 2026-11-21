@@ -6,7 +6,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub use agents::{
     AGENT_DISPLAY_NAME_MAX_LEN, Agent, AgentProfilePatch, DEFAULT_AGENT_SANDBOX_UID_BASE,
-    NewAgentProfile, agent_slug_from_name, normalize_agent_name, prepare_agent_display_name,
+    NewAgentProfile, agent_slug_from_name, is_agent_name_combining_diacritic, normalize_agent_name,
+    normalize_agent_name_no_trim, prepare_agent_display_name,
 };
 pub use attachments::{ATTACHMENTS_DIR_NAME, AttachmentPurgeReport, AttachmentRef, AttachmentRow};
 pub use dream_cursor::{DreamPeerRow, DreamThreadRow};
@@ -700,7 +701,7 @@ mod migration_tests {
     fn schema_versions_are_recorded_once_and_survive_reopen() {
         let (dir, store) = fixture();
         store.migrate().expect("migrate");
-        assert_eq!(store.schema_version().expect("version"), 10);
+        assert_eq!(store.schema_version().expect("version"), 11);
         let count = || {
             store
                 .conn
@@ -709,12 +710,42 @@ mod migration_tests {
                 })
                 .expect("history")
         };
-        assert_eq!(count(), 10);
+        assert_eq!(count(), 11);
         store.migrate().expect("repeat");
-        assert_eq!(count(), 10);
+        assert_eq!(count(), 11);
         drop(store);
         let reopened = SqliteStore::open(dir.path().join("test.sqlite")).expect("reopen");
-        assert_eq!(reopened.schema_version().expect("version"), 10);
+        assert_eq!(reopened.schema_version().expect("version"), 11);
+    }
+
+    #[test]
+    fn v10_accented_agent_migrates_to_v11_diacritic_folded_uniqueness() {
+        let (_dir, store) = fixture();
+        store.migrate().expect("migrate");
+        store.create_agent("Élodie").expect("create Élodie");
+        // Simulate a v10 database whose row still holds pre-v11 NFC-only `élodie`.
+        store
+            .conn
+            .execute(
+                "UPDATE agents SET name_normalized = 'élodie' WHERE id = 'elodie'",
+                [],
+            )
+            .expect("seed v10 normalized name");
+        store
+            .conn
+            .execute("DELETE FROM schema_migrations WHERE version = 11", [])
+            .expect("rewind journal to v10");
+        store
+            .conn
+            .pragma_update(None, "user_version", 10)
+            .expect("rewind user_version to v10");
+
+        store.migrate().expect("upgrade v10 -> v11");
+        assert_eq!(store.schema_version().expect("version"), 11);
+        assert!(matches!(
+            store.create_agent("elodie"),
+            Err(StoreError::AgentNameTaken { existing_name }) if existing_name == "Élodie"
+        ));
     }
 
     #[test]
@@ -791,7 +822,7 @@ mod migration_tests {
             1
         );
         store.migrate().expect("retry");
-        assert_eq!(store.schema_version().expect("version"), 10);
+        assert_eq!(store.schema_version().expect("version"), 11);
     }
 
     #[test]
@@ -802,7 +833,7 @@ mod migration_tests {
         assert!(store.table_exists("agents").expect("agents"));
         assert!(!store.table_exists("auth_sessions").expect("sessions"));
         store.migrate().expect("resume");
-        assert_eq!(store.schema_version().expect("version"), 10);
+        assert_eq!(store.schema_version().expect("version"), 11);
     }
 
     #[test]
@@ -848,7 +879,7 @@ mod migration_tests {
             )
             .expect("history");
         assert_eq!(name, "unknown_history");
-        assert_eq!(store.schema_version().expect("version"), 10);
+        assert_eq!(store.schema_version().expect("version"), 11);
     }
 
     #[test]
@@ -896,14 +927,14 @@ mod migration_tests {
                 assert_eq!(handle.join().expect("thread"), Ok(()));
             }
             let audit = SqliteStore::open(dir.path().join("test.sqlite")).expect("audit");
-            assert_eq!(audit.schema_version().expect("version"), 10);
+            assert_eq!(audit.schema_version().expect("version"), 11);
             assert_eq!(
                 audit
                     .conn
                     .query_row("SELECT COUNT(*) FROM schema_migrations", [], |row| row
                         .get::<_, i64>(0))
                     .expect("journal"),
-                10
+                11
             );
         }
     }

@@ -177,6 +177,39 @@
     });
   }
 
+  function clearCircleFormError(form) {
+    if (!form) return;
+    for (const alert of $$("[data-circle-form-error]", form)) {
+      alert.hidden = true;
+    }
+  }
+
+  function showCircleFormError(form, reply, members) {
+    clearCircleFormError(form);
+    const detail =
+      reply && reply.json && typeof reply.json.detail === "string"
+        ? reply.json.detail.toLowerCase()
+        : "";
+    const memberCountInvalid =
+      Array.isArray(members) && (members.length < 2 || members.length > 6);
+    let kind = "rejected";
+    if (memberCountInvalid || detail.includes("member")) {
+      kind = "members";
+    } else if (detail.includes("title")) {
+      kind = "title";
+    }
+    const alert =
+      $(`[data-circle-form-error="${kind}"]`, form) ||
+      $("[data-circle-form-error=\"rejected\"]", form);
+    if (alert) {
+      alert.hidden = false;
+      if (typeof alert.scrollIntoView === "function") {
+        alert.scrollIntoView({ block: "nearest" });
+      }
+    }
+    return kind;
+  }
+
   async function formCircle(form) {
     if (form.dataset.circleSubmitting) return;
     for (const sunInput of $$("input[name=\"members\"][data-sun-member]", form)) {
@@ -185,6 +218,7 @@
     const input = $("[data-circle-create-input]", form);
     const title = input ? input.value.trim() : "";
     const members = new FormData(form).getAll("members").map(String);
+    clearCircleFormError(form);
     form.dataset.circleSubmitting = "true";
     form.setAttribute("aria-busy", "true");
     const reply = await postJson(form.getAttribute("data-group-create-post-path") || "", {
@@ -208,9 +242,14 @@
       await navigate(`/?circle=${encodeURIComponent(id)}`, "push");
       return;
     }
+    const kind = showCircleFormError(form, reply, members);
     if (input) {
-      input.setAttribute("aria-invalid", "true");
-      input.focus();
+      if (kind === "title" || kind === "rejected") {
+        input.setAttribute("aria-invalid", "true");
+        input.focus();
+      } else {
+        input.removeAttribute("aria-invalid");
+      }
     }
     form.setAttribute("aria-invalid", "true");
   }
@@ -644,6 +683,7 @@
     if (!link || !form || !input) return;
     form.reset();
     askCircleDelete(row, false, false);
+    clearCircleFormError(form);
     input.removeAttribute("aria-invalid");
     form.removeAttribute("aria-invalid");
     link.setAttribute("data-tool-open", "");
@@ -702,6 +742,7 @@
     if (form) {
       form.reset();
       syncSeedMoons(form);
+      clearCircleFormError(form);
       form.removeAttribute("aria-invalid");
     }
     if (input) input.removeAttribute("aria-invalid");
@@ -734,6 +775,7 @@
       focusComposerMessage();
       return;
     }
+    clearCircleFormError(form);
     row.dataset.circleSubmitting = "true";
     row.setAttribute("aria-busy", "true");
     const reply = await sendJson("PATCH", row.getAttribute("data-circle-thread-path") || "", {
@@ -748,9 +790,14 @@
       return;
     }
     // Refused (too few/many members, too long, forbidden words…): keep what was chosen so it can be fixed.
-    input.setAttribute("aria-invalid", "true");
+    const kind = showCircleFormError(form, reply, members);
+    if (kind === "title" || kind === "rejected") {
+      input.setAttribute("aria-invalid", "true");
+      input.focus();
+    } else {
+      input.removeAttribute("aria-invalid");
+    }
     form.setAttribute("aria-invalid", "true");
-    input.focus();
   }
 
   async function deleteCircle(row) {
@@ -914,6 +961,7 @@
   function riseMoon(input) {
     const form = input.closest("[data-group-create-form], [data-circle-rename-form]");
     if (!form) return;
+    clearCircleFormError(form);
     form.removeAttribute("aria-invalid");
     const nameInput = $("[data-circle-rename-input], [data-circle-create-input]", form);
     if (nameInput) nameInput.removeAttribute("aria-invalid");
@@ -945,6 +993,7 @@
     if (form) {
       form.reset();
       syncSeedMoons(form);
+      clearCircleFormError(form);
       form.removeAttribute("aria-invalid");
     }
     syncCirclesMagnet();
@@ -975,6 +1024,7 @@
     if (form) {
       form.reset();
       syncSeedMoons(form);
+      clearCircleFormError(form);
       form.removeAttribute("aria-invalid");
       form.removeAttribute("aria-busy");
       delete form.dataset.circleSubmitting;
@@ -1113,6 +1163,7 @@
         input.removeAttribute("aria-invalid");
         const form = input.closest("[data-circle-rename-form], [data-group-create-form]");
         if (form) {
+          clearCircleFormError(form);
           form.removeAttribute("aria-invalid");
           syncSeedMoons(form);
         }
@@ -1258,6 +1309,7 @@
               box.checked = false;
             }
           }
+          clearCircleFormError(form);
           form.removeAttribute("aria-invalid");
           syncSeedMoons(form);
         }
@@ -1278,6 +1330,7 @@
               box.checked = false;
             }
           }
+          clearCircleFormError(form);
           form.removeAttribute("aria-invalid");
           syncSeedMoons(form);
         }

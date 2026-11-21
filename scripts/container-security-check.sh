@@ -151,14 +151,18 @@ if [[ "$run_brew" == 1 ]]; then
   check "brew install hello" as_agent "brew install hello >/dev/null && hello"
 fi
 
+container_pgrep() {
+  docker exec "$container" pgrep "$@" >/dev/null 2>&1
+}
+
 echo "-- in-container nginx & browser isolation"
-check "nginx worker runs as uid ${NGINX_UID}" docker exec "$container" pgrep -u "$NGINX_UID" nginx >/dev/null
+check "nginx worker runs as uid ${NGINX_UID}" container_pgrep -u "$NGINX_UID" nginx
 check "agent cannot access X11 display :99" agent_cannot 'DISPLAY=:99 xprop -root'
 check "agent cannot connect to raw CDP :9222" agent_cannot 'curl -fsS -m 2 http://127.0.0.1:9222/json/version'
 check "agent cannot call browser MCP :8931 without internal token" agent_cannot 'curl -fsS -m 2 http://127.0.0.1:8931/mcp'
-if docker exec "$container" pgrep -u "$BROWSER_UID" Xorg >/dev/null 2>&1; then
-  check "browser Xorg (dummy) runs as uid ${BROWSER_UID}" docker exec "$container" pgrep -u "$BROWSER_UID" Xorg >/dev/null
-  check "browser stream daemon runs as uid ${BROWSER_UID}" docker exec "$container" pgrep -u "$BROWSER_UID" -f 'krewos --browser-stream' >/dev/null
+if container_pgrep -u "$BROWSER_UID" Xorg; then
+  check "browser Xorg (dummy) runs as uid ${BROWSER_UID}" container_pgrep -u "$BROWSER_UID" Xorg
+  check "browser stream daemon runs as uid ${BROWSER_UID}" container_pgrep -u "$BROWSER_UID" -f 'krewos --browser-stream'
 fi
 
 echo "-- instance metadata (IMDS)"

@@ -19,7 +19,8 @@ pub use sqlite::{
     USER_MESSAGE_TURN_STATUS_UPSTREAM_FAILED, USER_MESSAGE_TURN_STATUS_UPSTREAM_RATE_LIMITED,
     USER_MESSAGE_TURN_STATUS_UPSTREAM_REJECTED_IMAGES,
     USER_MESSAGE_TURN_STATUS_UPSTREAM_UNAUTHORIZED, USER_MESSAGE_TURN_STATUS_UPSTREAM_UNREACHABLE,
-    Whisper, WhisperPage, agent_slug_from_name, compute_turn_request_hash, normalize_agent_name,
+    Whisper, WhisperPage, agent_slug_from_name, compute_turn_request_hash,
+    is_agent_name_combining_diacritic, normalize_agent_name, normalize_agent_name_no_trim,
     prepare_agent_display_name, store_timestamp_now,
 };
 

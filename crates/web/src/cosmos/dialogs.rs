@@ -588,6 +588,15 @@ pub fn genesis(bootstrap: &ShellBootstrap) -> impl IntoView + use<> {
                                     </div>
                                 </div>
                             </div>
+                            <p class="genesis__error" data-agent-create-error="name-taken" role="alert" hidden>
+                                {UiNotice::AgentNameTaken.message()}
+                            </p>
+                            <p class="genesis__error" data-agent-create-error="rejected" role="alert" hidden>
+                                {UiNotice::AgentRejected.message()}
+                            </p>
+                            <p class="genesis__error" data-agent-create-error="unavailable" role="alert" hidden>
+                                "Could not create the agent right now. Try again in a moment."
+                            </p>
                             <footer class="genesis__footer">
                                 <span class="genesis__footer-note">{footer_note}</span>
                                 <button type="submit" data-agent-create-submit class="genesis__submit">
@@ -878,6 +887,15 @@ pub fn circles_nav(bootstrap: &ShellBootstrap) -> impl IntoView + use<> {
                                     </div>
                                 </div>
                             </div>
+                            <p class="genesis__error" data-circle-form-error="members" role="alert" hidden>
+                                {UiNotice::CircleRejected.message()}
+                            </p>
+                            <p class="genesis__error" data-circle-form-error="title" role="alert" hidden>
+                                "Circle name is invalid: check its length and characters."
+                            </p>
+                            <p class="genesis__error" data-circle-form-error="rejected" role="alert" hidden>
+                                "This circle could not be saved. Check the name and selected crew."
+                            </p>
                             <footer class="genesis__footer">
                                 <span class="genesis__footer-note">"Shared group canal · Helios + selected crew"</span>
                                 <button type="submit" class="circle-form__submit">
@@ -1173,6 +1191,15 @@ fn circle_row(bootstrap: &ShellBootstrap, circle: &CircleSummary) -> impl IntoVi
                                 </div>
                             </div>
                         </div>
+                        <p class="genesis__error" data-circle-form-error="members" role="alert" hidden>
+                            {UiNotice::CircleRejected.message()}
+                        </p>
+                        <p class="genesis__error" data-circle-form-error="title" role="alert" hidden>
+                            "Circle name is invalid: check its length and characters."
+                        </p>
+                        <p class="genesis__error" data-circle-form-error="rejected" role="alert" hidden>
+                            "This circle could not be saved. Check the name and selected crew."
+                        </p>
                         <footer class="genesis__footer genesis__footer--edit">
                             <div class="circles__fade" data-circle-fade>
                                 <button

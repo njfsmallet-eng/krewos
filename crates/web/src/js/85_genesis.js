@@ -210,6 +210,42 @@
     }
   }
 
+  function clearGenesisCreateError(form) {
+    if (!form) return;
+    for (const alert of $$("[data-agent-create-error]", form)) {
+      alert.hidden = true;
+    }
+    $("[data-agent-create-name]", form)?.removeAttribute("aria-invalid");
+  }
+
+  function showGenesisCreateError(form, reply) {
+    clearGenesisCreateError(form);
+    const apiError = reply && reply.json ? reply.json.error : "";
+    let kind = "rejected";
+    if (reply && (reply.status === 409 || apiError === "agent_name_taken")) {
+      kind = "name-taken";
+    } else if (reply && reply.status === 503) {
+      kind = "unavailable";
+    }
+    const alert =
+      $(`[data-agent-create-error="${kind}"]`, form) ||
+      $("[data-agent-create-error=\"rejected\"]", form);
+    if (!alert) return false;
+    alert.hidden = false;
+    if (kind === "name-taken" || apiError === "invalid_name") {
+      const nameInput = $("[data-agent-create-name]", form);
+      if (nameInput) {
+        nameInput.setAttribute("aria-invalid", "true");
+        nameInput.focus();
+        if (typeof nameInput.select === "function") nameInput.select();
+      }
+    }
+    if (typeof alert.scrollIntoView === "function") {
+      alert.scrollIntoView({ block: "nearest" });
+    }
+    return true;
+  }
+
   async function giveBirth(form) {
     const data = new FormData(form);
     const body = { name: String(data.get("name") || "") };
@@ -218,11 +254,15 @@
       if (value) body[key] = value;
     }
     body.persona = personaOf(form);
+    clearGenesisCreateError(form);
     form.setAttribute("aria-busy", "true");
     const reply = await postJson(form.getAttribute("data-agent-create-post-path") || "", body);
     form.removeAttribute("aria-busy");
-    const id = reply.ok && reply.json ? reply.json.id : null;
-    // Without a created id, let the native post / redirect / get show the server's verdict.
+    if (!reply.ok) {
+      if (!showGenesisCreateError(form, reply)) form.submit();
+      return;
+    }
+    const id = reply.json ? reply.json.id : null;
     if (typeof id !== "string" || !(await navigate(`/?agent=${encodeURIComponent(id)}`, "push"))) {
       form.submit();
       return;
@@ -298,6 +338,7 @@
     const dialog = $("[data-genesis-dialog]", ritual);
     if (!dialog) return false;
     const form = $("[data-agent-create-form]", dialog);
+    clearGenesisCreateError(form);
     if (cosmosData("data-crew-empty") === "true") {
       ritual.open = true;
       if (form) previewDials(form);
@@ -327,6 +368,7 @@
       genesisReopening = false;
       return;
     }
+    clearGenesisCreateError($("[data-agent-create-form]", dialog));
     const close = $("[data-genesis-close]", dialog);
     if (close) close.hidden = true;
     dialog.show();
@@ -454,12 +496,16 @@
     );
     document.addEventListener("input", (event) => {
       const input = event.target;
-      if (!(input instanceof HTMLInputElement)) return;
+      if (!(input instanceof HTMLInputElement) && !(input instanceof HTMLTextAreaElement)) return;
       const form = input.closest("[data-genesis-form]");
       if (!form) return;
+      if (form.matches("[data-agent-create-form]")) {
+        clearGenesisCreateError(form);
+      }
       if (
-        input.matches("[data-genesis-trait], [data-genesis-body], [data-genesis-moons], [data-agent-create-name]") ||
-        input.name === "title"
+        input instanceof HTMLInputElement &&
+        (input.matches("[data-genesis-trait], [data-genesis-body], [data-genesis-moons], [data-agent-create-name]") ||
+          input.name === "title")
       ) {
         previewDials(form);
       }

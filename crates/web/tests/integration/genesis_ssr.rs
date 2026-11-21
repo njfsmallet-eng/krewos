@@ -406,3 +406,55 @@ fn genesis_and_reshape_offer_profile_refine_button_wired_to_optimize_api() {
         "85_genesis.js must handle the profile refine button and POST to data-genesis-optimize-path"
     );
 }
+
+#[test]
+fn genesis_form_renders_inline_alerts_and_stays_open_on_refusal() {
+    use krewos_web::bootstrap::UiNotice;
+    use krewos_web::shell_progressive::SHELL_JS_MODULES;
+    use krewos_web::styles::APP_CSS;
+
+    let html = cosmos_html(&ShellBootstrap::default());
+    let start = html.find("data-agent-create-form").expect("create form");
+    let end = html[start..].find("</form>").expect("form end") + start;
+    let form = &html[start..end];
+
+    for (kind, expected_msg) in [
+        ("name-taken", UiNotice::AgentNameTaken.message()),
+        ("rejected", UiNotice::AgentRejected.message()),
+        (
+            "unavailable",
+            "Could not create the agent right now. Try again in a moment.",
+        ),
+    ] {
+        let marker = format!("data-agent-create-error=\"{kind}\"");
+        let at = form
+            .find(&marker)
+            .unwrap_or_else(|| panic!("missing {marker} in genesis form: {form}"));
+        let p_start = form[..at].rfind("<p").expect("p start");
+        let p_end = form[at..].find("</p>").expect("p end") + at + 4;
+        let alert = &form[p_start..p_end];
+        assert!(
+            alert.contains("class=\"genesis__error\"")
+                && alert.contains("role=\"alert\"")
+                && alert.contains("hidden")
+                && alert.contains(expected_msg),
+            "inline genesis alert {kind} mismatch: {alert}"
+        );
+    }
+
+    let genesis_js = SHELL_JS_MODULES
+        .iter()
+        .find(|(file, _)| file.starts_with("85_genesis"))
+        .map(|(_, src)| *src)
+        .expect("85_genesis.js");
+    assert!(
+        genesis_js.contains("data-agent-create-error")
+            && genesis_js.contains("agent_name_taken")
+            && genesis_js.contains("aria-invalid"),
+        "85_genesis.js must display inline alerts and keep Genesis open on 409/400 refusals"
+    );
+    assert!(
+        APP_CSS.contains(".genesis__field input[aria-invalid=\"true\"]"),
+        "60_genesis.css must style invalid genesis inputs"
+    );
+}

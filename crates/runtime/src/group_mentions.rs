@@ -5,7 +5,10 @@ use std::path::Path;
 
 use crate::agent_identity::{AgentIdentityProfile, sentence};
 use crate::skills::discover_agent_skills;
-use crate::store::{Message, MessageRole, SqliteStore, StoreError, normalize_agent_name};
+use crate::store::{
+    Message, MessageRole, SqliteStore, StoreError, is_agent_name_combining_diacritic,
+    normalize_agent_name, normalize_agent_name_no_trim,
+};
 
 /// Soft system hint when this member was explicitly `@mentioned`.
 pub const GROUP_MENTIONED_SYSTEM_HINT: &str = "You were @mentioned: the user is asking you directly. If the request requires a workspace skill (/...) owned by another member in Group members and not by you, do not execute their skill's task yourself—delegate it to that member with send_to_agent (priority true) or build on their reply if they already posted. Otherwise answer the request yourself. Stay silent only if another member has already fully answered it.";
@@ -554,13 +557,12 @@ fn mention_trailing_boundary(ch: char) -> bool {
     )
 }
 
-/// NFC + lowercase for mention-window comparison (no trim — leading spaces must not collapse).
+/// Diacritic-folded NFC + lowercase for mention-window comparison (no trim — leading spaces must not collapse).
 fn normalize_mention_window(s: &str) -> String {
-    use unicode_normalization::UnicodeNormalization;
-    s.nfc().collect::<String>().to_lowercase()
+    normalize_agent_name_no_trim(s)
 }
 
-/// Returns byte length of `hay` prefix that equals `display_name` (Unicode case-insensitive), or 0.
+/// Returns byte length of `hay` prefix that equals `display_name` (case- and accent-insensitive), or 0.
 fn match_display_name_prefix(hay: &str, display_name: &str) -> usize {
     if display_name.is_empty() {
         return 0;
@@ -574,13 +576,21 @@ fn match_display_name_prefix(hay: &str, display_name: &str) -> usize {
         if window_chars > max_window_chars {
             return 0;
         }
-        let end_byte = byte_idx + ch.len_utf8();
+        let mut end_byte = byte_idx + ch.len_utf8();
         let prefix = match hay.get(..end_byte) {
             Some(prefix) => prefix,
             None => return 0,
         };
         let norm = normalize_mention_window(prefix);
         if norm == target {
+            // Consume any immediately following combining diacritics (e.g. NFD `Rene\u{0301}`).
+            while let Some(next_ch) = hay.get(end_byte..).and_then(|rest| rest.chars().next()) {
+                if is_agent_name_combining_diacritic(next_ch) {
+                    end_byte += next_ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
             return end_byte;
         }
         if norm.len() > target.len() {
@@ -1217,5 +1227,28 @@ said. Post only to add a fact, correction, or risk none of them gave; otherwise 
         assert_eq!(targets, vec!["quinn".to_string(), "morgan".to_string()]);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mentions_match_diacritic_folded_and_trailing_nfd_accents() {
+        let (ids, names) = members(&[("elodie", "Élodie"), ("rene", "René")]);
+        for msg in [
+            "@elodie check this",
+            "@Elodie, check this",
+            "@Élodie check this",
+            "@E\u{0301}lodie check this",
+        ] {
+            let found = resolve_group_mentions(msg, &ids, &names).target_member_ids;
+            assert_eq!(found, vec!["elodie".to_string()], "msg={msg:?}");
+        }
+        for msg in [
+            "@Rene, hello",
+            "@René, hello",
+            "@Rene\u{0301}, hello",
+            "@Rene\u{0301}",
+        ] {
+            let found = resolve_group_mentions(msg, &ids, &names).target_member_ids;
+            assert_eq!(found, vec!["rene".to_string()], "msg={msg:?}");
+        }
     }
 }
