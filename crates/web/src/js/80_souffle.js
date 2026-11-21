@@ -600,7 +600,6 @@
     if (attachmentIds.length) body.attachment_ids = attachmentIds;
     const pending = previewOwnWords(streamRegion(), message, attachmentIds);
     const draft = composerTakeDraft(form);
-    gaze("");
     composerSetSendInFlight(form, true);
     form.setAttribute("aria-busy", "true");
     let reply;

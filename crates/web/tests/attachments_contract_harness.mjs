@@ -650,7 +650,6 @@ function createRuntime(js78 = JS78, js80 = JS80, js70 = JS70, options = {}) {
     },
     streamRegion: () => document.querySelector("[data-stream]"),
     settleScroll: () => {},
-    gaze: () => {},
     cosmosData: () => "",
     getHtml: async () => null,
     $: (selector, root) => querySelector(root ?? body, selector),
@@ -740,7 +739,6 @@ function createRuntime(js78 = JS78, js80 = JS80, js70 = JS70, options = {}) {
     return __sendJson(method, path, body);
   }
   async function showRejection(href) { return __showRejection(href); }
-  function gaze() {}
   ${js70}
   ${JS72}
   ${JS75}

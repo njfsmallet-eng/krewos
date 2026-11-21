@@ -983,3 +983,587 @@ fn node_dialog_backdrop_guard_harness_executes_production_js() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+fn is_js_ident_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_' || b == b'$'
+}
+
+fn is_js_ident_continue(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
+}
+
+fn can_start_js_regex(last_sig: u8, last_word: &[u8]) -> bool {
+    if last_sig == 0 {
+        return true;
+    }
+    if matches!(
+        last_sig,
+        b'=' | b'('
+            | b'['
+            | b'{'
+            | b','
+            | b';'
+            | b':'
+            | b'!'
+            | b'&'
+            | b'|'
+            | b'?'
+            | b'+'
+            | b'-'
+            | b'*'
+            | b'%'
+            | b'~'
+            | b'^'
+            | b'<'
+            | b'>'
+    ) {
+        return true;
+    }
+    matches!(
+        last_word,
+        b"return"
+            | b"throw"
+            | b"case"
+            | b"in"
+            | b"of"
+            | b"typeof"
+            | b"void"
+            | b"delete"
+            | b"yield"
+            | b"await"
+    )
+}
+
+/// Strip comments, strings, regexes, and template literal text while preserving line numbers
+/// and `${...}` template interpolation expressions.
+fn strip_js_non_code(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0usize;
+    let mut last_sig: u8 = 0;
+    let mut last_word: &[u8] = b"";
+    let mut tpl_braces: Vec<usize> = Vec::new();
+
+    let push_blank = |out: &mut String, b: u8| {
+        out.push(if b == b'\n' { '\n' } else { ' ' });
+    };
+
+    let consume_template_body = |i: &mut usize,
+                                 out: &mut String,
+                                 tpl_braces: &mut Vec<usize>,
+                                 last_sig: &mut u8,
+                                 last_word: &mut &[u8]| {
+        while *i < bytes.len() {
+            if bytes[*i] == b'\\' && *i + 1 < bytes.len() {
+                push_blank(out, bytes[*i]);
+                push_blank(out, bytes[*i + 1]);
+                *i += 2;
+                continue;
+            }
+            if bytes[*i] == b'$' && *i + 1 < bytes.len() && bytes[*i + 1] == b'{' {
+                out.push_str("  ");
+                *i += 2;
+                tpl_braces.push(0);
+                *last_sig = b'{';
+                *last_word = b"";
+                return;
+            }
+            if bytes[*i] == b'`' {
+                out.push(' ');
+                *i += 1;
+                *last_sig = b'`';
+                *last_word = b"";
+                return;
+            }
+            push_blank(out, bytes[*i]);
+            *i += 1;
+        }
+    };
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        let next = bytes.get(i + 1).copied().unwrap_or(0);
+        if b == b'/' && next == b'/' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                out.push(' ');
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && next == b'*' {
+            out.push_str("  ");
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                push_blank(&mut out, bytes[i]);
+                i += 1;
+            }
+            for _ in 0..2 {
+                if i < bytes.len() {
+                    push_blank(&mut out, bytes[i]);
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if b == b'\'' || b == b'"' {
+            let quote = b;
+            out.push(' ');
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    push_blank(&mut out, bytes[i]);
+                    push_blank(&mut out, bytes[i + 1]);
+                    i += 2;
+                    continue;
+                }
+                let c = bytes[i];
+                push_blank(&mut out, c);
+                i += 1;
+                if c == quote {
+                    break;
+                }
+            }
+            last_sig = quote;
+            last_word = b"";
+            continue;
+        }
+        if b == b'`' {
+            out.push(' ');
+            i += 1;
+            consume_template_body(
+                &mut i,
+                &mut out,
+                &mut tpl_braces,
+                &mut last_sig,
+                &mut last_word,
+            );
+            continue;
+        }
+        if let Some(depth) = tpl_braces.last_mut() {
+            if b == b'{' {
+                *depth += 1;
+                out.push('{');
+                i += 1;
+                last_sig = b'{';
+                last_word = b"";
+                continue;
+            }
+            if b == b'}' {
+                if *depth == 0 {
+                    tpl_braces.pop();
+                    out.push(' ');
+                    i += 1;
+                    consume_template_body(
+                        &mut i,
+                        &mut out,
+                        &mut tpl_braces,
+                        &mut last_sig,
+                        &mut last_word,
+                    );
+                    continue;
+                }
+                *depth -= 1;
+                out.push('}');
+                i += 1;
+                last_sig = b'}';
+                last_word = b"";
+                continue;
+            }
+        }
+        if b == b'/' && can_start_js_regex(last_sig, last_word) {
+            out.push(' ');
+            i += 1;
+            let mut in_class = false;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    out.push_str("  ");
+                    i += 2;
+                    continue;
+                }
+                let c = bytes[i];
+                out.push(' ');
+                i += 1;
+                if c == b'[' {
+                    in_class = true;
+                } else if c == b']' {
+                    in_class = false;
+                } else if c == b'/' && !in_class {
+                    break;
+                }
+            }
+            while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+                out.push(' ');
+                i += 1;
+            }
+            last_sig = b'/';
+            last_word = b"";
+            continue;
+        }
+        if is_js_ident_start(b) {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && is_js_ident_continue(bytes[i]) {
+                i += 1;
+            }
+            let word = &src[start..i];
+            out.push_str(word);
+            last_sig = bytes[i - 1];
+            last_word = &bytes[start..i];
+            continue;
+        }
+        out.push(if b.is_ascii() { b as char } else { ' ' });
+        if !b.is_ascii_whitespace() {
+            last_sig = b;
+            last_word = b"";
+        }
+        i += 1;
+    }
+    out
+}
+
+fn collect_js_idents(slice: &str, out: &mut BTreeSet<String>) {
+    let bytes = slice.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if is_js_ident_start(bytes[i]) {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && is_js_ident_continue(bytes[i]) {
+                i += 1;
+            }
+            out.insert(slice[start..i].to_string());
+        } else {
+            i += 1;
+        }
+    }
+}
+
+fn collect_js_module_local_decls(clean: &str, out: &mut BTreeSet<String>) {
+    let bytes = clean.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if is_js_ident_start(bytes[i]) {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && is_js_ident_continue(bytes[i]) {
+                i += 1;
+            }
+            let word = &clean[start..i];
+            let mut j = i;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            match word {
+                "function" | "class" => {
+                    if j < bytes.len() && is_js_ident_start(bytes[j]) {
+                        let nstart = j;
+                        j += 1;
+                        while j < bytes.len() && is_js_ident_continue(bytes[j]) {
+                            j += 1;
+                        }
+                        out.insert(clean[nstart..j].to_string());
+                    }
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if word == "function" && j < bytes.len() && bytes[j] == b'(' {
+                        let pstart = j + 1;
+                        let mut pdepth = 1usize;
+                        j += 1;
+                        while j < bytes.len() && pdepth > 0 {
+                            match bytes[j] {
+                                b'(' => pdepth += 1,
+                                b')' => pdepth -= 1,
+                                _ => {}
+                            }
+                            j += 1;
+                        }
+                        if pdepth == 0 {
+                            collect_js_idents(&clean[pstart..j - 1], out);
+                        }
+                    }
+                }
+                "catch" => {
+                    if j < bytes.len() && bytes[j] == b'(' {
+                        let pstart = j + 1;
+                        if let Some(rel) = clean[pstart..].find(')') {
+                            collect_js_idents(&clean[pstart..pstart + rel], out);
+                        }
+                    }
+                }
+                "const" | "let" | "var" => {
+                    if j < bytes.len() && is_js_ident_start(bytes[j]) {
+                        let nstart = j;
+                        j += 1;
+                        while j < bytes.len() && is_js_ident_continue(bytes[j]) {
+                            j += 1;
+                        }
+                        out.insert(clean[nstart..j].to_string());
+                    } else if j < bytes.len() && (bytes[j] == b'{' || bytes[j] == b'[') {
+                        let open = bytes[j];
+                        let close = if open == b'{' { b'}' } else { b']' };
+                        let dstart = j + 1;
+                        let mut ddepth = 1usize;
+                        j += 1;
+                        while j < bytes.len() && ddepth > 0 {
+                            if bytes[j] == open {
+                                ddepth += 1;
+                            } else if bytes[j] == close {
+                                ddepth -= 1;
+                            }
+                            j += 1;
+                        }
+                        if ddepth == 0 {
+                            collect_js_idents(&clean[dstart..j - 1], out);
+                        }
+                    }
+                }
+                _ => {
+                    // Single-param arrow function: `param =>`
+                    if j + 1 < bytes.len() && bytes[j] == b'=' && bytes[j + 1] == b'>' {
+                        out.insert(word.to_string());
+                    }
+                }
+            }
+            continue;
+        }
+        // Parenthesized arrow function parameters: `(a, b) =>`
+        if bytes[i] == b'(' {
+            let pstart = i + 1;
+            let mut j = pstart;
+            let mut pdepth = 1usize;
+            while j < bytes.len() && pdepth > 0 {
+                match bytes[j] {
+                    b'(' => pdepth += 1,
+                    b')' => pdepth -= 1,
+                    _ => {}
+                }
+                j += 1;
+            }
+            if pdepth == 0 {
+                let mut k = j;
+                while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                    k += 1;
+                }
+                if k + 1 < bytes.len() && bytes[k] == b'=' && bytes[k + 1] == b'>' {
+                    collect_js_idents(&clean[pstart..j - 1], out);
+                }
+            }
+        }
+        i += 1;
+    }
+}
+
+#[test]
+fn all_cross_module_js_function_calls_resolve_in_bundle() {
+    const GLOBALS: &[&str] = &[
+        // JS keywords & operators that can precede `(`
+        "if",
+        "else",
+        "for",
+        "while",
+        "do",
+        "switch",
+        "case",
+        "return",
+        "throw",
+        "catch",
+        "try",
+        "finally",
+        "new",
+        "typeof",
+        "void",
+        "delete",
+        "function",
+        "async",
+        "await",
+        "class",
+        "super",
+        "import",
+        "export",
+        "with",
+        "of",
+        "in",
+        "const",
+        "let",
+        "var",
+        // Built-in JS & Web API constructors/functions
+        "Boolean",
+        "Number",
+        "String",
+        "Array",
+        "Object",
+        "Map",
+        "Set",
+        "WeakMap",
+        "WeakSet",
+        "Promise",
+        "Error",
+        "TypeError",
+        "RangeError",
+        "SyntaxError",
+        "RegExp",
+        "Date",
+        "Math",
+        "JSON",
+        "Symbol",
+        "BigInt",
+        "Uint8Array",
+        "Uint16Array",
+        "Uint32Array",
+        "Int32Array",
+        "Float32Array",
+        "Float64Array",
+        "ArrayBuffer",
+        "DataView",
+        "TextEncoder",
+        "TextDecoder",
+        "URL",
+        "URLSearchParams",
+        "Headers",
+        "Request",
+        "Response",
+        "FormData",
+        "Blob",
+        "File",
+        "FileReader",
+        "Image",
+        "Event",
+        "CustomEvent",
+        "EventSource",
+        "WebSocket",
+        "AbortController",
+        "MutationObserver",
+        "ResizeObserver",
+        "IntersectionObserver",
+        "DOMParser",
+        "fetch",
+        "setTimeout",
+        "clearTimeout",
+        "setInterval",
+        "clearInterval",
+        "requestAnimationFrame",
+        "cancelAnimationFrame",
+        "queueMicrotask",
+        "structuredClone",
+        "atob",
+        "btoa",
+        "unescape",
+        "escape",
+        "encodeURIComponent",
+        "decodeURIComponent",
+        "encodeURI",
+        "decodeURI",
+        "isFinite",
+        "isNaN",
+        "parseFloat",
+        "parseInt",
+        "getComputedStyle",
+        "matchMedia",
+        "createImageBitmap",
+        "requestIdleCallback",
+        "cancelIdleCallback",
+        "reportError",
+    ];
+    let globals: BTreeSet<&str> = GLOBALS.iter().copied().collect();
+
+    // Pass 1: collect IIFE top-level bindings (brace depth == 1) across all modules in order.
+    let mut top_level = BTreeSet::new();
+    let mut depth = 0usize;
+    let mut cleaned_modules: Vec<(&str, String)> = Vec::with_capacity(SHELL_JS_MODULES.len());
+    for (file, src) in SHELL_JS_MODULES {
+        let clean = strip_js_non_code(src);
+        for line in clean.lines() {
+            if depth == 1 {
+                let trimmed = line.trim_start();
+                let after_decl = trimmed
+                    .strip_prefix("async function ")
+                    .or_else(|| trimmed.strip_prefix("function "))
+                    .or_else(|| trimmed.strip_prefix("const "))
+                    .or_else(|| trimmed.strip_prefix("let "))
+                    .or_else(|| trimmed.strip_prefix("var "))
+                    .or_else(|| trimmed.strip_prefix("class "));
+                if let Some(rest) = after_decl {
+                    let rest = rest.trim_start();
+                    let name: String = rest
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '$')
+                        .collect();
+                    if !name.is_empty() {
+                        top_level.insert(name);
+                    }
+                }
+            }
+            for b in line.bytes() {
+                if b == b'{' {
+                    depth += 1;
+                } else if b == b'}' {
+                    depth = depth.saturating_sub(1);
+                }
+            }
+        }
+        cleaned_modules.push((*file, clean));
+    }
+
+    // Pass 2: verify every bare `ident(` call in every module resolves locally, at IIFE top level,
+    // or to a standard JS/Web global. Catches dangling calls after deleting a helper (e.g. `gaze`).
+    let mut unresolved = Vec::new();
+    for (file, clean) in &cleaned_modules {
+        let mut local_decls = BTreeSet::new();
+        collect_js_module_local_decls(clean, &mut local_decls);
+        for (line_idx, line) in clean.lines().enumerate() {
+            let bytes = line.as_bytes();
+            let mut i = 0usize;
+            while i < bytes.len() {
+                if !is_js_ident_start(bytes[i]) {
+                    i += 1;
+                    continue;
+                }
+                let start = i;
+                i += 1;
+                while i < bytes.len() && is_js_ident_continue(bytes[i]) {
+                    i += 1;
+                }
+                let ident = &line[start..i];
+                let mut j = i;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j >= bytes.len() || bytes[j] != b'(' {
+                    continue;
+                }
+                // Ignore property calls (`obj.foo(`, `obj?.foo(`).
+                let before = line[..start].trim_end();
+                if before.ends_with('.') || before.ends_with("?.") {
+                    continue;
+                }
+                // Ignore object/class method definitions (`foo(a, b) {`).
+                let mut k = j + 1;
+                let mut pdepth = 1usize;
+                while k < bytes.len() && pdepth > 0 {
+                    match bytes[k] {
+                        b'(' => pdepth += 1,
+                        b')' => pdepth -= 1,
+                        _ => {}
+                    }
+                    k += 1;
+                }
+                if pdepth == 0 && line[k..].trim_start().starts_with('{') {
+                    continue;
+                }
+                if !globals.contains(ident)
+                    && !top_level.contains(ident)
+                    && !local_decls.contains(ident)
+                {
+                    unresolved.push(format!("{file}:{}: {ident}(...)", line_idx + 1));
+                }
+            }
+        }
+    }
+
+    assert!(
+        unresolved.is_empty(),
+        "unresolved bare function call(s) in SHELL_JS_MODULES:\n{}",
+        unresolved.join("\n")
+    );
+}

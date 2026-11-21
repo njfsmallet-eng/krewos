@@ -277,7 +277,6 @@ function createRuntime(js75, js80) {
     streamRegion: () => document.querySelector("[data-stream]"),
     settleScroll: () => {},
     pinStream: () => {},
-    gaze: () => {},
     onEvent() {},
     cosmosData: () => "/?agent=nova",
     $: (selector, root) => querySelector(root ?? body, selector),
