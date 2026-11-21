@@ -40,6 +40,45 @@
     return { rank, body, moons, variant };
   }
 
+  function genesisSummaryText(morph, hueRaw, energyRaw) {
+    const energyDesc = energyRaw <= 33 ? "Measured" : energyRaw <= 66 ? "Steady" : "Kinetic";
+    const energyPart = `${energyDesc} ${energyRaw}%`;
+    if (morph.rank === "sun") {
+      return `Helios · Primary Star · ${hueRaw}° · ${energyPart}`;
+    }
+    const bodyLabel =
+      morph.body === "ringed"
+        ? "Ringed"
+        : morph.body === "cratered"
+          ? "Telluric"
+          : "Gas Giant";
+    const moons = morph.moons ?? 0;
+    const moonsPart = moons === 0 ? "" : moons === 1 ? " · 1 moon" : ` · ${moons} moons`;
+    return `${bodyLabel}${moonsPart} · ${hueRaw}° · ${energyPart}`;
+  }
+
+  function temperamentSentence(energyRaw, warmthRaw, rigorRaw) {
+    const energyClause =
+      energyRaw <= 33
+        ? "measured, calm, and deliberate"
+        : energyRaw <= 66
+          ? "steady, balanced, and composed"
+          : "kinetic, brisk, and proactive";
+    const warmthClause =
+      warmthRaw <= 33
+        ? "clinical, direct, and unsentimental"
+        : warmthRaw <= 66
+          ? "grounded, candid, and approachable"
+          : "empathetic, warm, and encouraging";
+    const rigorClause =
+      rigorRaw <= 33
+        ? "exploratory, lateral, and adaptable"
+        : rigorRaw <= 66
+          ? "structured, pragmatic, and clear"
+          : "rigorous, methodical, and exact";
+    return `Temperament: ${energyClause} (energy ${energyRaw}/100); ${warmthClause} (warmth ${warmthRaw}/100); ${rigorClause} (rigor ${rigorRaw}/100).`;
+  }
+
   function previewDials(form) {
     const isEdit = form.matches("[data-agent-edit-form]");
     const baseSeed = form.getAttribute("data-genesis-seed") || "";
@@ -53,14 +92,34 @@
       rank: morph.rank,
       seed: baseSeed,
     };
+    let hueRaw = 180;
+    let energyRaw = 50;
+    let warmthRaw = 50;
+    let rigorRaw = 50;
     for (const input of $$("[data-genesis-trait]", form)) {
       const value = dialValue(input);
+      const rawNum = Number(input.value);
+      if (input.name === "hue") hueRaw = rawNum;
+      if (input.name === "energy") energyRaw = rawNum;
+      if (input.name === "warmth") warmthRaw = rawNum;
+      if (input.name === "rigor") rigorRaw = rawNum;
       form.style.setProperty(`--sigil-${input.name}`, value);
       spec[input.name] = Number(value);
       const label = input.closest("label");
       if (label) {
-        label.setAttribute("data-dial-readout", dialReadout(input.name, Number(input.value)));
+        label.setAttribute("data-dial-readout", dialReadout(input.name, rawNum));
       }
+    }
+    const summaryEl = $("[data-genesis-summary]", form);
+    if (summaryEl) {
+      summaryEl.setAttribute("data-genesis-summary", genesisSummaryText(morph, hueRaw, energyRaw));
+    }
+    const tempEl = $("[data-genesis-temperament]", form);
+    if (tempEl) {
+      tempEl.setAttribute(
+        "data-genesis-temperament",
+        temperamentSentence(energyRaw, warmthRaw, rigorRaw),
+      );
     }
     const seedOrigin = baseSeed || rawName || "genesis";
     const morphSeed =

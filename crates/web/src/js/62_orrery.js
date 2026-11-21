@@ -3280,6 +3280,7 @@
     let lastPetrovaPairs = [];
     let genesisState = null;
     let genesisPreviewBody = null;
+    let wasPreviewViewport = false;
 
     function disposeTree(group) {
       while (group.children.length > 0) {
@@ -4370,10 +4371,74 @@
       });
     }
 
+    function activePreviewViewportEl() {
+      if (genesisState) {
+        if (genesisState.mode === "edit") {
+          const dlg = $("[data-agent-edit-dialog][open]");
+          if (dlg) return $("[data-genesis-viewport]", dlg);
+        }
+        const createDlg = $("[data-genesis-dialog][open]");
+        if (createDlg) {
+          const isModal =
+            typeof createDlg.matches === "function" && createDlg.matches(":modal");
+          if (cosmosData("data-crew-empty") === "true" || isModal) {
+            return $("[data-genesis-viewport]", createDlg);
+          }
+        }
+      }
+      if (Array.isArray(councilPreviewMembers) && councilPreviewMembers.length > 0) {
+        const renameForm = $("[data-circle-rename-form]:not([hidden])");
+        if (renameForm) return $("[data-circle-viewport]", renameForm);
+        const ritualEl =
+          typeof document.getElementById === "function"
+            ? document.getElementById("circle-form")
+            : null;
+        if (ritualEl && ritualEl.open) {
+          return $("[data-circle-viewport]", ritualEl);
+        }
+      }
+      return null;
+    }
+
+    function measurePreviewViewport() {
+      if (!frame.field || frame.width <= 0 || frame.height <= 0) return null;
+      const el = activePreviewViewportEl();
+      if (!el || typeof el.getBoundingClientRect !== "function") return null;
+      const rect = el.getBoundingClientRect();
+      if (!rect || !(rect.width > 4) || !(rect.height > 4)) return null;
+      const clipEl = typeof el.closest === "function" ? el.closest(".genesis__columns") : null;
+      const clipRect =
+        clipEl && typeof clipEl.getBoundingClientRect === "function"
+          ? clipEl.getBoundingClientRect()
+          : null;
+      const minLeft = clipRect && clipRect.width > 0 ? Math.max(frame.field.left, clipRect.left) : frame.field.left;
+      const minTop = clipRect && clipRect.height > 0 ? Math.max(frame.field.top, clipRect.top) : frame.field.top;
+      const maxRight =
+        clipRect && clipRect.width > 0 ? Math.min(frame.field.right, clipRect.right) : frame.field.right;
+      const maxBottom =
+        clipRect && clipRect.height > 0
+          ? Math.min(frame.field.bottom, clipRect.bottom)
+          : frame.field.bottom;
+      const clipLeft = Math.max(rect.left, minLeft);
+      const clipTop = Math.max(rect.top, minTop);
+      const clipRight = Math.min(rect.right, maxRight);
+      const clipBottom = Math.min(rect.bottom, maxBottom);
+      const vw = rect.width;
+      const vh = rect.height;
+      const vx = rect.left - frame.field.left;
+      const vyBottom = frame.height - (rect.top - frame.field.top + vh);
+      const sw = Math.max(0, clipRight - clipLeft);
+      const sh = Math.max(0, clipBottom - clipTop);
+      const sx = clipLeft - frame.field.left;
+      const syBottom = frame.height - (clipTop - frame.field.top + sh);
+      return { vx, vyBottom, vw, vh, sx, syBottom, sw, sh };
+    }
+
     function computeIsActive() {
       if (
         frame.dirty ||
         genesisState !== null ||
+        councilPreviewMembers !== null ||
         pendingFlight !== null ||
         petrovaMix > 0.002 ||
         sunPetrovaMix > 0.002 ||
@@ -4784,8 +4849,58 @@
             ? 0.412
             : FIELD_SHIFT_Y_RATIO;
 
+      const previewViewport = measurePreviewViewport();
+      const hasPreviewViewport = Boolean(previewViewport);
+      const snapPreview = hasPreviewViewport !== wasPreviewViewport;
+      wasPreviewViewport = hasPreviewViewport;
+      const camInstant = instant || snapPreview;
+
+      const halfFovTan = Math.tan((camera.fov * Math.PI) / 360);
+      const previewBodyDistance = (body, scale, previewAspect) => {
+        const rSphere = (body ? body.worldRadius : 0.3024) * scale;
+        const isSun = Boolean(body && body.agent && body.agent.rank === "sun");
+        const hasRing = Boolean(body && body.shape && body.shape.bodyType === 1);
+        const moonCount = body && body.moonMeshes ? body.moonMeshes.length : 0;
+        const rVert = isSun
+          ? rSphere * 1.56
+          : hasRing
+            ? rSphere * (moonCount > 0 ? 1.38 : 1.3)
+            : rSphere * (moonCount > 0 ? 1.24 : 1.16);
+        const rHoriz = isSun
+          ? rSphere * 1.56
+          : moonCount >= 2
+            ? rSphere * (hasRing ? 2.48 : 2.34)
+            : moonCount === 1
+              ? rSphere * (hasRing ? 2.04 : 1.9)
+              : hasRing
+                ? rSphere * 1.76
+                : rSphere * 1.2;
+        const vertFill = isSun ? 0.88 : 0.84;
+        const vertDist = rVert / (vertFill * halfFovTan);
+        const horizDist = rHoriz / (0.86 * halfFovTan * previewAspect);
+        return Math.max(1.35, vertDist, horizDist);
+      };
+
       const fit = fitDistance(restElevation);
-      if (creatingInGenesis) {
+      if (hasPreviewViewport) {
+        const previewAspect = Math.max(0.5, previewViewport.vw / Math.max(1, previewViewport.vh));
+        if (creatingInGenesis) {
+          rig.baseDistanceGoal = previewBodyDistance(genesisPreviewBody, 1.0, previewAspect);
+        } else if (previewingCouncil) {
+          const count = Math.max(1, circleMembers.length);
+          const halfSpan = count === 1 ? 0 : Math.max(1.15, (count - 1) * 0.68);
+          const spanDist = (halfSpan + 0.52) / (0.88 * halfFovTan * previewAspect);
+          const vertDist = 0.36 / (0.82 * halfFovTan);
+          rig.baseDistanceGoal = Math.max(1.65, vertDist, spanDist);
+        } else if (mode === "intimate") {
+          const focused = bodiesById.get(viewId);
+          const isSun = Boolean(focused && focused.agent && focused.agent.rank === "sun");
+          const scale = isSun ? 0.8 : 1.0;
+          rig.baseDistanceGoal = previewBodyDistance(focused, scale, previewAspect);
+        } else {
+          rig.baseDistanceGoal = fit * rig.lean;
+        }
+      } else if (creatingInGenesis) {
         const diam = genesisPreviewBody.diameter;
         const mult = genesisPreviewBody.agent.rank === "sun" ? 17.5 : 16.8;
         rig.baseDistanceGoal = Math.max(12.0, diam * mult);
@@ -4800,22 +4915,35 @@
           0.75,
           (frame.stars ? frame.stars.width : frame.width) / Math.max(1, frame.height),
         );
-        const halfFovTan = Math.tan((camera.fov * Math.PI) / 360);
         const spanDist = councilSpan / (0.78 * halfFovTan * starsAspect);
         rig.baseDistanceGoal = Math.max(12.2, spanDist);
       } else {
         rig.baseDistanceGoal = fit * rig.lean;
       }
 
-      const azStep = stepSpring(rig.azimuth, rig.azimuthVel, rig.azimuthGoal, CAM_OMEGA, dt, instant);
+      const azStep = stepSpring(
+        rig.azimuth,
+        rig.azimuthVel,
+        rig.azimuthGoal,
+        CAM_OMEGA,
+        dt,
+        camInstant,
+      );
       rig.azimuth = azStep.value;
       rig.azimuthVel = azStep.vel;
 
-      const elStep = stepSpring(rig.elevation, rig.elevationVel, rig.elevationGoal, CAM_OMEGA, dt, instant);
+      const elStep = stepSpring(
+        rig.elevation,
+        rig.elevationVel,
+        rig.elevationGoal,
+        CAM_OMEGA,
+        dt,
+        camInstant,
+      );
       rig.elevation = elStep.value;
       rig.elevationVel = elStep.vel;
 
-      const lnStep = stepSpring(rig.lean, rig.leanVel, rig.leanGoal, CAM_OMEGA, dt, instant);
+      const lnStep = stepSpring(rig.lean, rig.leanVel, rig.leanGoal, CAM_OMEGA, dt, camInstant);
       rig.lean = lnStep.value;
       rig.leanVel = lnStep.vel;
 
@@ -4825,12 +4953,12 @@
         rig.shiftYRatioGoal,
         CAM_OMEGA,
         dt,
-        instant,
+        camInstant,
       );
       rig.shiftYRatio = syStep.value;
       rig.shiftYVel = syStep.vel;
 
-      stepSpringVec3(rig.target, rig.targetVel, rig.aim, CAM_OMEGA, dt, instant);
+      stepSpringVec3(rig.target, rig.targetVel, rig.aim, CAM_OMEGA, dt, camInstant);
 
       const distStep = stepSpring(
         rig.baseDistance,
@@ -4838,7 +4966,7 @@
         rig.baseDistanceGoal,
         CAM_OMEGA,
         dt,
-        instant,
+        camInstant,
       );
       rig.baseDistance = distStep.value;
       rig.distanceVel = distStep.vel;
@@ -4847,7 +4975,25 @@
       rig.distanceGoal = rig.baseDistanceGoal * introZoom;
       rig.distance = rig.baseDistance * introZoom;
 
-      applyViewOffset(frame.height * rig.shiftYRatio);
+      if (hasPreviewViewport) {
+        const previewAspect = previewViewport.vw / Math.max(1, previewViewport.vh);
+        if (typeof camera.clearViewOffset === "function") camera.clearViewOffset();
+        if (Math.abs(camera.aspect - previewAspect) > 1e-4) {
+          camera.aspect = previewAspect;
+          camera.updateProjectionMatrix();
+        }
+        frame.offsetChanged = true;
+        skyUniforms.uAspect.value = previewAspect;
+        skyUniforms.uViewShift.value.set(0, 0);
+      } else {
+        const fullAspect = frame.width / Math.max(1, frame.height);
+        if (Math.abs(camera.aspect - fullAspect) > 1e-4) {
+          camera.aspect = fullAspect;
+          camera.updateProjectionMatrix();
+          frame.offsetChanged = true;
+        }
+        applyViewOffset(frame.height * rig.shiftYRatio);
+      }
 
       const azimuth = rig.azimuth;
       const elevation = Math.min(1.5, Math.max(0.12, rig.elevation));
@@ -4863,7 +5009,7 @@
         orientBodyToCamera(genesisPreviewBody, 1);
       }
 
-      const skyFieldFade = 0.34 + 0.66 * view.fieldMix;
+      const skyFieldFade = hasPreviewViewport ? 0.26 : 0.34 + 0.66 * view.fieldMix;
       const bgFade = skyFieldFade * intro;
       const sunBody = sunRef;
       if (sunBody) {
@@ -4885,8 +5031,9 @@
       const orbitFade = view.fieldMix * bgFade;
       haloUniforms.uTime.value = shaderTime;
       haloUniforms.uFade.value = orbitFade;
+      const focalHeight = hasPreviewViewport ? previewViewport.vh : frame.height;
       haloUniforms.uFocal.value =
-        (frame.height / (2 * Math.tan((camera.fov * Math.PI) / 360))) * renderer.getPixelRatio();
+        (focalHeight / (2 * Math.tan((camera.fov * Math.PI) / 360))) * renderer.getPixelRatio();
 
       if (!onField) {
         hoveredAgentId = null;
@@ -5392,28 +5539,69 @@
         b.bodyUniforms.uMaxR.value = Math.max(b.baseMaxR, needMaxR);
       });
 
-      if (skyCacheTarget && skyCacheScene) {
-        const sp = skyUniforms.uSunPos.value;
-        const sc = skyUniforms.uSunColour.value;
-        const cp = camera.position;
-        const skyKey = `${camForward.x.toFixed(3)},${camForward.y.toFixed(3)},${camForward.z.toFixed(3)}|${Math.round(cp.x)},${Math.round(cp.y)},${Math.round(cp.z)}|${Math.round(sp.x)},${Math.round(sp.y)},${Math.round(sp.z)}|${sc.r.toFixed(3)},${sc.g.toFixed(3)},${sc.b.toFixed(3)}|${skyFieldFade.toFixed(3)}`;
-        if (skyKey !== lastSkyCacheKey || now - lastSkyCacheStamp >= 300) {
-          lastSkyCacheKey = skyKey;
-          lastSkyCacheStamp = now;
-          skyUniforms.uUseSkyCache.value = 0;
-          skyUniforms.uSkyCacheTex.value = null;
-          skyUniforms.uIntro.value = 1;
-          renderer.setRenderTarget(skyCacheTarget);
-          renderer.clear();
-          renderer.render(skyCacheScene, camera);
-          renderer.setRenderTarget(null);
-          skyUniforms.uIntro.value = intro;
-          skyUniforms.uSkyCacheTex.value = skyCacheTarget.texture;
+      if (hasPreviewViewport) {
+        skyUniforms.uUseSkyCache.value = 0;
+        skyUniforms.uSkyCacheTex.value = null;
+        if (typeof renderer.setScissorTest === "function") renderer.setScissorTest(false);
+        if (typeof renderer.setViewport === "function") {
+          renderer.setViewport(0, 0, frame.width, frame.height);
         }
-        skyUniforms.uUseSkyCache.value = 1;
+        renderer.setClearColor(0x000000, 1);
+        renderer.clear();
+        if (previewViewport.sw > 0 && previewViewport.sh > 0) {
+          if (typeof renderer.setViewport === "function") {
+            renderer.setViewport(
+              previewViewport.vx,
+              previewViewport.vyBottom,
+              previewViewport.vw,
+              previewViewport.vh,
+            );
+          }
+          if (typeof renderer.setScissor === "function") {
+            renderer.setScissor(
+              previewViewport.sx,
+              previewViewport.syBottom,
+              previewViewport.sw,
+              previewViewport.sh,
+            );
+          }
+          if (typeof renderer.setScissorTest === "function") renderer.setScissorTest(true);
+          renderer.setClearColor(0x030406, 1);
+          renderer.render(scene, camera);
+        }
+        if (typeof renderer.setScissorTest === "function") renderer.setScissorTest(false);
+        if (typeof renderer.setViewport === "function") {
+          renderer.setViewport(0, 0, frame.width, frame.height);
+        }
+        renderer.setClearColor(0x000000, 0);
+      } else {
+        if (typeof renderer.setScissorTest === "function") renderer.setScissorTest(false);
+        if (typeof renderer.setViewport === "function") {
+          renderer.setViewport(0, 0, frame.width, frame.height);
+        }
+        renderer.setClearColor(0x000000, 0);
+        if (skyCacheTarget && skyCacheScene) {
+          const sp = skyUniforms.uSunPos.value;
+          const sc = skyUniforms.uSunColour.value;
+          const cp = camera.position;
+          const skyKey = `${camForward.x.toFixed(3)},${camForward.y.toFixed(3)},${camForward.z.toFixed(3)}|${Math.round(cp.x)},${Math.round(cp.y)},${Math.round(cp.z)}|${Math.round(sp.x)},${Math.round(sp.y)},${Math.round(sp.z)}|${sc.r.toFixed(3)},${sc.g.toFixed(3)},${sc.b.toFixed(3)}|${skyFieldFade.toFixed(3)}`;
+          if (skyKey !== lastSkyCacheKey || now - lastSkyCacheStamp >= 300) {
+            lastSkyCacheKey = skyKey;
+            lastSkyCacheStamp = now;
+            skyUniforms.uUseSkyCache.value = 0;
+            skyUniforms.uSkyCacheTex.value = null;
+            skyUniforms.uIntro.value = 1;
+            renderer.setRenderTarget(skyCacheTarget);
+            renderer.clear();
+            renderer.render(skyCacheScene, camera);
+            renderer.setRenderTarget(null);
+            skyUniforms.uIntro.value = intro;
+            skyUniforms.uSkyCacheTex.value = skyCacheTarget.texture;
+          }
+          skyUniforms.uUseSkyCache.value = 1;
+        }
+        renderer.render(scene, camera);
       }
-
-      renderer.render(scene, camera);
       if (!view.ready) {
         view.ready = true;
         canvas.setAttribute("data-ready", "");
@@ -5783,6 +5971,7 @@
       previewCouncil(memberIds) {
         councilPreviewMembers =
           Array.isArray(memberIds) && memberIds.length > 0 ? memberIds.map(String) : null;
+        frame.dirty = true;
         followOrbit();
       },
       setPresence(agentId, presenceStr) {
@@ -5799,6 +5988,7 @@
       },
       isActive: computeIsActive,
       previewGenesis(spec) {
+        frame.dirty = true;
         if (!spec) {
           if (genesisPreviewBody) {
             bodiesGroup.remove(genesisPreviewBody.group);

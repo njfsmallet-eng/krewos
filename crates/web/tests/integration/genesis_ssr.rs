@@ -88,10 +88,20 @@ fn compass(html: &str) -> &str {
 
 #[test]
 fn the_observatory_stage_and_console_frame_the_newborn_and_its_dials() {
+    use krewos_web::persona::temperament_sentence;
+
     let html = cosmos_html(&ShellBootstrap::default());
     assert!(html.contains("class=\"genesis__stage\""));
+    assert!(html.contains("data-genesis-viewport"));
     assert!(html.contains("data-genesis-preview"));
-    assert!(html.contains(">New Agent<"));
+    assert!(html.contains("data-genesis-summary=\"Helios · Primary Star · 180° · Steady 50%\""));
+    assert!(html.contains(&format!(
+        "data-genesis-temperament=\"{}\"",
+        temperament_sentence(&PersonaTraits::BALANCED)
+    )));
+    assert!(html.contains("class=\"genesis__identity-notes\""));
+    assert!(html.contains("class=\"genesis__footer-note\""));
+    assert!(html.contains("<span class=\"genesis__title\">New Agent</span>"));
     assert!(html.contains(">Identity<"));
     assert!(html.contains(">Persona<"));
     assert!(!html.contains("data-genesis-stage-caption"));
@@ -100,7 +110,22 @@ fn the_observatory_stage_and_console_frame_the_newborn_and_its_dials() {
     assert!(html.contains("class=\"genesis__console\""));
     assert!(html.contains("class=\"genesis__identity\""));
     assert!(html.contains("class=\"genesis__forge\""));
-    assert!(html.contains("data-genesis-morphology"));
+    // Option A: Sigil Inspector stage sits at the top of the right Persona column with the 3D viewport
+    // directly above its centered caption, followed by morphology, dials, and live behavioral profile.
+    let forge_at = html.find("class=\"genesis__forge\"").expect("forge");
+    let stage_at = html.find("class=\"genesis__stage\"").expect("stage");
+    let viewport_at = html.find("data-genesis-viewport").expect("viewport");
+    let summary_at = html.find("data-genesis-summary=").expect("summary");
+    let morph_at = html.find("data-genesis-morphology").expect("morphology");
+    let temp_at = html.find("data-genesis-temperament=").expect("temperament");
+    assert!(
+        forge_at < stage_at
+            && stage_at < viewport_at
+            && viewport_at < summary_at
+            && summary_at < morph_at
+            && morph_at < temp_at,
+        "Persona column must order 3D viewport -> centered sigil caption -> morphology & dials -> live behavioral temperament preview"
+    );
     assert!(html.contains("data-genesis-reroll"));
     assert!(html.contains("data-genesis-variant"));
     for body in ["ringed", "banded", "cratered"] {
@@ -207,10 +232,14 @@ fn genesis_console_uses_horizontal_dials_and_plain_sora_typography() {
         "all console inscriptions are plain Sora without hover"
     );
     assert!(
-        APP_CSS.contains(".genesis__console")
-            && APP_CSS.contains("backdrop-filter: blur(18px)")
-            && APP_CSS.contains("hsl(var(--sigil-hue, 200) 78% 60% / 0.1)"),
-        "Obsidian glass control-bubble console surface with ~10% active-hue inner glow"
+        APP_CSS.contains(".genesis__console {")
+            && APP_CSS.contains("border-radius: 12px;")
+            && APP_CSS.contains("border: 1px solid var(--border-panel);")
+            && APP_CSS.contains("background: var(--bg-recessed);")
+            && APP_CSS.contains("height: clamp(10.5rem, 23dvh, 14.5rem);")
+            && APP_CSS.contains(".genesis__stage-caption {\n  display: flex;\n  align-items: center;\n  justify-content: center;")
+            && !APP_CSS.contains("backdrop-filter: blur(18px);"),
+        "Genesis console uses the anchored neutral obsidian Inset Panel with generous 3D specimen viewport, centered caption below the body, recessed inputs, and no frosted blue glass"
     );
     assert!(
         APP_CSS.contains("letter-spacing: 0.15em"),

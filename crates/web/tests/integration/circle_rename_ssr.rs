@@ -166,16 +166,16 @@ fn the_name_yields_its_place_to_the_field_while_renaming() {
         APP_CSS.contains(".circles__link[hidden],\n.circles__rename-form[hidden] {"),
         "a meridian station must honour `hidden`"
     );
-    // Scoped to the form so it outranks the base `input[type="text"]` rule with an airy horizon underline.
+    // Scoped to the form so it outranks the base `input[type="text"]` rule with a recessed obsidian well.
     let at = APP_CSS
         .find("\n.circles__rename-form .circles__rename-input {")
         .expect("input rule");
     let rule = &APP_CSS[at..at + APP_CSS[at..].find('}').expect("end")];
     assert!(
-        rule.contains("border: 0")
-            && rule.contains("border-bottom: 1px solid")
-            && rule.contains("background:"),
-        "airy horizon editable input like the Genesis console: {rule}"
+        rule.contains("border: 1px solid var(--border-subtle)")
+            && rule.contains("border-radius: 8px")
+            && rule.contains("background: var(--bg-recessed)"),
+        "recessed obsidian editable input matching Vault / Genesis: {rule}"
     );
     assert!(
         APP_CSS.contains(".circles__rename-form .circles__rename-input[aria-invalid=\"true\"]")
@@ -304,11 +304,14 @@ fn reshaping_a_circle_uses_the_two_column_obsidian_glass_console_modal_with_edit
         form.contains("class=\"genesis__console")
             && form.contains("class=\"genesis__columns\"")
             && form.contains("genesis__footer--edit")
-            && form.contains("Reshape Circle")
+            && form.contains("<span class=\"genesis__title\">Reshape · Release crew</span>")
             && form.contains(">Council<")
+            && form.contains("class=\"circle-form__stage\"")
+            && form.contains("data-circle-viewport")
+            && form.contains("data-circle-summary=")
             && form.contains("data-circle-count=\"2 / 6\"")
             && !form.contains("data-circle-stage-caption")
             && !form.contains("circle-form__traits"),
-        "circle edit form must use the minimalist two-column Obsidian Glass Console and edit footer: {form}"
+        "circle edit form must use the full-width obsidian Inset Panel with clean Sora title, integrated Council 3D stage, and edit footer: {form}"
     );
 }

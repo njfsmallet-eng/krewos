@@ -12,7 +12,8 @@ use crate::meridian::{
 };
 use crate::persona::{
     AGENT_DESCRIPTION_MAX_CHARS, AGENT_TITLE_MAX_CHARS, Hue, Persona, PersonaTraits, PlanetBody,
-    TraitLevel, energy_descriptor, orbiter_morphology, rigor_descriptor, warmth_descriptor,
+    TraitLevel, energy_descriptor, orbiter_morphology, rigor_descriptor, temperament_sentence,
+    warmth_descriptor,
 };
 use crate::sigil::{CrewRank, SigilSize, sigil_style_vars, sigil_svg};
 
@@ -235,6 +236,40 @@ fn morphology_controls(prefix: &str, rank: CrewRank, persona: &Persona) -> impl 
     }
 }
 
+fn genesis_stage_summary(rank: CrewRank, persona: &Persona) -> String {
+    let traits = persona.traits();
+    let energy = format!(
+        "{} {}%",
+        energy_descriptor(traits.energy),
+        traits.energy.get()
+    );
+    if rank == CrewRank::Sun {
+        return format!("Helios · Primary Star · {}° · {energy}", traits.hue.get());
+    }
+    let (body, moons) = orbiter_morphology(persona.seed(), persona.rigor());
+    let body_label = match body {
+        PlanetBody::Ringed => "Ringed",
+        PlanetBody::Banded => "Gas Giant",
+        PlanetBody::Cratered => "Telluric",
+    };
+    match moons.get() {
+        0 => format!("{body_label} · {}° · {energy}", traits.hue.get()),
+        1 => format!("{body_label} · 1 moon · {}° · {energy}", traits.hue.get()),
+        n => format!(
+            "{body_label} · {n} moons · {}° · {energy}",
+            traits.hue.get()
+        ),
+    }
+}
+
+fn circle_stage_summary(chosen_names: &[&str], chosen_count: usize) -> String {
+    if chosen_names.is_empty() {
+        format!("{chosen_count} / 6")
+    } else {
+        format!("{} · {chosen_count} / 6", chosen_names.join(" · "))
+    }
+}
+
 /// `dialog[data-agent-edit-dialog]`: in an agent's own view, the genesis console pre-filled with
 /// that agent, its name shown but fixed at genesis — reshape it (`PATCH`), or let it fade (`DELETE`,
 /// asked twice). The script opens it.
@@ -248,6 +283,14 @@ fn agent_edit(bootstrap: &ShellBootstrap) -> Option<impl IntoView + use<>> {
     let path = crate::agents::agent_item_api_path(&agent.id);
     let name = agent.name.clone();
     let morph = morphology_controls("agent-edit", rank, &agent.persona);
+    let summary = genesis_stage_summary(rank, &agent.persona);
+    let temperament = temperament_sentence(&traits);
+    let rank_label = if rank == CrewRank::Sun {
+        "Helios · Primary Star"
+    } else {
+        "Orbiter · Specialist"
+    };
+    let workspace_path = format!("/workspace/{}", agent.id);
     Some(view! {
         <dialog
             class="genesis__dialog genesis__dialog--edit"
@@ -264,18 +307,10 @@ fn agent_edit(bootstrap: &ShellBootstrap) -> Option<impl IntoView + use<>> {
                 data-genesis-rank=rank.name()
                 style=sigil_style_vars(&agent.persona)
             >
-                <div class="genesis__stage">
-                    <div class="genesis__preview" data-genesis-preview aria-hidden="true">
-                        <span
-                            class="sigil__art"
-                            inner_html=sigil_svg(&agent.persona, rank, SigilSize::Genesis)
-                        ></span>
-                    </div>
-                </div>
                 <div class="genesis__console">
                     <header class="genesis__header">
                         <div class="genesis__title-group">
-                            <span class="genesis__eyebrow">"Reshape Agent"</span>
+                            <span class="genesis__title">{format!("Reshape · {name}")}</span>
                         </div>
                         <button
                             type="button"
@@ -319,18 +354,50 @@ fn agent_edit(bootstrap: &ShellBootstrap) -> Option<impl IntoView + use<>> {
                                     <span class="sr-only">"Description"</span>
                                     <textarea
                                         name="description"
-                                        rows="3"
+                                        rows="4"
                                         maxlength=AGENT_DESCRIPTION_MAX_CHARS.to_string()
                                         placeholder="Description"
                                     >
                                         {agent.description.clone()}
                                     </textarea>
                                 </label>
+                                <div class="genesis__identity-notes">
+                                    <p class="genesis__identity-hint">
+                                        "Click Refine to sharpen the title and mission from the current persona dials."
+                                    </p>
+                                    <dl class="genesis__specs">
+                                        <div class="genesis__spec-row">
+                                            <dt>"Rank"</dt>
+                                            <dd>{rank_label}</dd>
+                                        </div>
+                                        <div class="genesis__spec-row">
+                                            <dt>"Workspace"</dt>
+                                            <dd class="genesis__spec-mono">{workspace_path}</dd>
+                                        </div>
+                                        <div class="genesis__spec-row">
+                                            <dt>"Identity"</dt>
+                                            <dd>"Name fixed · Profile & persona update live"</dd>
+                                        </div>
+                                    </dl>
+                                </div>
                             </div>
                         </div>
                         <div class="genesis__forge">
                             <div class="genesis__pane-head">
                                 <span class="genesis__pane-title">"Persona"</span>
+                            </div>
+                            <div class="genesis__stage">
+                                <div class="genesis__viewport" data-genesis-viewport>
+                                    <div class="genesis__preview" data-genesis-preview aria-hidden="true">
+                                        <span
+                                            class="sigil__art"
+                                            inner_html=sigil_svg(&agent.persona, rank, SigilSize::Genesis)
+                                        ></span>
+                                    </div>
+                                </div>
+                                <div class="genesis__stage-caption">
+                                    <span class="genesis__stage-summary" data-genesis-summary=summary></span>
+                                </div>
                             </div>
                             <div class="genesis__pane-body">
                                 {morph}
@@ -338,6 +405,10 @@ fn agent_edit(bootstrap: &ShellBootstrap) -> Option<impl IntoView + use<>> {
                                     <legend class="sr-only">"Persona"</legend>
                                     {persona_rays("agent-edit", &traits)}
                                 </fieldset>
+                                <div class="genesis__temperament">
+                                    <span class="genesis__temperament-label">"Behavioral profile"</span>
+                                    <p class="genesis__temperament-text" data-genesis-temperament=temperament></p>
+                                </div>
                             </div>
                         </div>
                     </div>
@@ -389,6 +460,18 @@ pub fn genesis(bootstrap: &ShellBootstrap) -> impl IntoView + use<> {
     let rank = bootstrap.newborn_rank();
     let rays = persona_rays("genesis", &traits);
     let morph = morphology_controls("genesis", rank, &preview);
+    let summary = genesis_stage_summary(rank, &preview);
+    let temperament = temperament_sentence(&traits);
+    let rank_label = if rank == CrewRank::Sun {
+        "Helios · Primary Star · Circle Lead"
+    } else {
+        "Orbiter · Specialist"
+    };
+    let footer_note = if rank == CrewRank::Sun {
+        "Primary star · Leads every circle"
+    } else {
+        "Isolated workspace & per-agent sandbox"
+    };
     view! {
         <section class="genesis" data-genesis aria-label="Genesis">
             <details class="genesis__ritual" open=bootstrap.agents.is_empty() id="genesis-ritual">
@@ -408,15 +491,10 @@ pub fn genesis(bootstrap: &ShellBootstrap) -> impl IntoView + use<> {
                         class="genesis__form"
                         style=sigil_style_vars(&preview)
                     >
-                        <div class="genesis__stage">
-                            <div class="genesis__preview" data-genesis-preview aria-hidden="true">
-                                <span class="sigil__art" inner_html=sigil_svg(&preview, rank, SigilSize::Genesis)></span>
-                            </div>
-                        </div>
                         <div class="genesis__console">
                             <header class="genesis__header">
                                 <div class="genesis__title-group">
-                                    <span class="genesis__eyebrow">"New Agent"</span>
+                                    <span class="genesis__title">"New Agent"</span>
                                 </div>
                                 <button
                                     type="button"
@@ -468,16 +546,45 @@ pub fn genesis(bootstrap: &ShellBootstrap) -> impl IntoView + use<> {
                                             <span class="sr-only">"Description"</span>
                                             <textarea
                                                 name="description"
-                                                rows="3"
+                                                rows="4"
                                                 maxlength=AGENT_DESCRIPTION_MAX_CHARS.to_string()
                                                 placeholder="Description"
                                             ></textarea>
                                         </label>
+                                        <div class="genesis__identity-notes">
+                                            <p class="genesis__identity-hint">
+                                                "Draft a rough role or leave blank, then click Refine to polish title and mission."
+                                            </p>
+                                            <dl class="genesis__specs">
+                                                <div class="genesis__spec-row">
+                                                    <dt>"Rank"</dt>
+                                                    <dd>{rank_label}</dd>
+                                                </div>
+                                                <div class="genesis__spec-row">
+                                                    <dt>"Workspace"</dt>
+                                                    <dd class="genesis__spec-mono">"/workspace/<id>"</dd>
+                                                </div>
+                                                <div class="genesis__spec-row">
+                                                    <dt>"Sandbox"</dt>
+                                                    <dd>"Per-agent UID · Shell Ask by default"</dd>
+                                                </div>
+                                            </dl>
+                                        </div>
                                     </div>
                                 </div>
                                 <div class="genesis__forge">
                                     <div class="genesis__pane-head">
                                         <span class="genesis__pane-title">"Persona"</span>
+                                    </div>
+                                    <div class="genesis__stage">
+                                        <div class="genesis__viewport" data-genesis-viewport>
+                                            <div class="genesis__preview" data-genesis-preview aria-hidden="true">
+                                                <span class="sigil__art" inner_html=sigil_svg(&preview, rank, SigilSize::Genesis)></span>
+                                            </div>
+                                        </div>
+                                        <div class="genesis__stage-caption">
+                                            <span class="genesis__stage-summary" data-genesis-summary=summary></span>
+                                        </div>
                                     </div>
                                     <div class="genesis__pane-body">
                                         {morph}
@@ -485,10 +592,15 @@ pub fn genesis(bootstrap: &ShellBootstrap) -> impl IntoView + use<> {
                                             <legend class="sr-only">"Persona"</legend>
                                             {rays}
                                         </fieldset>
+                                        <div class="genesis__temperament">
+                                            <span class="genesis__temperament-label">"Behavioral profile"</span>
+                                            <p class="genesis__temperament-text" data-genesis-temperament=temperament></p>
+                                        </div>
                                     </div>
                                 </div>
                             </div>
                             <footer class="genesis__footer">
+                                <span class="genesis__footer-note">{footer_note}</span>
                                 <button type="submit" data-agent-create-submit class="genesis__submit">
                                     <span class="meridian__glyph-slot" inner_html=NOVA_GLYPH></span>
                                     {inscription("Breathe life".to_string())}
@@ -630,6 +742,12 @@ pub fn circles_nav(bootstrap: &ShellBootstrap) -> impl IntoView + use<> {
         .unwrap_or_default();
     let init_chosen_count = usize::from(!bootstrap.agents.is_empty());
     let init_count_badge = format!("{init_chosen_count} / 6");
+    let init_chosen_names: Vec<&str> = bootstrap
+        .agents
+        .first()
+        .map(|sun| vec![sun.name.as_str()])
+        .unwrap_or_default();
+    let init_circle_summary = circle_stage_summary(&init_chosen_names, init_chosen_count);
     let workspace_hue = bootstrap.workspace_tool_hue();
     let terminal_hue = bootstrap.terminal_tool_hue();
     let browser_hue = bootstrap.browser_tool_hue();
@@ -688,7 +806,7 @@ pub fn circles_nav(bootstrap: &ShellBootstrap) -> impl IntoView + use<> {
                         <div class="genesis__console circles__rename-drawer circle-form__form">
                             <header class="genesis__header">
                                 <div class="genesis__title-group">
-                                    <span class="genesis__eyebrow">"New Circle"</span>
+                                    <span class="genesis__title">"New Circle"</span>
                                 </div>
                                 <button
                                     type="button"
@@ -709,13 +827,23 @@ pub fn circles_nav(bootstrap: &ShellBootstrap) -> impl IntoView + use<> {
                                             data-circle-count=init_count_badge
                                         ></span>
                                     </div>
-                                    <div class="genesis__pane-body">
-                                        <div class="circles__rename-head">
+                                    <div class="circle-form__stage">
+                                        <div class="circle-form__viewport" data-circle-viewport></div>
+                                        <div class="circle-form__stage-bar">
                                             <span
                                                 class="meridian__glyph-slot circle-form__orbit-dial"
                                                 inner_html=seed_orbit
                                             ></span>
+                                            <span
+                                                class="circle-form__stage-summary"
+                                                data-circle-summary=init_circle_summary
+                                            ></span>
+                                        </div>
+                                    </div>
+                                    <div class="genesis__pane-body">
+                                        <div class="circles__rename-head">
                                             <span class="circles__rename-field">
+                                                <span class="circle-form__field-label">"Circle name"</span>
                                                 <input
                                                     type="text"
                                                     name="title"
@@ -762,6 +890,7 @@ pub fn circles_nav(bootstrap: &ShellBootstrap) -> impl IntoView + use<> {
                                 </div>
                             </div>
                             <footer class="genesis__footer">
+                                <span class="genesis__footer-note">"Shared group canal · Helios + selected crew"</span>
                                 <button type="submit" class="circle-form__submit">
                                     <span class="meridian__glyph-slot" inner_html=SEED_GLYPH></span>
                                     {inscription("Form circle".to_string())}
@@ -918,18 +1047,22 @@ fn circle_row(bootstrap: &ShellBootstrap, circle: &CircleSummary) -> impl IntoVi
             circle_council_slot(bootstrap, agent, is_member)
         })
         .collect_view();
-    let chosen_count = bootstrap
+    let chosen_names: Vec<&str> = bootstrap
         .agents
         .iter()
         .enumerate()
         .filter(|(idx, agent)| *idx == 0 || circle.member_ids.iter().any(|id| id == &agent.id))
-        .count();
+        .map(|(_, agent)| agent.name.as_str())
+        .collect();
+    let chosen_count = chosen_names.len();
+    let circle_summary = circle_stage_summary(&chosen_names, chosen_count);
     let sun_style = bootstrap
         .agents
         .first()
         .map(|sun| sigil_style_vars(&sun.persona))
         .unwrap_or_default();
     let count_badge = format!("{chosen_count} / 6");
+    let reshape_title = format!("Reshape · {label}");
     view! {
         <li
             class="circles__row"
@@ -965,7 +1098,7 @@ fn circle_row(bootstrap: &ShellBootstrap, circle: &CircleSummary) -> impl IntoVi
                     <div class="genesis__console circles__rename-drawer circle-form__form">
                         <header class="genesis__header">
                             <div class="genesis__title-group">
-                                <span class="genesis__eyebrow">"Reshape Circle"</span>
+                                <span class="genesis__title">{reshape_title}</span>
                             </div>
                             <button
                                 type="button"
@@ -985,13 +1118,23 @@ fn circle_row(bootstrap: &ShellBootstrap, circle: &CircleSummary) -> impl IntoVi
                                         data-circle-count=count_badge
                                     ></span>
                                 </div>
-                                <div class="genesis__pane-body">
-                                    <div class="circles__rename-head">
+                                <div class="circle-form__stage">
+                                    <div class="circle-form__viewport" data-circle-viewport></div>
+                                    <div class="circle-form__stage-bar">
                                         <span
                                             class="meridian__glyph-slot circle-form__orbit-dial"
                                             inner_html=header_orbit
                                         ></span>
+                                        <span
+                                            class="circle-form__stage-summary"
+                                            data-circle-summary=circle_summary
+                                        ></span>
+                                    </div>
+                                </div>
+                                <div class="genesis__pane-body">
+                                    <div class="circles__rename-head">
                                         <span class="circles__rename-field">
+                                            <span class="circle-form__field-label">"Circle name"</span>
                                             <input
                                                 type="text"
                                                 name="title"

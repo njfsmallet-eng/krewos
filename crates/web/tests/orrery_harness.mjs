@@ -20,6 +20,13 @@ let skyCacheRenders = 0;
 let warmTargetRenders = 0;
 let inFlightCompiles = 0;
 let maxConcurrentCompiles = 0;
+let lastClearColor = 0;
+let lastClearAlpha = 0;
+let activeViewport = null;
+let activeScissor = null;
+let activeScissorTest = false;
+let lastMainRenderState = null;
+let lastMainCameraDistance = null;
 const compiledPrograms = new Set();
 class KeepingRenderer {
   constructor(opts) {
@@ -28,8 +35,20 @@ class KeepingRenderer {
   setPixelRatio(r) {
     lastPixelRatio = r;
   }
-  setClearColor() {}
+  setClearColor(color, alpha = 1) {
+    lastClearColor = color;
+    lastClearAlpha = alpha;
+  }
   clear() {}
+  setViewport(x, y, w, h) {
+    activeViewport = { x, y, w, h };
+  }
+  setScissor(x, y, w, h) {
+    activeScissor = { x, y, w, h };
+  }
+  setScissorTest(enabled) {
+    activeScissorTest = Boolean(enabled);
+  }
   getContext() {
     return {};
   }
@@ -60,7 +79,7 @@ class KeepingRenderer {
     inFlightCompiles -= 1;
     return target;
   }
-  render(scene) {
+  render(scene, camera) {
     if (currentRenderTarget && currentRenderTarget.texture) {
       if (currentRenderTarget.width === 1 && currentRenderTarget.height === 1) {
         warmTargetRenders += 1;
@@ -80,6 +99,15 @@ class KeepingRenderer {
       });
     } else {
       drawn = scene;
+      lastMainCameraDistance =
+        camera && camera.position ? camera.position.length() : null;
+      lastMainRenderState = {
+        scissorTest: activeScissorTest,
+        scissor: activeScissor ? { ...activeScissor } : null,
+        viewport: activeViewport ? { ...activeViewport } : null,
+        clearColor: lastClearColor,
+        clearAlpha: lastClearAlpha,
+      };
     }
   }
 }
@@ -208,6 +236,10 @@ let currentView = "field";
 let currentViewId = "";
 let loginCardMock = null;
 let loginMainMock = null;
+let genesisDialogMock = null;
+let genesisViewportMock = null;
+let circleRitualMock = null;
+let circleViewportMock = null;
 const query = (selector, rootEl) =>
   selector.includes(".orbit-track")
     ? tracks
@@ -221,13 +253,25 @@ const query = (selector, rootEl) =>
           ? loginMainMock
             ? [loginMainMock]
             : []
-          : selector === "[data-field]"
-            ? [field]
-            : selector === "[data-constellation]"
-              ? rootEl && rootEl !== field
-                ? []
-                : [constellation]
-              : [];
+          : selector === "[data-genesis-dialog][open]"
+            ? genesisDialogMock && genesisDialogMock.open
+              ? [genesisDialogMock]
+              : []
+            : selector === "[data-genesis-viewport]"
+              ? genesisViewportMock
+                ? [genesisViewportMock]
+                : []
+              : selector === "[data-circle-viewport]"
+                ? circleViewportMock
+                  ? [circleViewportMock]
+                  : []
+                : selector === "[data-field]"
+                  ? [field]
+                  : selector === "[data-constellation]"
+                    ? rootEl && rootEl !== field
+                      ? []
+                      : [constellation]
+                    : [];
 
 const scope = {
   THREE,
@@ -247,7 +291,10 @@ const scope = {
   String,
   JSON,
   window: { devicePixelRatio: 1 },
-  document: { createElement: () => element({}, {}) },
+  document: {
+    createElement: () => element({}, {}),
+    getElementById: (id) => (id === "circle-form" ? circleRitualMock : null),
+  },
   $: (selector, rootEl) => query(selector, rootEl)[0] || null,
   $$: (selector, rootEl) => query(selector, rootEl),
   cosmosData: (name) => (name === "data-view" ? currentView : name === "data-view-id" ? currentViewId : ""),
@@ -2719,6 +2766,106 @@ if (craftPersonaSeed("#123", "sun", 0.5, null, null, 0) !== "#123") {
   if (!cold.isRemoved()) {
     fail("cold-load loader bug: loader DOM node must be removed after celestial exit");
   }
+}
+
+/* Inset Panel 3D Observatory Window scissor-clipping contract for Agent & Circle editors */
+{
+  const savedView = currentView;
+  const savedViewId = currentViewId;
+  currentView = "field";
+  currentViewId = "";
+
+  const agentViewportRect = {
+    left: 820,
+    top: 88,
+    width: 700,
+    height: 190,
+    right: 1520,
+    bottom: 278,
+  };
+  genesisDialogMock = {
+    open: true,
+    matches: (sel) => sel === ":modal",
+  };
+  genesisViewportMock = element({}, {}, agentViewportRect);
+  sky.previewGenesis({
+    mode: "create",
+    rank: "orbiter",
+    seed: "genesis",
+    morphSeed: "genesis",
+    hue: 180,
+    energy: 0.5,
+    warmth: 0.5,
+    rigor: 0.5,
+  });
+  frame(200);
+  if (!lastMainRenderState || !lastMainRenderState.scissorTest) {
+    fail("Genesis Inset Panel preview must enable WebGL scissor-clipping inside [data-genesis-viewport]");
+  }
+  const expectedAgentX = agentViewportRect.left - fieldBox.left;
+  const expectedAgentY = fieldBox.height - (agentViewportRect.top - fieldBox.top + agentViewportRect.height);
+  if (
+    !lastMainRenderState.scissor ||
+    Math.abs(lastMainRenderState.scissor.x - expectedAgentX) > 1 ||
+    Math.abs(lastMainRenderState.scissor.y - expectedAgentY) > 1 ||
+    Math.abs(lastMainRenderState.scissor.w - agentViewportRect.width) > 1 ||
+    Math.abs(lastMainRenderState.scissor.h - agentViewportRect.height) > 1
+  ) {
+    fail(
+      `Genesis viewport scissor mismatch: got ${JSON.stringify(lastMainRenderState.scissor)}, expected (${expectedAgentX}, ${expectedAgentY}, ${agentViewportRect.width}, ${agentViewportRect.height})`,
+    );
+  }
+  if (activeScissorTest !== false) {
+    fail("WebGL scissor test must be disabled after rendering the preview viewport");
+  }
+  if (!(lastMainCameraDistance > 1.2 && lastMainCameraDistance < 2.25)) {
+    fail(
+      `Genesis orbiter preview camera must frame the planet generously (distance in 1.2..2.25), got ${lastMainCameraDistance}`,
+    );
+  }
+
+  genesisDialogMock = null;
+  genesisViewportMock = null;
+  sky.previewGenesis(null);
+  frame(201);
+  if (lastMainRenderState && lastMainRenderState.scissorTest) {
+    fail("Closing Genesis preview must restore full-canvas rendering with scissorTest=false");
+  }
+
+  const circleViewportRect = {
+    left: 280,
+    top: 92,
+    width: 460,
+    height: 168,
+    right: 740,
+    bottom: 260,
+  };
+  circleRitualMock = { open: true };
+  circleViewportMock = element({}, {}, circleViewportRect);
+  sky.previewCouncil(["agent-0", "agent-1"]);
+  frame(202);
+  if (!lastMainRenderState || !lastMainRenderState.scissorTest) {
+    fail("Circle Inset Panel preview must enable WebGL scissor-clipping inside [data-circle-viewport]");
+  }
+  const expectedCircleX = circleViewportRect.left - fieldBox.left;
+  const expectedCircleY = fieldBox.height - (circleViewportRect.top - fieldBox.top + circleViewportRect.height);
+  if (
+    !lastMainRenderState.scissor ||
+    Math.abs(lastMainRenderState.scissor.x - expectedCircleX) > 1 ||
+    Math.abs(lastMainRenderState.scissor.y - expectedCircleY) > 1 ||
+    Math.abs(lastMainRenderState.scissor.w - circleViewportRect.width) > 1 ||
+    Math.abs(lastMainRenderState.scissor.h - circleViewportRect.height) > 1
+  ) {
+    fail(
+      `Circle viewport scissor mismatch: got ${JSON.stringify(lastMainRenderState.scissor)}, expected (${expectedCircleX}, ${expectedCircleY}, ${circleViewportRect.width}, ${circleViewportRect.height})`,
+    );
+  }
+  circleRitualMock = null;
+  circleViewportMock = null;
+  sky.previewCouncil(null);
+  currentView = savedView;
+  currentViewId = savedViewId;
+  frame(203);
 }
 
 console.log("orrery harness ok");

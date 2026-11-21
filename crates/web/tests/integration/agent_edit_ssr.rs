@@ -124,6 +124,27 @@ fn the_edit_ritual_is_the_genesis_compass_prefilled_with_the_agent() {
         "the preview is the agent's own body: rook, first of the crew, is its sun"
     );
     assert!(form.contains("data-genesis-rank=\"sun\""), "{form}");
+    assert!(
+        form.contains("<span class=\"genesis__title\">Reshape · Rook</span>"),
+        "edit header shows clean Sora title with agent name: {form}"
+    );
+    let forge_at = form.find("class=\"genesis__forge\"").expect("forge");
+    let stage_at = form.find("class=\"genesis__stage\"").expect("stage");
+    let morph_at = form.find("data-genesis-morphology").expect("morphology");
+    assert!(
+        forge_at < stage_at && stage_at < morph_at,
+        "edit sigil inspector stage must sit inside the right Persona column above morphology & dials"
+    );
+    assert!(
+        form.contains("data-genesis-viewport")
+            && form.contains("data-genesis-summary=\"")
+            && form.contains(&format!(
+                "data-genesis-temperament=\"{}\"",
+                krewos_web::persona::temperament_sentence(&traits)
+            ))
+            && form.contains("/workspace/rook"),
+        "edit sigil inspector carries 3D viewport cutout, summary, live temperament preview, and workspace path: {form}"
+    );
     assert!(form.contains("data-inscription=\"Reshape\""), "{form}");
 }
 

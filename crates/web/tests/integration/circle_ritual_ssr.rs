@@ -301,12 +301,42 @@ fn circle_creation_is_a_two_column_obsidian_glass_console_modal_with_council_slo
         "circle ritual must use the two-column Obsidian Glass Console layout: {ritual}"
     );
     assert!(
-        ritual.contains("New Circle")
+        ritual.contains("<span class=\"genesis__title\">New Circle</span>")
             && ritual.contains(">Council<")
+            && ritual.contains("class=\"circle-form__stage\"")
+            && ritual.contains("data-circle-viewport")
+            && ritual.contains("data-circle-summary=")
             && ritual.contains("data-circle-count=\"1 / 6\"")
             && ritual.contains("data-circle-select-all")
             && ritual.contains("data-circle-select-reset"),
-        "circle console header exposes minimal New Circle eyebrow, Council 1 / 6 readout, and quick roster actions: {ritual}"
+        "circle console header exposes clean Sora title, integrated Council 3D viewport + summary, 1 / 6 readout, and quick roster actions: {ritual}"
+    );
+    let identity_at = ritual
+        .find("class=\"genesis__identity circle-form__identity\"")
+        .expect("identity");
+    let stage_at = ritual
+        .find("class=\"circle-form__stage\"")
+        .expect("circle stage");
+    let slots_at = ritual
+        .find("class=\"circle-form__slots\"")
+        .expect("circle slots");
+    assert!(
+        identity_at < stage_at && stage_at < slots_at,
+        "circle 3D council stage must sit at the top of the left Council column above slots"
+    );
+    assert!(
+        APP_CSS.contains(".circle-form__slot-remove {")
+            && APP_CSS.contains(".circle-form__slot:hover .circle-form__slot-remove")
+            && APP_CSS.contains("grid-template-columns: repeat(3, minmax(0, 1fr));")
+            && APP_CSS.contains("height: clamp(6.5rem, 13.5dvh, 8.25rem);")
+            && APP_CSS.contains(".circle-form__viewport::after {")
+            && APP_CSS.contains(
+                ".circle-form__stage-bar {\n  display: flex;\n  align-items: center;\n  justify-content: center;"
+            )
+            && APP_CSS.contains(
+                ".circle-form__identity > .genesis__pane-body {\n  flex: 1 1 0%;\n  padding: 0.75rem 1.25rem 0.9rem;\n  gap: 0.55rem;"
+            ),
+        "Circle console must hide Council × at rest, cap Crew grid to 3 balanced columns on desktop, use refined centered Council 3D stage with subtle aura, and keep tight rhythm under Circle name"
     );
     assert!(
         !ritual.contains("data-circle-stage-caption")

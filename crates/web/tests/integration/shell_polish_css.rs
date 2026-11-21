@@ -315,11 +315,7 @@ fn stream_top_dissolves_toward_the_stage_once_lines_hide_above() {
         css.contains("html[data-window-blurred]") && css.contains("animation-play-state: paused"),
         "unfocused windows must pause infinite CSS @keyframes animations"
     );
-    for signature in [
-        ".souffle__skills:not([hidden]) {",
-        ".genesis__console {",
-        ".login__card {",
-    ] {
+    for signature in [".souffle__skills:not([hidden]) {", ".login__card {"] {
         assert!(
             css.split(signature)
                 .nth(1)
@@ -516,29 +512,12 @@ fn tool_panels_use_inset_obsidian_panel_while_observatory_rituals_follow_golden_
         );
     }
 
-    // 3D Observatory rituals (Genesis / Reshape) stay anchored below the live 3D zenith planet.
+    // Creation & Reshape consoles (New/Reshape Agent, Empty-crew onboarding, New/Reshape Circle)
+    // and all 7 tool/inspection consoles render as full-width 8px Inset Panels right of the Meridian.
     for selector in [
         ".genesis__dialog:modal {",
         ".cosmos[data-crew-empty=\"true\"] .genesis__dialog[open]:not(:modal) {",
-    ] {
-        let block = css
-            .split(selector)
-            .nth(1)
-            .and_then(|tail| tail.split('}').next())
-            .unwrap_or_else(|| panic!("missing modal rule for {selector}"));
-        assert!(
-            block.contains("width: var(--mc-panel-width)")
-                && block.contains("height: var(--mc-panel-height)")
-                && block.contains("max-width: var(--mc-panel-width)")
-                && block.contains("max-height: var(--mc-panel-height)")
-                && block.contains("margin: var(--mc-panel-top) auto auto")
-                && block.contains("overflow: hidden"),
-            "{selector} must stay sized to the golden ratio tokens below the 3D zenith sigil: {block}"
-        );
-    }
-
-    // All 7 tool/inspection consoles render as Inset Panels right of the Meridian with 8px breathing margin.
-    for selector in [
+        ".circle-form:is([open], :target) .circle-form__dialog,\n.circles__row:has([data-circle-rename-form]:not([hidden])) .circle-form__dialog {",
         ".workspace__dialog:modal {",
         ".routines__dialog:modal {",
         ".browser__dialog:modal {",
@@ -662,41 +641,52 @@ fn tool_panels_use_inset_obsidian_panel_while_observatory_rituals_follow_golden_
 fn panels_use_airy_borderless_glass_horizon_inputs_and_meridian_pills() {
     let css = krewos_web::styles::APP_CSS;
 
-    // 1. Outer console envelope: borderless translucent glass veil with flat top horizon thread.
+    // 1. Outer console envelope: unified neutral obsidian Inset Panel card (12px radius, 1px subtle border).
     let console_block = css
         .split(".genesis__console {")
         .nth(1)
         .and_then(|tail| tail.split('}').next())
         .expect(".genesis__console block");
     assert!(
-        console_block.contains("border: 0;")
-            && console_block.contains("padding: 0.5rem 0.85rem 0.85rem;")
-            && !console_block.contains("border: 1px solid")
+        console_block.contains("padding: 0;")
+            && console_block.contains("border-radius: 12px;")
+            && console_block.contains("border: 1px solid var(--border-panel);")
+            && console_block.contains("box-shadow: none;")
+            && !console_block.contains("backdrop-filter:")
             && !console_block.contains("radial-gradient("),
-        "outer console must use slim 0.5rem/0.85rem header padding and no coarse 4-sided border: {console_block}"
+        "outer console must use the unified neutral obsidian Inset Panel shell: {console_block}"
     );
-    let console_before = css
-        .split(".genesis__console::before {")
+    let header_block = css
+        .split(".genesis__header {")
         .nth(1)
         .and_then(|tail| tail.split('}').next())
-        .expect(".genesis__console::before block");
+        .expect(".genesis__header block");
     assert!(
-        console_before.contains("left: 0;") && console_before.contains("right: 0;"),
-        "top horizon filament must span full panel width so the top edge stays flat: {console_before}"
+        header_block.contains("height: 2.75rem;")
+            && header_block.contains("background: var(--bg-surface);")
+            && header_block.contains("border-bottom: 1px solid var(--border-subtle);"),
+        ".genesis__header must match the unified 2.75rem --bg-surface chrome bar: {header_block}"
+    );
+    let footer_block = css
+        .split(".genesis__footer {")
+        .nth(1)
+        .and_then(|tail| tail.split('}').next())
+        .expect(".genesis__footer block");
+    assert!(
+        footer_block.contains("background: var(--bg-surface);")
+            && footer_block.contains("border-top: 1px solid rgb(255 255 255 / 0.1);")
+            && footer_block.contains("justify-content: space-between;"),
+        ".genesis__footer must anchor cleanly at the bottom on --bg-surface with a crisp top hairline and balanced left/right alignment: {footer_block}"
     );
     assert!(
         css.contains(".genesis__dial {\n")
             && css.contains(".genesis__field :is(input, textarea) {"),
-        "console defines dials and horizon inputs"
+        "console defines dials and recessed obsidian inputs"
     );
 
-    // 2. No nested 'Russian doll' boxes inside Observatory rituals; tool consoles use intentional
-    // two-tone master/detail stratification (`--bg-surface` chrome/lists vs `--bg-canvas` primary reading/PTY area).
-    for nested_selector in [
-        ".genesis__identity,\n.genesis__forge {",
-        ".genesis__morphology {",
-        ".genesis__dial {",
-    ] {
+    // 2. No nested 'Russian doll' boxes inside controls; all 2-column consoles follow the
+    // monotonic left -> right obsidian luminance gradient (`--bg-void` -> `--bg-canvas` -> `--bg-surface`).
+    for nested_selector in [".genesis__morphology {", ".genesis__dial {"] {
         let block = css
             .split(nested_selector)
             .nth(1)
@@ -708,10 +698,31 @@ fn panels_use_airy_borderless_glass_horizon_inputs_and_meridian_pills() {
         );
     }
 
-    // Monotonic left -> right luminance gradient across all 2-column tool views:
+    // Monotonic left -> right luminance gradient across all 2-column views (Terminal, Explorer,
+    // Routines, Vault, New/Reshape Agent, New/Reshape Circle):
     // Meridian (--bg-void #000000) -> left pane (--bg-canvas #06070a) -> right pane (--bg-surface #0a0b0f),
-    // with recessed wells (--bg-recessed #030406) inside the elevated right surface.
+    // with recessed wells (--bg-recessed #030406) inside the elevated surfaces.
     for (selector, expected_bg, expected_divider) in [
+        (
+            ".genesis__identity {",
+            "background: var(--bg-canvas);",
+            "border-right: 1px solid var(--border-subtle);",
+        ),
+        (
+            ".genesis__forge > .genesis__pane-body {",
+            "background: var(--bg-surface);",
+            "",
+        ),
+        (
+            ".circle-form__identity > .genesis__pane-body {",
+            "background: var(--bg-canvas);",
+            "",
+        ),
+        (
+            ".circle-form__roster {",
+            "background: var(--bg-surface);",
+            "",
+        ),
         (
             ".terminal__stage {",
             "background: var(--bg-canvas);",
@@ -760,22 +771,34 @@ fn panels_use_airy_borderless_glass_horizon_inputs_and_meridian_pills() {
         );
     }
 
-    // 3. Horizon-style inputs (bottom hairline only, no 4-sided box).
-    for input_selector in [
+    // 3. Recessed obsidian inputs on Agent & Circle creation/edit consoles (matching Vault);
+    // base Routines inputs preserve their horizon underline.
+    for recessed_input in [
         ".genesis__field :is(input, textarea) {",
-        ".routines__input,\n.routines__select,\n.routines__textarea {",
         ".circles__rename-form .circles__rename-input {",
     ] {
         let block = css
-            .split(input_selector)
+            .split(recessed_input)
             .nth(1)
             .and_then(|tail| tail.split('}').next())
-            .unwrap_or_else(|| panic!("missing input rule for {input_selector}"));
+            .unwrap_or_else(|| panic!("missing recessed input rule for {recessed_input}"));
         assert!(
-            block.contains("border: 0;") && block.contains("border-bottom: 1px solid"),
-            "{input_selector} must use a bottom horizon line instead of a closed box: {block}"
+            block.contains("background: var(--bg-recessed);")
+                && block.contains("border: 1px solid var(--border-subtle);")
+                && block.contains("border-radius: 8px;"),
+            "{recessed_input} must use recessed obsidian well styling matching Vault: {block}"
         );
     }
+    let routines_input = css
+        .split(".routines__input,\n.routines__select,\n.routines__textarea {")
+        .nth(1)
+        .and_then(|tail| tail.split('}').next())
+        .expect("missing base routines input rule");
+    assert!(
+        routines_input.contains("border: 0;")
+            && routines_input.contains("border-bottom: 1px solid"),
+        "base .routines__input/.routines__select/.routines__textarea keeps bottom horizon line: {routines_input}"
+    );
 
     // 4. Meridian-style pills and secondary actions: borderless & transparent at rest.
     for pill_selector in [

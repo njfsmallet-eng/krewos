@@ -593,6 +593,14 @@
     if (countEl) {
       countEl.setAttribute("data-circle-count", `${chosenIds.length} / 6`);
     }
+    const summaryEl = $("[data-circle-summary]", scope);
+    if (summaryEl) {
+      const summaryText =
+        names.length > 0
+          ? `${names.join(" · ")} · ${chosenIds.length} / 6`
+          : `${chosenIds.length} / 6`;
+      summaryEl.setAttribute("data-circle-summary", summaryText);
+    }
     const nameInput = $("[data-circle-rename-input], [data-circle-create-input]", scope);
     if (nameInput) {
       nameInput.placeholder = names.length >= 2 ? names.join(" · ") : "Circle name";
