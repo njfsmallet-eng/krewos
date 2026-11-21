@@ -5,7 +5,6 @@ use krewos_web::bootstrap::{CosmosView, ShellBootstrap};
 use krewos_web::cosmos::{GenesisTrait, cosmos_html};
 use krewos_web::persona::Persona;
 use krewos_web::shell_progressive::SHELL_JS_MODULES;
-use krewos_web::sigil::{CrewRank, sigil_body};
 use krewos_web::styles::APP_CSS;
 
 fn crew(view: CosmosView) -> ShellBootstrap {
@@ -116,14 +115,11 @@ fn the_edit_ritual_is_the_genesis_compass_prefilled_with_the_agent() {
             "ids never clash with the genesis form: {input}"
         );
     }
-    assert!(
-        form.contains(&format!(
-            "data-body=\"{}\"",
-            sigil_body(&persona, CrewRank::Sun).name()
-        )),
-        "the preview is the agent's own body: rook, first of the crew, is its sun"
-    );
     assert!(form.contains("data-genesis-rank=\"sun\""), "{form}");
+    assert!(
+        !form.contains("data-genesis-preview") && !form.contains("sigil__svg"),
+        "reshape console uses the live 3D WebGL2 viewport only (no 2D SVG fallback): {form}"
+    );
     assert!(
         form.contains("<span class=\"genesis__title\">Reshape · Rook</span>"),
         "edit header shows clean Sora title with agent name: {form}"

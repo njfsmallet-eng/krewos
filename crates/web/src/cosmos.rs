@@ -16,23 +16,19 @@ mod dialogs;
 mod stream;
 mod timeline;
 
-use std::collections::HashMap;
-
 use krewos_events::Presence;
 use leptos::prelude::*;
 
 use crate::bootstrap::{CosmosView, ShellBootstrap, agent_href};
 use crate::constellation::{
     FIELD_ELEVATION, FieldLayout, FieldProjection, Point, RingOrbit, field_layout, field_positions,
-    row_positions, silhouette, thread_order, thread_path,
+    row_positions, silhouette,
 };
 use crate::meridian::inscription;
 use crate::orrery::THREE_MODULE_PATH;
 use crate::persona::Persona;
 use crate::presence::presence_label;
-use crate::sigil::{
-    CrewRank, SigilSize, field_orbit_pin_y, sigil_body, sigil_style_vars, sigil_svg,
-};
+use crate::sigil::{CrewRank, sigil_body, sigil_style_vars};
 use crate::ssr_render::ssr_render_to_html;
 
 pub use crate::browser::UI_BROWSER_PATH;
@@ -57,12 +53,11 @@ pub const UI_CIRCLES_PATH: &str = "/ui/circles";
 /// Fragment routes the script swaps in after server events.
 pub const UI_CONSTELLATION_PATH: &str = "/ui/constellation";
 pub const UI_STREAM_PATH: &str = "/ui/stream";
-pub const UI_SIGIL_PATH: &str = "/ui/sigil";
 /// The whole `main.cosmos` for a view (navigation without a reload).
 pub const UI_COSMOS_PATH: &str = "/ui/cosmos";
 pub const RUNTIME_EVENTS_PATH: &str = "/api/events";
 
-/// Where one sigil sits in the rendered view.
+/// Where one star anchor sits in the rendered view.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Placement {
     pub agent_id: String,
@@ -72,7 +67,6 @@ pub struct Placement {
     pub orbit: Option<RingOrbit>,
     /// Part of the view's focus (circle member, intimate agent, or any agent on the field).
     pub in_view: bool,
-    pub size: SigilSize,
 }
 
 /// Server-side layout of every agent for the bootstrap's view.
@@ -124,11 +118,6 @@ pub fn placements(bootstrap: &ShellBootstrap) -> Vec<Placement> {
             drift_phase: phase(id),
             orbit: None,
             in_view: true,
-            size: if intimate {
-                SigilSize::Intimate
-            } else {
-                SigilSize::Field
-            },
         })
         .collect();
     // DM and circle views show only conversation participants, not the dimmed field roster.
@@ -140,7 +129,6 @@ pub fn placements(bootstrap: &ShellBootstrap) -> Vec<Placement> {
             drift_phase: slot.drift_phase,
             orbit: slot.orbit,
             in_view: field_in_view,
-            size: SigilSize::Field,
         }));
     }
     // Keep roster order in the markup so focus order matches the store.
@@ -173,23 +161,15 @@ fn star_style(placement: &Placement, persona: &Persona) -> String {
     )
 }
 
-/// A field star's body and seat. The ring elements are unitless (degrees, seconds, world
-/// units) so the script can turn the ring and project it; `--x`/`--y`, `--orbit-depth` and
-/// `--body-px` are the rest pose on the reference field, for a page without script.
-/// `--orbit-pin` shifts the anchor from the sigil box centre to the painted body, as a fraction
-/// of the body size.
+/// A field star's orbital parameters and initial reference size (`--ring-*`, `--body-d`,
+/// `--body-px`, `--orbit-depth`) consumed by the 3D WebGL projector.
 fn field_body_style(
     placement: &Placement,
-    persona: &Persona,
     roster_index: usize,
     projection: FieldProjection,
 ) -> String {
-    let rank = CrewRank::of_roster_index(roster_index);
     let look = silhouette(roster_index);
-    let is_ringed = sigil_body(persona, rank) == crate::sigil::CelestialBody::Ringed;
     let body_px = projection.body_px(look.diameter);
-    let world_scale = body_px / SigilSize::Field.pixels() as f64;
-    let pin = field_orbit_pin_y(persona, rank, world_scale, is_ringed) / body_px;
     let depth = placement
         .orbit
         .map_or(0.5, |orbit| projection.project(orbit.world_at(0.0)).depth);
@@ -203,12 +183,13 @@ fn field_body_style(
         })
         .unwrap_or_default();
     format!(
-        "{ring}--body-d:{:.4};--body-px:{body_px:.2}px;--orbit-depth:{depth:.4};--orbit-pin:{pin:.4};",
+        "{ring}--body-d:{:.4};--body-px:{body_px:.2}px;--orbit-depth:{depth:.4};",
         look.diameter
     )
 }
 
-/// `ul[data-constellation]`: one star per agent with sigil and identity (presence is motion-only).
+/// `ul[data-constellation]`: one star anchor per agent with transparent hitbox and Sora labels
+/// projected over the 3D WebGL celestial bodies.
 pub fn constellation(bootstrap: &ShellBootstrap) -> impl IntoView + use<> {
     let projection = roster_layout(bootstrap).projection;
     let stars = placements(bootstrap)
@@ -229,12 +210,11 @@ pub fn constellation(bootstrap: &ShellBootstrap) -> impl IntoView + use<> {
                 format!(
                     "{}{}",
                     star_style(&placement, &agent.persona),
-                    field_body_style(&placement, &agent.persona, roster_index, projection)
+                    field_body_style(&placement, roster_index, projection)
                 )
             } else {
                 star_style(&placement, &agent.persona)
             };
-            let svg = sigil_svg(&agent.persona, rank, placement.size);
             let current = bootstrap.view == CosmosView::Intimate(agent.id.clone());
             Some(view! {
                 <li
@@ -253,7 +233,7 @@ pub fn constellation(bootstrap: &ShellBootstrap) -> impl IntoView + use<> {
                         href=agent_href(&agent.id)
                         aria-current=current.then_some("page")
                     >
-                        <span class="sigil__art" inner_html=svg></span>
+                        <span class="sigil__art" aria-hidden="true"></span>
                         <span
                             class="sigil__name inscription"
                             data-agent-name
@@ -287,80 +267,6 @@ pub fn constellation(bootstrap: &ShellBootstrap) -> impl IntoView + use<> {
             {stars}
         </ul>
     }
-}
-
-/// `svg[data-threads]`: in the field, one faint ellipse per ring (its elements named for the
-/// script) and one faint thread per circle joining its members' stars (named in drawing order,
-/// so the script can follow them).
-fn threads(bootstrap: &ShellBootstrap) -> Option<impl IntoView + use<>> {
-    if bootstrap.view != CosmosView::Field {
-        return None;
-    }
-    let orrery = roster_layout(bootstrap);
-    let hue = bootstrap
-        .agents
-        .first()
-        .map_or(0, |sun| sun.persona.hue().get());
-    let (scale_x, scale_y) = (orrery.projection.scale_x(), orrery.projection.scale_y());
-    let tracks = orrery
-        .rings
-        .iter()
-        .map(|ring| {
-            view! {
-                <ellipse
-                    class="orbit-track"
-                    data-ring=ring.index.to_string()
-                    data-radius=format!("{:.4}", ring.radius)
-                    data-period=format!("{:.2}", ring.period)
-                    data-bodies=ring.bodies.to_string()
-                    data-offset=format!("{:.4}", ring.offset.0)
-                    style=format!("--sigil-hue:{hue};")
-                    cx="50"
-                    cy="50"
-                    rx=format!("{:.4}", ring.radius * scale_x)
-                    ry=format!("{:.4}", ring.radius * scale_y)
-                ></ellipse>
-            }
-        })
-        .collect_view();
-    let layout = placements(bootstrap);
-    let points: HashMap<String, Point> = layout
-        .into_iter()
-        .map(|placement| (placement.agent_id, placement.point))
-        .collect();
-    let paths = bootstrap
-        .circles
-        .iter()
-        .filter_map(|circle| {
-            let (ids, members): (Vec<&str>, Vec<Point>) = circle
-                .member_ids
-                .iter()
-                .filter_map(|id| Some((id.as_str(), *points.get(id)?)))
-                .unzip();
-            let d = thread_path(&members)?;
-            let order = thread_order(&members)
-                .into_iter()
-                .map(|i| ids[i])
-                .collect::<Vec<_>>()
-                .join(" ");
-            Some(view! {
-                <path data-circle-id=circle.id.clone() class="thread" data-members=order d=d></path>
-            })
-        })
-        .collect_view();
-    Some(view! {
-        <svg
-            class="threads"
-            data-threads
-            viewBox="0 0 100 100"
-            preserveAspectRatio="none"
-            aria-hidden="true"
-            focusable="false"
-        >
-            {tracks}
-            {paths}
-        </svg>
-    })
 }
 
 /// Complete 3D scene manifest for Three.js (`data-orrery-scene`): every roster agent, its 3D body
@@ -462,14 +368,12 @@ fn orrery_scene_json(bootstrap: &ShellBootstrap, orrery: &FieldLayout) -> String
     .to_string()
 }
 
-/// `section[data-field]`: circle threads under the agent constellation. It names the WebGL
-/// module the script paints the 3D cosmos with and publishes the full 3D scene manifest across
-/// every view (`field`, `intimate`, `circle`).
+/// `section[data-field]`: WebGL2 3D cosmos stage and projected HTML star anchors across every
+/// view (`field`, `intimate`, `circle`).
 pub fn field(bootstrap: &ShellBootstrap) -> impl IntoView + use<> {
     let orrery = roster_layout(bootstrap);
     let view = orrery.projection;
     let scene = orrery_scene_json(bootstrap, &orrery);
-    let on_field = bootstrap.view == CosmosView::Field;
     view! {
         <section
             class="field"
@@ -479,11 +383,7 @@ pub fn field(bootstrap: &ShellBootstrap) -> impl IntoView + use<> {
             data-orrery-elevation=format!("{:.2}", FIELD_ELEVATION.0)
             data-orrery-extent=format!("{:.4}", view.extent)
             data-orrery-scene=scene
-            style=on_field.then(|| {
-                format!("--ring-sx:{:.4};--ring-sy:{:.4};", view.scale_x(), view.scale_y())
-            })
         >
-            {threads(bootstrap)}
             {constellation(bootstrap)}
         </section>
     }
@@ -525,7 +425,6 @@ pub fn cosmos(bootstrap: &ShellBootstrap) -> impl IntoView + use<> {
             data-presence-labels=presence_labels_json()
             data-ui-cosmos-path=UI_COSMOS_PATH
             data-ui-stream-path=UI_STREAM_PATH
-            data-ui-sigil-path=UI_SIGIL_PATH
         >
             {notice}
             {circles_nav(bootstrap)}

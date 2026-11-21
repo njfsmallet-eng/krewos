@@ -9,8 +9,6 @@ use axum::http::{Request, StatusCode, header};
 use http_body_util::BodyExt;
 use krewos_runtime::store::{MessageRole, SqliteStore};
 use krewos_runtime::{ByokCredentials, RuntimeApiState, RuntimeEventBus, app_router};
-use krewos_web::persona::Persona;
-use krewos_web::sigil::{CrewRank, SigilSize, sigil_svg};
 use leptos::config::get_configuration;
 use std::path::PathBuf;
 use tower::ServiceExt;
@@ -362,47 +360,19 @@ async fn fragment_status_codes() {
             .status,
         StatusCode::NOT_FOUND
     );
+    assert_eq!(
+        send(&state, "GET", "/ui/sigil?name=Nova&rigor=90", None)
+            .await
+            .status,
+        StatusCode::NOT_FOUND,
+        "2D SVG sigil preview endpoint is removed; WebGL2 is required"
+    );
     let no_store = RuntimeApiState::new(RuntimeEventBus::new());
     for path in ["/ui/constellation", "/ui/stream"] {
         assert_eq!(
             send(&no_store, "GET", path, None).await.status,
             StatusCode::SERVICE_UNAVAILABLE,
             "{path}"
-        );
-    }
-}
-
-#[tokio::test]
-async fn sigil_fragment_previews_structure_from_name_and_rigor() {
-    let state = RuntimeApiState::new(RuntimeEventBus::new());
-    let reply = send(&state, "GET", "/ui/sigil?name=Nova&rigor=90", None).await;
-    assert_eq!(reply.status, StatusCode::OK);
-    assert_eq!(reply.content_type.as_deref(), Some("image/svg+xml"));
-    let mut traits = Persona::derived_from_seed("nova").traits();
-    traits.rigor = 90.try_into().expect("rigor");
-    let persona = Persona::new("nova", traits);
-    assert_eq!(
-        reply.body,
-        sigil_svg(&persona, CrewRank::Orbiter, SigilSize::Genesis),
-        "without a rank, the preview is a newcomer circling the sun"
-    );
-    let sun = send(&state, "GET", "/ui/sigil?name=Nova&rigor=90&rank=sun", None).await;
-    assert_eq!(sun.status, StatusCode::OK);
-    assert_eq!(
-        sun.body,
-        sigil_svg(&persona, CrewRank::Sun, SigilSize::Genesis)
-    );
-    assert!(sun.body.contains("data-body=\"star\""), "{}", sun.body);
-
-    for bad in [
-        "/ui/sigil?name=Nova&rigor=101",
-        "/ui/sigil?rigor=x",
-        "/ui/sigil?name=Nova&rank=comet",
-    ] {
-        assert_eq!(
-            send(&state, "GET", bad, None).await.status,
-            StatusCode::BAD_REQUEST,
-            "{bad}"
         );
     }
 }

@@ -36,13 +36,14 @@
    *   bar UI and dissolve straight into the live 3D cosmos (`fast-exit`).
    * - Once revealed (`data-stage="visible"`), dwell at least `MIN_VISIBLE_MS` before pulsing to
    *   100% (`complete` for `COMPLETE_PULSE_MS`) and opening (`exiting`).
-   * - Hard `SAFETY_TIMEOUT_MS` guard ensures the veil always releases even on stalled GPU drivers.
+   * - Hard `SAFETY_TIMEOUT_MS` guard fails closed with an error if GPU shader compilation stalls.
    */
   function createOrreryLoaderController(rootEl, clockFn) {
     const nowMs = typeof clockFn === "function" ? clockFn : orreryNowMs;
     const noop = {
       update() {},
       finish() {},
+      fail() {},
       isFinished: () => true,
     };
     if (!rootEl) return noop;
@@ -106,7 +107,7 @@
     };
 
     const graceId = schedule(revealStage, GRACE_MS);
-    const safetyId = schedule(() => finish(true), SAFETY_TIMEOUT_MS);
+    const safetyId = schedule(() => fail("WebGL2 shader compilation timed out."), SAFETY_TIMEOUT_MS);
 
     function update(pct, label) {
       if (finishing || finished) return;
@@ -146,9 +147,25 @@
       }
     }
 
+    function fail(message) {
+      if (finished) return;
+      finishing = true;
+      if (typeof clearTimeout === "function") {
+        if (graceId !== null) clearTimeout(graceId);
+        if (safetyId !== null) clearTimeout(safetyId);
+      }
+      clearTimers();
+      stageVisible = true;
+      rootEl.setAttribute("data-stage", "visible");
+      rootEl.setAttribute("data-state", "unsupported");
+      rootEl.setAttribute("role", "alert");
+      if (labelEl) labelEl.textContent = message || "WebGL2 is required to run KrewOS.";
+    }
+
     return {
       update,
       finish,
+      fail,
       isFinished: () => finished || finishing,
     };
   }
@@ -160,16 +177,33 @@
     return orreryLoader;
   }
 
-  function releaseOrreryLoader(immediate) {
-    if (orreryLoader) {
-      orreryLoader.finish(immediate);
+  function failOrreryLoader(message) {
+    const text = message || "WebGL2 is required to run KrewOS.";
+    if (orreryLoader && !orreryLoader.isFinished()) {
+      orreryLoader.fail(text);
       return;
     }
-    const el = $("[data-orrery-loader]");
-    if (el) {
-      orreryLoader = createOrreryLoaderController(el);
-      orreryLoader.finish(immediate);
+    const existing = $("[data-orrery-loader]");
+    if (existing) {
+      orreryLoader = createOrreryLoaderController(existing);
+      orreryLoader.fail(text);
+      return;
     }
+    if (!document.body || typeof document.createElement !== "function") return;
+    const veil = document.createElement("div");
+    veil.className = "orrery-loader";
+    veil.setAttribute("data-orrery-loader", "");
+    veil.setAttribute("data-stage", "visible");
+    veil.setAttribute("data-state", "unsupported");
+    veil.setAttribute("role", "alert");
+    const stage = document.createElement("div");
+    stage.className = "orrery-loader__stage";
+    const err = document.createElement("p");
+    err.className = "orrery-loader__error";
+    err.textContent = text;
+    stage.append(err);
+    veil.append(stage);
+    document.body.append(veil);
   }
 
   function webglAvailable() {
@@ -186,7 +220,8 @@
 
   /**
    * Load the vendored Three.js module once, pre-compile all 9 GLSL shader programs asynchronously
-   * while driving the Eclipse & Horizon loading bar, warm the first WebGL frame, and reveal the UI.
+   * while driving the Eclipse & Horizon loading bar, warm the first WebGL2 frame, and reveal the UI.
+   * KrewOS requires WebGL2 (no 2D fallback): missing WebGL2 or initialization failure fails closed.
    */
   async function wakeOrrery() {
     if (orrery || orreryWaking) return;
@@ -194,7 +229,7 @@
     const path = field ? field.getAttribute("data-three-module") : "";
     const loader = ensureOrreryLoader();
     if (!path || !webglAvailable()) {
-      releaseOrreryLoader(true);
+      failOrreryLoader("WebGL2 is required to run KrewOS.");
       return;
     }
     orreryWaking = true;
@@ -218,7 +253,8 @@
       loader.finish(false);
     } catch (_) {
       orrery = null;
-      releaseOrreryLoader(true);
+      $(".orrery", field)?.remove();
+      failOrreryLoader("WebGL2 renderer failed to initialize.");
     } finally {
       orreryWaking = false;
     }
@@ -2874,7 +2910,6 @@
     const canvas = document.createElement("canvas");
     canvas.className = "orrery";
     canvas.setAttribute("aria-hidden", "true");
-    field.prepend(canvas);
     const renderer = new THREE.WebGLRenderer({
       canvas,
       antialias: false,
@@ -2882,6 +2917,7 @@
       alpha: true,
       powerPreference: "high-performance",
     });
+    field.prepend(canvas);
     renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
     renderer.setClearColor(0x000000, 0);
     const scene = new THREE.Scene();
@@ -3757,47 +3793,10 @@
             return parsed;
           }
         } catch (_) {
-          // Fall back to DOM extraction below.
+          // Malformed manifest yields an empty scene.
         }
       }
-      const tracks = $$("[data-threads] .orbit-track[data-ring]");
-      const domRings = tracks.map((track) => ({
-        index: parseInt(track.getAttribute("data-ring") || "0", 10),
-        radius: parseFloat(track.getAttribute("data-radius") || "0"),
-        period: parseFloat(track.getAttribute("data-period") || "600"),
-        bodies: Math.max(1, parseInt(track.getAttribute("data-bodies") || "1", 10)),
-        offset: parseFloat(track.getAttribute("data-offset") || "0"),
-      }));
-      const domStars = $$("[data-constellation] .star");
-      const domAgents = domStars.map((star, idx) => {
-        const id = star.getAttribute("data-agent-id") || `agent-${idx}`;
-        const hasOrbit = star.hasAttribute("data-orbit");
-        return {
-          id,
-          name: id,
-          title: "",
-          href: `/?agent=${encodeURIComponent(id)}`,
-          rank: star.hasAttribute("data-sun") || (!hasOrbit && idx === 0) ? "sun" : "orbiter",
-          seed: id,
-          hue: hueOf(star),
-          energy: readOrbit(star, "--sigil-energy") ?? 0.5,
-          warmth: readOrbit(star, "--sigil-warmth") ?? 0.5,
-          rigor: readOrbit(star, "--sigil-rigor") ?? 0.5,
-          state: "",
-          diameter: readOrbit(star, "--body-d") || (star.hasAttribute("data-sun") ? 1.4 : 0.72),
-          hoop: false,
-          drift: readOrbit(star, "--drift") || 0,
-          orbit: hasOrbit
-            ? {
-                ring: parseInt(star.getAttribute("data-ring") || "0", 10),
-                radius: readOrbit(star, "--ring-r") || 2.6,
-                phase: readOrbit(star, "--ring-phase") || 90,
-                period: readOrbit(star, "--ring-period") || 600,
-              }
-            : null,
-        };
-      });
-      return { rings: domRings, agents: domAgents, circles: [], whispers: [] };
+      return { rings: [], agents: [], circles: [], whispers: [] };
     }
 
     let lastSyncRawScene = null;
@@ -5161,13 +5160,6 @@
             : null;
           if (Array.isArray(manifestMembers) && manifestMembers.length > 0) {
             activePetrovaIds = manifestMembers;
-          } else {
-            const threadEl = $(`[data-threads] [data-circle-id="${cssEscape(hoveredCircleId)}"]`);
-            if (threadEl) {
-              activePetrovaIds = (threadEl.getAttribute("data-members") || "")
-                .split(" ")
-                .filter(Boolean);
-            }
           }
         }
       }

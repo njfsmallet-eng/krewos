@@ -224,14 +224,6 @@ const starOf = (tag) => {
   return element(attrs, styleOf(tag));
 };
 let stars = [...html.matchAll(/<li[^>]*class="star"[^>]*>/g)].map((m) => starOf(m[0]));
-const tracks = [...html.matchAll(/<ellipse[^>]*>/g)].map((m) =>
-  element(
-    Object.fromEntries(
-      ["data-ring", "data-radius", "data-period", "data-bodies", "data-offset"].map((n) => [n, attr(m[0], n)]),
-    ),
-    styleOf(m[0]),
-  ),
-);
 let currentView = "field";
 let currentViewId = "";
 let loginCardMock = null;
@@ -241,37 +233,35 @@ let genesisViewportMock = null;
 let circleRitualMock = null;
 let circleViewportMock = null;
 const query = (selector, rootEl) =>
-  selector.includes(".orbit-track")
-    ? tracks
-    : selector.includes(".star")
-      ? stars
-      : selector === ".login__card"
-        ? loginCardMock
-          ? [loginCardMock]
+  selector.includes(".star")
+    ? stars
+    : selector === ".login__card"
+      ? loginCardMock
+        ? [loginCardMock]
+        : []
+      : selector === ".login"
+        ? loginMainMock
+          ? [loginMainMock]
           : []
-        : selector === ".login"
-          ? loginMainMock
-            ? [loginMainMock]
+        : selector === "[data-genesis-dialog][open]"
+          ? genesisDialogMock && genesisDialogMock.open
+            ? [genesisDialogMock]
             : []
-          : selector === "[data-genesis-dialog][open]"
-            ? genesisDialogMock && genesisDialogMock.open
-              ? [genesisDialogMock]
+          : selector === "[data-genesis-viewport]"
+            ? genesisViewportMock
+              ? [genesisViewportMock]
               : []
-            : selector === "[data-genesis-viewport]"
-              ? genesisViewportMock
-                ? [genesisViewportMock]
+            : selector === "[data-circle-viewport]"
+              ? circleViewportMock
+                ? [circleViewportMock]
                 : []
-              : selector === "[data-circle-viewport]"
-                ? circleViewportMock
-                  ? [circleViewportMock]
-                  : []
-                : selector === "[data-field]"
-                  ? [field]
-                  : selector === "[data-constellation]"
-                    ? rootEl && rootEl !== field
-                      ? []
-                      : [constellation]
-                    : [];
+              : selector === "[data-field]"
+                ? [field]
+                : selector === "[data-constellation]"
+                  ? rootEl && rootEl !== field
+                    ? []
+                    : [constellation]
+                  : [];
 
 const scope = {
   THREE,
@@ -2113,7 +2103,7 @@ if (craftPersonaSeed("#123", "sun", 0.5, null, null, 0) !== "#123") {
   );
   const morphSlice = js60.slice(
     js60.indexOf("let navigationTicket = 0;"),
-    js60.indexOf("/** Where `star`'s sigil shows now"),
+    js60.indexOf("/* ---- orrery: the script turns"),
   );
   const navSlice = js60.slice(
     js60.indexOf("function settleCamera()"),
@@ -2193,7 +2183,6 @@ if (craftPersonaSeed("#123", "sun", 0.5, null, null, 0) !== "#123") {
             if (part === "[data-cosmos]") return node.hasAttribute("data-cosmos");
             if (part === "[data-field]") return node.hasAttribute("data-field");
             if (part === "[data-constellation]") return node.hasAttribute("data-constellation");
-            if (part === "[data-threads]") return node.hasAttribute("data-threads");
             if (part === "[data-ui-notice]") return node.hasAttribute("data-ui-notice");
             if (part === ".star[data-orbit]") {
               return (node.attrs.class || "").split(/\s+/).includes("star") && node.hasAttribute("data-orbit");
@@ -2765,6 +2754,33 @@ if (craftPersonaSeed("#123", "sun", 0.5, null, null, 0) !== "#123") {
   advanceTimers(600);
   if (!cold.isRemoved()) {
     fail("cold-load loader bug: loader DOM node must be removed after celestial exit");
+  }
+
+  // Unsupported WebGL2 path: fail() keeps veil visible with alert role and error message (no 2D fallback).
+  fakeNow = 0;
+  pendingTimers.clear();
+  const unsup = makeLoaderDom();
+  unsup.rootEl._children = {
+    "[data-orrery-loader-bar]": unsup.barEl,
+    "[data-orrery-loader-label]": unsup.labelEl,
+    "[data-orrery-loader-pct]": unsup.pctEl,
+  };
+  const unsupCtrl = loaderScope.createOrreryLoaderController(unsup.rootEl, () => fakeNow);
+  unsupCtrl.fail("WebGL2 is required to run KrewOS.");
+  advanceTimers(60000);
+  if (
+    unsup.isRemoved() ||
+    unsup.rootEl.getAttribute("data-stage") !== "visible" ||
+    unsup.rootEl.getAttribute("data-state") !== "unsupported" ||
+    unsup.rootEl.getAttribute("role") !== "alert" ||
+    unsup.labelEl.textContent !== "WebGL2 is required to run KrewOS."
+  ) {
+    fail(
+      `unsupported WebGL2 loader bug: expected persistent unsupported alert veil, got removed=${unsup.isRemoved()} state=${unsup.rootEl.getAttribute("data-state")} role=${unsup.rootEl.getAttribute("role")} label=${unsup.labelEl.textContent}`,
+    );
+  }
+  if (placeOrbits(10, null) !== false) {
+    fail("placeOrbits(clock, null) must return false with no 2D flatSighting fallback");
   }
 }
 

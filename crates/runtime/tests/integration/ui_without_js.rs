@@ -177,9 +177,20 @@ async fn circle_view_without_scripts_still_states_every_fact() {
             !star.contains(description),
             "{description} in star {id}:\n{star}"
         );
-        assert!(star.contains("<svg"), "sigil for {id}");
+        assert!(
+            !star.contains("<svg"),
+            "constellation star anchor for {id} must not embed a 2D fallback SVG:\n{star}"
+        );
+        assert!(
+            star.contains("class=\"sigil__art\""),
+            "3D hitbox anchor for {id}:\n{star}"
+        );
         assert!(star.contains(&format!("href=\"/?agent={id}\"")), "{star}");
     }
+    assert!(
+        html.contains("WebGL2 and JavaScript are required to run KrewOS."),
+        "SSR shell must fail closed inside <noscript> when WebGL2/JS is unavailable"
+    );
 
     // Who is doing what, as data; presence is motion-only on the sigil.
     let nova = star(&html, "nova");

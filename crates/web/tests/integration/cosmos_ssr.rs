@@ -7,7 +7,6 @@ use krewos_web::bootstrap::{
 use krewos_web::cosmos::{cosmos_html, placements};
 use krewos_web::group_threads::thread_item_api_path;
 use krewos_web::persona::Persona;
-use krewos_web::sigil::SigilSize;
 
 fn agent(id: &str, name: &str) -> AgentListItem {
     AgentListItem {
@@ -102,7 +101,7 @@ fn circles_bar_offers_a_create_menu_and_rows_can_be_renamed_or_deleted() {
     assert!(html.contains("id=\"circle-form\""));
 
     let row_marker = format!(
-        "data-circle-id=\"t1\" data-circle-thread-path=\"{}\"",
+        "data-circle-id=\"t1\" data-circle-members=\"rook iris\" data-circle-thread-path=\"{}\"",
         thread_item_api_path("t1")
     );
     assert!(html.contains(&row_marker), "{html}");
@@ -114,7 +113,7 @@ fn circles_bar_offers_a_create_menu_and_rows_can_be_renamed_or_deleted() {
 }
 
 #[test]
-fn intimate_agent_is_centred_and_large() {
+fn intimate_agent_is_centred_with_empty_3d_hitbox_anchor() {
     let layout = placements(&crew(CosmosView::Intimate("rook".into())));
     assert_eq!(
         layout.len(),
@@ -123,9 +122,14 @@ fn intimate_agent_is_centred_and_large() {
     );
     let rook = layout.iter().find(|p| p.agent_id == "rook").expect("rook");
     assert_eq!((rook.point.x, rook.point.y), (50.0, 50.0));
-    assert_eq!(rook.size, SigilSize::Intimate);
     let html = cosmos_html(&crew(CosmosView::Intimate("rook".into())));
-    assert!(html.contains("width=\"240\""), "intimate sigil size");
+    let constellation = &html[html.find("data-constellation").expect("constellation")..];
+    let constellation = &constellation[..constellation.find("</ul>").expect("constellation end")];
+    assert!(
+        constellation.contains("<span class=\"sigil__art\" aria-hidden=\"true\"></span>")
+            && !constellation.contains("<svg"),
+        "intimate star anchor must not embed a 2D fallback SVG: {constellation}"
+    );
     assert!(html.contains("aria-current=\"page\""));
     assert!(html.contains("Message to Rook"));
     for id in ["nova", "iris"] {
@@ -215,11 +219,14 @@ fn cosmos_publishes_fragment_paths_and_the_view_href() {
     for (attr, path) in [
         ("data-ui-cosmos-path", "/ui/cosmos"),
         ("data-ui-stream-path", "/ui/stream"),
-        ("data-ui-sigil-path", "/ui/sigil"),
         ("data-view-href", "/?agent=rook"),
     ] {
         assert_eq!(attr_of(&html, "data-cosmos", attr), path, "{attr}");
     }
+    assert!(
+        !html.contains("data-ui-sigil-path"),
+        "2D SVG sigil preview path must not be published: {html}"
+    );
 }
 
 #[test]

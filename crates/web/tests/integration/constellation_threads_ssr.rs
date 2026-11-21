@@ -1,5 +1,4 @@
-//! Constellation threads: in the field, each circle's members are joined by a faint thread that
-//! the meridian lights up when its orbit is pointed at.
+//! WebGL2 constellation field & scene manifest contract (zero 2D SVG threads/sigils in `.field`).
 
 use krewos_web::agents_model::AgentListItem;
 use krewos_web::bootstrap::{CircleSummary, CosmosView, ShellBootstrap};
@@ -44,70 +43,49 @@ fn crew(view: CosmosView) -> ShellBootstrap {
 }
 
 #[test]
-fn the_field_draws_one_inert_thread_per_circle_under_the_stars() {
-    let html = cosmos_html(&crew(CosmosView::Field));
-    let layer = html.find("data-threads").expect("thread layer");
-    let stars = html.find("data-constellation").expect("stars");
-    assert!(layer < stars, "threads lie under the stars");
-    let svg_start = html[..layer].rfind("<svg").expect("svg");
-    let svg = &html[svg_start..html[svg_start..].find("</svg>").expect("svg end") + svg_start];
-    assert!(svg.contains("viewBox=\"0 0 100 100\""), "{svg}");
-    assert!(svg.contains("aria-hidden=\"true\""), "{svg}");
-    assert_eq!(
-        svg.matches("class=\"orbit-track\"").count(),
-        3,
-        "three orbiters each ride their own Keplerian orbit track: {svg}"
-    );
-    assert_eq!(
-        svg.matches("class=\"thread\"").count(),
-        1,
-        "one polyline per circle: {svg}"
-    );
-    assert!(svg.contains("data-circle-id=\"t1\""), "{svg}");
-    let thread = svg
-        .split("data-circle-id=\"t1\"")
-        .nth(1)
-        .and_then(|chunk| chunk.split('>').next())
-        .expect("t1 thread");
-    assert_eq!(
-        thread.matches(" L").count(),
-        2,
-        "three members, two segments: {thread}"
-    );
-}
-
-#[test]
-fn threads_belong_to_the_field_only() {
+fn the_field_emits_no_2d_svg_threads_or_star_sigils() {
     for view in [
+        CosmosView::Field,
         CosmosView::Circle("t1".into()),
         CosmosView::Intimate("rook".into()),
     ] {
-        assert!(!cosmos_html(&crew(view)).contains("data-threads"));
+        let html = cosmos_html(&crew(view.clone()));
+        assert!(
+            !html.contains("data-threads")
+                && !html.contains("class=\"orbit-track\"")
+                && !html.contains("class=\"thread\"")
+                && !html.contains("--ring-sx:")
+                && !html.contains("--ring-sy:")
+                && !html.contains("--orbit-pin:"),
+            "2D fallback thread layer and flat projection vars must not appear in {view:?}: {html}"
+        );
+        let const_at = html.find("data-constellation").expect("constellation");
+        let constellation =
+            &html[const_at..const_at + html[const_at..].find("</ul>").expect("end")];
+        assert!(
+            !constellation.contains("<svg"),
+            "constellation star anchors in {view:?} must not embed 2D SVG sigils: {constellation}"
+        );
+        assert!(
+            constellation.contains("<span class=\"sigil__art\" aria-hidden=\"true\"></span>"),
+            "constellation stars keep empty transparent 3D hitbox anchors in {view:?}"
+        );
     }
 }
 
 #[test]
-fn a_thread_is_faint_until_lit_and_keeps_its_width_when_stretched() {
-    let at = APP_CSS.find("\n.thread {").expect("thread rule");
-    let rule = &APP_CSS[at..at + APP_CSS[at..].find('}').expect("end")];
-    assert!(rule.contains("vector-effect: non-scaling-stroke"), "{rule}");
-    assert!(APP_CSS.contains(".thread[data-lit]"));
-    assert!(APP_CSS.contains(".orbit-track[data-lit]"));
-}
-
-#[test]
-fn field_stars_place_the_sigil_centre_on_the_orbit_point() {
-    let selector = ".cosmos[data-view=\"field\"] .star {";
+fn field_stars_anchor_their_hitbox_centre_on_the_projected_3d_body() {
+    let selector = "\n.star {";
     let at = APP_CSS.find(selector).expect(selector);
     let rule = &APP_CSS[at..at + APP_CSS[at..].find('}').expect("end")];
     assert!(rule.contains("--sigil-anchor-y"), "{rule}");
     assert!(
-        rule.contains("var(--sigil-anchor-y)") && rule.contains("var(--orbit-pin"),
-        "{rule}"
+        rule.contains("transform: translate(-50%, calc(-1 * var(--sigil-anchor-y)));"),
+        "3D star anchor centres hitbox directly without legacy 2D --orbit-pin: {rule}"
     );
     assert!(
-        rule.contains("var(--star-px,") && rule.contains("var(--body-px)"),
-        "the script sizes the body from the camera, the server from its rest pose: {rule}"
+        rule.contains("var(--star-px,") && rule.contains("var(--body-px"),
+        "the script sizes the body from the 3D camera, with initial rest reference: {rule}"
     );
     let orbit = ".cosmos[data-view=\"field\"] .star[data-orbit] {";
     let at = APP_CSS.find(orbit).expect(orbit);
@@ -116,21 +94,40 @@ fn field_stars_place_the_sigil_centre_on_the_orbit_point() {
         rule.contains("transform-origin: 50% var(--sigil-anchor-y)"),
         "{rule}"
     );
+    assert!(
+        APP_CSS.contains(".field .sigil__art {\n  position: relative;\n  width: var(--body);\n  height: var(--body);\n}"),
+        "transparent .sigil__art hitbox must size to --body in all views"
+    );
 }
 
 #[test]
-fn pointing_at_an_orbit_lights_its_thread() {
+fn pointing_at_an_orbit_lights_3d_rings_and_petrova_arcs_without_2d_threads() {
     let constellation = SHELL_JS_MODULES
         .iter()
         .find(|(file, _)| file.starts_with("60_constellation"))
         .map(|(_, src)| *src)
         .expect("constellation module");
-    assert!(constellation.contains("data-lit"));
-    assert!(constellation.contains("[data-threads]"));
+    assert!(constellation.contains("data-circle-members"));
     assert!(constellation.contains("[data-circle-link]"));
-    assert!(constellation.contains(".orbit-track[data-ring="));
     assert!(constellation.contains("lightMemberRing"));
+    assert!(constellation.contains("lightCircle("));
+    assert!(constellation.contains("lightRing("));
     assert!(constellation.contains(".star[data-orbit]"));
+    for forbidden in [
+        "[data-threads]",
+        ".orbit-track",
+        "flatSighting",
+        "retraceThreads",
+        "sigilPoint",
+        "--cam-x",
+        "--cam-y",
+        "--cam-scale",
+    ] {
+        assert!(
+            !constellation.contains(forbidden),
+            "60_constellation.js must not retain 2D fallback token: {forbidden}"
+        );
+    }
 }
 
 #[test]
@@ -193,7 +190,6 @@ fn field_stars_ride_their_rings_from_server_facts_alone() {
             format!("--x:{:.2};--y:{:.2};", slot.point.x, slot.point.y),
             "--orbit-depth:".to_string(),
             "--body-px:".to_string(),
-            "--orbit-pin:".to_string(),
         ] {
             assert!(star.contains(&var), "{var} on {star}");
         }
@@ -216,9 +212,6 @@ fn every_agent_of_a_large_crew_shows_on_the_field() {
     assert_eq!(html.matches("class=\"star\"").count(), 120);
     let rings = field_layout(&names).rings.len();
     assert!(rings > 3, "{rings}");
-    let layer = &html[html.find("data-threads").expect("layer")..];
-    let svg = &layer[..layer.find("</svg>").expect("svg end")];
-    assert_eq!(svg.matches("class=\"orbit-track\"").count(), rings);
 }
 
 #[test]
@@ -335,13 +328,14 @@ fn the_first_agent_is_the_sun_still_at_the_heart_of_the_field() {
 }
 
 #[test]
-fn the_field_layers_centre_the_sun_on_the_page_not_beside_the_hub() {
-    let rule = ".cosmos[data-crew-empty=\"false\"][data-view=\"field\"] > .field > :is(.threads, .constellation) {";
+fn the_constellation_layer_centres_the_sun_on_the_page_not_beside_the_hub() {
+    let rule = "\n.constellation {";
     let at = APP_CSS.find(rule).expect(rule);
     let rule = &APP_CSS[at..at + APP_CSS[at..].find('}').expect("end")];
     assert!(
-        rule.contains("width: calc(100% - var(--mc-hub-width) - var(--mc-hub-gap));"),
-        "the layers give back the hub column so their 50% is the page's 50%: {rule}"
+        rule.contains("left: calc(var(--mc-hub-width) + var(--mc-hub-gap));")
+            && rule.contains("right: calc(var(--mc-hub-width) + var(--mc-hub-gap));"),
+        "the constellation layer mirrors the hub margin on both sides so 50% sits on the page's 50%: {rule}"
     );
     let cosmos = ".cosmos {";
     let at = APP_CSS.find(cosmos).expect(cosmos);
@@ -362,18 +356,11 @@ fn the_conversation_is_centred_on_the_page_not_beside_the_hub() {
     assert!(views.contains("--mc-hub-gap: clamp("), "{views}");
     assert!(views.contains("gap: var(--mc-hub-gap);"), "{views}");
     assert!(
-        views.contains("--mc-conv-width: 80rem;"),
-        "spacious conversation lane wider than legacy 52rem/54rem cap: {views}"
-    );
-    let spatial = rule_of(
-        ".cosmos[data-view=\"intimate\"],\n.cosmos[data-view=\"circle\"],\n.cosmos[data-view=\"intimate\"]:has(.orrery[data-ready]),\n.cosmos[data-view=\"circle\"]:has(.orrery[data-ready]) {",
-    );
-    assert!(
-        spatial.contains("80rem")
-            && spatial
+        views.contains("80rem")
+            && views
                 .contains("calc(100vw - 2 * (var(--mc-hub-width) + var(--mc-hub-gap)) - 2.5rem)")
-            && spatial.contains("calc(100vw - var(--mc-hub-width) - var(--mc-hub-gap) - 2.5rem)"),
-        "spatial conversation width must expand up to 80rem centered on wide screens while keeping a readable floor on compact/split viewports: {spatial}"
+            && views.contains("calc(100vw - var(--mc-hub-width) - var(--mc-hub-gap) - 2.5rem)"),
+        "spatial conversation width must expand up to 80rem centered on wide screens while keeping a readable floor on compact/split viewports: {views}"
     );
     // Lanes start after the hub and the gap: an inset of half the free width beyond that
     // puts their centre on the page centre, and shrinks to zero rather than slide under the hub.
@@ -385,38 +372,6 @@ fn the_conversation_is_centred_on_the_page_not_beside_the_hub() {
         assert!(rule.contains("max-width: var(--mc-conv-width);"), "{rule}");
         assert!(rule.contains("box-sizing: border-box;"), "{rule}");
         assert!(rule.contains(inset), "{lane} centred on the page: {rule}");
-    }
-    let stage =
-        rule_of(".cosmos[data-view=\"intimate\"] .field,\n.cosmos[data-view=\"circle\"] .field {");
-    assert!(
-        stage.contains("margin-right: clamp(\n    0px,\n    calc(var(--mc-hub-width) + var(--mc-hub-gap)),\n    calc(100% - var(--mc-conv-width))\n  );"),
-        "the stage gives back the hub width so the sigil sits on the same axis: {stage}"
-    );
-}
-
-fn star_body<'a>(html: &'a str, id: &str) -> &'a str {
-    let at = html.find(&format!("data-agent-id=\"{id}\"")).expect("star");
-    let body = &html[at..];
-    let body = &body[body.find("data-body=\"").expect("body") + "data-body=\"".len()..];
-    &body[..body.find('"').expect("end")]
-}
-
-#[test]
-fn the_sun_shines_as_a_star_and_no_other_agent_ever_does() {
-    for view in [
-        CosmosView::Field,
-        CosmosView::Circle("t1".into()),
-        CosmosView::Intimate("nova".into()),
-    ] {
-        let html = cosmos_html(&crew(view.clone()));
-        if html.contains("data-agent-id=\"nova\"") {
-            assert_eq!(star_body(&html, "nova"), "star", "{view:?}");
-        }
-        for id in ["rook", "iris", "vega"] {
-            if html.contains(&format!("data-agent-id=\"{id}\"")) {
-                assert_ne!(star_body(&html, id), "star", "{id} in {view:?}");
-            }
-        }
     }
 }
 
@@ -436,54 +391,6 @@ fn only_the_field_turns_and_a_lone_agent_stays_still() {
 }
 
 #[test]
-fn the_field_draws_one_dotted_track_per_ring_in_the_suns_hue() {
-    let html = cosmos_html(&crew(CosmosView::Field));
-    let layer = &html[html.find("data-threads").expect("layer")..];
-    let svg = &layer[..layer.find("</svg>").expect("svg end")];
-    let layout = field_layout(&["nova", "rook", "iris", "vega"].map(String::from));
-    let ring = layout.rings[0];
-    let track = svg
-        .split("<ellipse")
-        .nth(1)
-        .and_then(|rest| rest.split('>').next())
-        .expect("ring track");
-    let hue = Persona::derived_from_seed("nova").hue().get();
-    for attr in [
-        "class=\"orbit-track\"".to_string(),
-        "data-ring=\"0\"".to_string(),
-        format!("data-radius=\"{:.4}\"", ring.radius),
-        format!("data-period=\"{:.2}\"", ring.period),
-        format!("data-bodies=\"{}\"", ring.bodies),
-        format!("data-offset=\"{:.4}\"", ring.offset.0),
-        "cx=\"50\"".to_string(),
-        "cy=\"50\"".to_string(),
-        format!("rx=\"{:.4}\"", ring.radius * layout.projection.scale_x()),
-        format!("ry=\"{:.4}\"", ring.radius * layout.projection.scale_y()),
-        format!("--sigil-hue:{hue};"),
-    ] {
-        assert!(track.contains(&attr), "{attr} on {track}");
-    }
-}
-
-#[test]
-fn a_thread_names_its_members_in_drawing_order_so_it_can_follow_them() {
-    let html = cosmos_html(&crew(CosmosView::Field));
-    let layer = &html[html.find("data-threads").expect("layer")..];
-    let at = layer.find("data-circle-id=\"t1\"").expect("t1 thread");
-    let path = &layer[layer[..at].rfind("<path").expect("path")..];
-    let path = &path[..path.find('>').expect("tag end")];
-    let members = path
-        .split("data-members=\"")
-        .nth(1)
-        .and_then(|rest| rest.split('"').next())
-        .expect("data-members");
-    let mut names: Vec<&str> = members.split(' ').collect();
-    assert_eq!(names.len(), 3, "{path}");
-    names.sort_unstable();
-    assert_eq!(names, ["iris", "rook", "vega"], "{path}");
-}
-
-#[test]
 fn the_rings_turn_once_the_script_runs_their_clock() {
     let constellation = SHELL_JS_MODULES
         .iter()
@@ -494,8 +401,6 @@ fn the_rings_turn_once_the_script_runs_their_clock() {
         "--ring-r",
         "--ring-phase",
         "--ring-period",
-        "--ring-sx",
-        "--ring-sy",
         "requestAnimationFrame",
     ] {
         assert!(constellation.contains(needle), "{needle}");
@@ -512,23 +417,12 @@ fn the_rings_turn_once_the_script_runs_their_clock() {
     }
     assert!(
         APP_CSS.contains("[data-rings]"),
-        "some ranks wear a hoop on the field"
+        "ringed planets reserve vertical label clearance"
     );
     assert!(
         constellation.contains(":has(.star:hover, .star:focus-within)"),
         "a star pointed at holds the clock so it can be clicked"
     );
-}
-
-#[test]
-fn threads_follow_their_orbiting_members() {
-    let constellation = SHELL_JS_MODULES
-        .iter()
-        .find(|(file, _)| file.starts_with("60_constellation"))
-        .map(|(_, src)| *src)
-        .expect("constellation module");
-    assert!(constellation.contains("data-members"));
-    assert!(constellation.contains("requestAnimationFrame"));
 }
 
 /// The `@media (<query>) { … }` blocks of the stylesheet, braces balanced.
@@ -582,20 +476,6 @@ fn the_orrery_ignores_reduced_motion_and_keeps_wall_clock_pace() {
             .all(|block| !block.contains("animation-duration: 480s")),
         "the pace lives in the script, which reduced motion cannot freeze"
     );
-}
-
-#[test]
-fn threads_follow_the_orrery_whatever_the_motion_preference() {
-    let constellation = SHELL_JS_MODULES
-        .iter()
-        .find(|(file, _)| file.starts_with("60_constellation"))
-        .map(|(_, src)| *src)
-        .expect("constellation module");
-    let at = constellation
-        .find("function followOrbit()")
-        .expect("followOrbit");
-    let body = &constellation[at..at + constellation[at..].find("\n  }\n").expect("end")];
-    assert!(!body.contains("reducedMotion"), "{body}");
 }
 
 /// Custom properties of an inline `style` as a browser reads them: `name:value` pairs split on `;`.

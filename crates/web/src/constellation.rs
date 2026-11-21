@@ -1,7 +1,4 @@
-//! Constellation geometry: where each sigil sits and how circle threads join them.
-//!
-//! Coordinates are percentages of the cosmos box (`0..=100`). CSS places sigils with `--x`/`--y`,
-//! so the server alone decides initial rest positions with or without JavaScript.
+//! Constellation geometry: where each star sits in the 3D orrery and its orbital parameters.
 //!
 //! The free field is a stylised orrery, not a model of the solar system. The first agent is the
 //! sun at the centre; every later agent rides one of a few concentric rings in a common plane,
@@ -382,47 +379,4 @@ pub fn row_positions(n: usize) -> Vec<Point> {
                 .collect()
         }
     }
-}
-
-use crate::sigil::num;
-
-/// Indices of `points` in thread order: from the first, always on to the nearest point not yet
-/// joined.
-pub fn thread_order(points: &[Point]) -> Vec<usize> {
-    let Some(first) = points.first() else {
-        return Vec::new();
-    };
-    let mut left: Vec<usize> = (1..points.len()).collect();
-    let mut order = vec![0];
-    let mut at = *first;
-    while !left.is_empty() {
-        let squared = |i: &usize| (points[*i].x - at.x).powi(2) + (points[*i].y - at.y).powi(2);
-        let next = left
-            .iter()
-            .enumerate()
-            .min_by(|(_, a), (_, b)| squared(a).total_cmp(&squared(b)))
-            .map_or(0, |(index, _)| index);
-        let i = left.remove(next);
-        at = points[i];
-        order.push(i);
-    }
-    order
-}
-
-/// Constellation thread through `points` (cosmos percent), in [`thread_order`]. `None` below two
-/// points.
-pub fn thread_path(points: &[Point]) -> Option<String> {
-    if points.len() < 2 {
-        return None;
-    }
-    let mut d = String::new();
-    for (step, i) in thread_order(points).into_iter().enumerate() {
-        let command = if step == 0 { "M" } else { " L" };
-        d.push_str(&format!(
-            "{command}{},{}",
-            num(points[i].x),
-            num(points[i].y)
-        ));
-    }
-    Some(d)
 }

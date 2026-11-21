@@ -27,7 +27,7 @@ function sliceSource(file, from, to) {
 function morphCosmosHelpersFrom60() {
   return (
     sliceSource("10_core.js", "/** Make `to` carry exactly", "function starOf") +
-    sliceSource("60_constellation.js", "/** Keep star elements alive", "/** Where `star`'s sigil")
+    sliceSource("60_constellation.js", "/** Keep star elements alive", "/* ---- orrery: the script turns")
   );
 }
 

@@ -29,11 +29,6 @@
     if (field && freshField) {
       copyAttributes(freshField, field);
       morphConstellation($("[data-constellation]", field), $("[data-constellation]", freshField));
-      // Circle threads belong to the field view only: take the fresh layer (or none) as is.
-      $("[data-threads]", field)?.remove();
-      // Right under the stars, so a sky canvas the script painted stays beneath both.
-      const threads = $("[data-threads]", freshField);
-      if (threads) field.insertBefore(threads, $("[data-constellation]", field));
     }
     const openWorkspace = $("[data-workspace-dialog][open]", root);
     const openTerminal = $("[data-terminal-dialog][open]", root);
@@ -75,16 +70,7 @@
     }
   }
 
-  /** Where `star`'s sigil shows now, in constellation percent (the threads layer's space). */
-  function sigilPoint(star, frame) {
-    const box = ($(".sigil__art", star) || star).getBoundingClientRect();
-    return {
-      x: ((box.left + box.width / 2 - frame.left) / frame.width) * 100,
-      y: ((box.top + box.height / 2 - frame.top) / frame.height) * 100,
-    };
-  }
-
-  /* ---- orrery: the script turns the rings; circle threads follow their members ---- */
+  /* ---- orrery: the script turns the 3D WebGL rings and projects star anchors ---- */
 
   let orbitFrame = 0;
   let orbitStamp = 0;
@@ -150,32 +136,15 @@
     return ringWorld(radius, phase, period, seconds);
   }
 
-  /**
-   * The server's flat view, animated: percent per world unit from `--ring-sx` / `--ring-sy`,
-   * depth from how near the point sits. Used whenever no WebGL sky is live.
-   */
-  function flatSighting(field, world) {
-    const scaleX = readOrbit(field, "--ring-sx");
-    const scaleY = readOrbit(field, "--ring-sy");
-    const extent = parseFloat(field.getAttribute("data-orrery-extent") || "");
-    if (scaleX === null || scaleY === null || !Number.isFinite(extent) || extent <= 0) return null;
-    return {
-      x: 50 + world.x * scaleX,
-      y: 50 + world.z * scaleY,
-      depth: Math.min(1, Math.max(0, (world.z / extent + 1) / 2)),
-      px: null,
-    };
-  }
-
-  /** Place every star for `seconds`. Returns false off the field when no 3D sky is live. */
+  /** Place every star anchor for `seconds` through the live WebGL2 camera. */
   function placeOrbits(seconds, sky, skyPainting = true) {
+    if (!sky) return false;
     const mode = cosmosData("data-view") || "field";
-    if (mode !== "field" && !sky) return false;
     const field = $("[data-field]");
     const stars = $$("[data-constellation] .star");
     if (!field || stars.length === 0) return false;
     const projSig =
-      sky && typeof sky.projectionSig === "function"
+      typeof sky.projectionSig === "function"
         ? `${mode}|${stars.length}|${mode === "field" ? seconds.toFixed(4) : "conv"}|${sky.projectionSig()}`
         : "";
     const cullNow = typeof performance !== "undefined" ? performance.now() : 0;
@@ -184,9 +153,7 @@
         lastLabelCullStamp = cullNow;
         cullLabels(stars);
       }
-      return mode === "field"
-        ? sky !== null || stars.some((star) => star.hasAttribute("data-orbit"))
-        : Boolean(sky && skyPainting);
+      return mode === "field" || Boolean(skyPainting);
     }
     let placed = 0;
     for (const star of stars) {
@@ -194,18 +161,18 @@
       let diameter = readOrbit(star, "--body-d") || 0;
       if (mode === "field") {
         const id =
-          sky && typeof sky.agentWorld === "function" ? star.getAttribute("data-agent-id") : null;
+          typeof sky.agentWorld === "function" ? star.getAttribute("data-agent-id") : null;
         const w = id ? sky.agentWorld(id) : null;
         if (w && Math.abs(w.y) > 1e-4) {
           world = w;
           diameter = w.diameter || diameter || 0.72;
         } else {
           world = starWorld(star, seconds);
-          if (sky && diameter > 0) {
+          if (diameter > 0) {
             diameter *= star.hasAttribute("data-sun") ? 1.40 : 1.24;
           }
         }
-      } else if (sky && typeof sky.agentWorld === "function") {
+      } else if (typeof sky.agentWorld === "function") {
         const id = star.getAttribute("data-agent-id");
         const w = id ? sky.agentWorld(id) : null;
         if (w) {
@@ -214,7 +181,7 @@
         }
       }
       if (!world) continue;
-      const seen = sky ? sky.project(world, diameter) : flatSighting(field, world);
+      const seen = sky.project(world, diameter);
       if (!seen) continue;
       if (seen.behind) {
         star.toggleAttribute("data-behind-camera", true);
@@ -259,12 +226,7 @@
       lastLabelCullStamp = cullNow;
       cullLabels(stars);
     }
-    return (
-      placed > 0 &&
-      (mode === "field"
-        ? sky !== null || stars.some((star) => star.hasAttribute("data-orbit"))
-        : Boolean(sky && skyPainting))
-    );
+    return placed > 0 && (mode === "field" || Boolean(skyPainting));
   }
 
   /**
@@ -330,32 +292,11 @@
     );
   }
 
-  function retraceThreads() {
-    if (orreryView()) return false;
-    const constellation = $("[data-constellation]");
-    const threads = $$("[data-threads] [data-members]");
-    if (!constellation || threads.length === 0 || cosmosData("data-view") !== "field") return false;
-    const frame = constellation.getBoundingClientRect();
-    if (frame.width === 0 || frame.height === 0) return true;
-    for (const thread of threads) {
-      const points = thread
-        .getAttribute("data-members")
-        .split(" ")
-        .map(starOf)
-        .filter(Boolean)
-        .map((star) => sigilPoint(star, frame));
-      if (points.length < 2) continue;
-      const d = points.map((p, i) => `${i ? "L" : "M"}${p.x.toFixed(2)},${p.y.toFixed(2)}`);
-      thread.setAttribute("d", d.join(" "));
-    }
-    return true;
-  }
-
   /**
-   * Turn the rings, keep threads on their stars and let the sky paint; stops by itself once
-   * nothing moves. Elapsed real seconds drive the ring clock. The clock is not anchored to the
-   * time of day: it starts at the server rest pose (0) on each page load and does not advance
-   * while held. A hovered or focused star holds the clock so the sigil can be clicked.
+   * Turn the 3D rings and project star anchors; stops by itself once nothing moves. Elapsed real
+   * seconds drive the ring clock. The clock is not anchored to the time of day: it starts at the
+   * server rest pose (0) on each page load and does not advance while held. A hovered or focused
+   * star holds the clock so the sigil can be clicked.
    */
   let orbitTimer = 0;
   let orbitRenderStamp = 0;
@@ -417,17 +358,21 @@
       return;
     }
     orbitRenderStamp = now;
-    const onField = (cosmosData("data-view") || "field") === "field";
     const sky = orreryView();
+    if (!sky) {
+      orbitStamp = 0;
+      orbitRenderStamp = 0;
+      return;
+    }
+    const onField = (cosmosData("data-view") || "field") === "field";
     if (orbitStamp && onField && !fieldHeld()) {
       orbitSeconds += (now - orbitStamp) / 1000;
     }
     orbitStamp = now;
     // The sky moves its camera first, so stars are projected through the lens it draws with.
-    const painting = sky ? sky.paint(now, orbitSeconds) : false;
+    const painting = sky.paint(now, orbitSeconds);
     const moving = placeOrbits(orbitSeconds, sky, painting);
-    const tracing = retraceThreads();
-    if (moving || tracing || painting) {
+    if (moving || painting) {
       orbitFrame = requestAnimationFrame(stepOrbit);
     } else {
       orbitStamp = 0;
@@ -453,34 +398,20 @@
     orbitFrame = requestAnimationFrame(stepOrbit);
   }
 
-  /** Lean the camera toward the star the user picked while the server answers. */
+  /** Lean the 3D camera toward the star the user picked while the server answers. */
   function leanToward(star) {
-    const constellation = $("[data-constellation]");
-    if (!star || !constellation) return;
     const sky = orreryView();
-    if (sky) {
-      const id = star.getAttribute("data-agent-id");
-      const world =
-        (id && typeof sky.agentWorld === "function" && sky.agentWorld(id)) ||
-        starWorld(star, orbitSeconds);
-      sky.lean(world, id);
-      markSkyActive();
-      followOrbit();
-      return;
-    }
-    const frame = constellation.getBoundingClientRect();
-    const { x, y } = frame.width && frame.height ? sigilPoint(star, frame) : { x: 50, y: 50 };
-    constellation.style.setProperty("--cam-x", `${(50 - x) * 0.4}%`);
-    constellation.style.setProperty("--cam-y", `${(50 - y) * 0.4}%`);
-    constellation.style.setProperty("--cam-scale", "1.12");
+    if (!star || !sky) return;
+    const id = star.getAttribute("data-agent-id");
+    const world =
+      (id && typeof sky.agentWorld === "function" && sky.agentWorld(id)) ||
+      starWorld(star, orbitSeconds);
+    sky.lean(world, id);
+    markSkyActive();
+    followOrbit();
   }
 
   function settleCamera() {
-    const constellation = $("[data-constellation]");
-    if (!constellation) return;
-    for (const name of ["--cam-x", "--cam-y", "--cam-scale"]) {
-      constellation.style.removeProperty(name);
-    }
     orreryView()?.settle();
   }
 
@@ -553,8 +484,6 @@
       const now = typeof performance !== "undefined" ? performance.now() : 0;
       const painting = sky.paint(now, orbitSeconds);
       placeOrbits(orbitSeconds, sky, painting);
-    } else {
-      placeOrbits(orbitSeconds, null);
     }
     followOrbit();
     const view = root.getAttribute("data-view");
@@ -600,18 +529,13 @@
     sigils[(index + step + sigils.length) % sigils.length].focus();
   }
 
-  /** Light ring `ring`'s track, in the flat layer and in the sky. */
+  /** Light ring `ring` in the 3D WebGL sky. */
   function setRingLit(ring, lit) {
     if (!ring) return;
-    const track = $(`[data-threads] .orbit-track[data-ring="${cssEscape(ring)}"]`);
-    if (track) track.toggleAttribute("data-lit", lit);
     orreryView()?.lightRing(Number(ring), lit);
   }
 
   function clearLitRings() {
-    for (const track of $$("[data-threads] .orbit-track[data-lit]")) {
-      track.removeAttribute("data-lit");
-    }
     orreryView()?.lightRing(null, false);
   }
 
@@ -626,26 +550,24 @@
     return $("[data-circle-link]:not([hidden])", row) ? row : null;
   }
 
+  function circleMembersOf(circleId) {
+    const row = $(`[data-circle-row][data-circle-id="${cssEscape(circleId)}"]`);
+    if (!row) return [];
+    return (row.getAttribute("data-circle-members") || "").split(" ").filter(Boolean);
+  }
+
   function applyCircleMarks(nextId) {
     const id = nextId || null;
     if (activeLitCircleId && activeLitCircleId !== id) {
-      const prevThread = $(`[data-threads] [data-circle-id="${cssEscape(activeLitCircleId)}"]`);
-      if (prevThread) {
-        prevThread.toggleAttribute("data-lit", false);
-        for (const member of (prevThread.getAttribute("data-members") || "").split(" ").filter(Boolean)) {
-          setRingLit(starOf(member)?.getAttribute("data-ring"), false);
-        }
+      for (const member of circleMembersOf(activeLitCircleId)) {
+        setRingLit(starOf(member)?.getAttribute("data-ring"), false);
       }
     }
     activeLitCircleId = id;
     if (id) {
       orreryView()?.lightCircle(id, true);
-      const thread = $(`[data-threads] [data-circle-id="${cssEscape(id)}"]`);
-      if (thread) {
-        thread.toggleAttribute("data-lit", true);
-        for (const member of (thread.getAttribute("data-members") || "").split(" ").filter(Boolean)) {
-          setRingLit(starOf(member)?.getAttribute("data-ring"), true);
-        }
+      for (const member of circleMembersOf(id)) {
+        setRingLit(starOf(member)?.getAttribute("data-ring"), true);
       }
     } else {
       clearLitRings();

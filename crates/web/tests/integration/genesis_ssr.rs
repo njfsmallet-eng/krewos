@@ -93,7 +93,10 @@ fn the_observatory_stage_and_console_frame_the_newborn_and_its_dials() {
     let html = cosmos_html(&ShellBootstrap::default());
     assert!(html.contains("class=\"genesis__stage\""));
     assert!(html.contains("data-genesis-viewport"));
-    assert!(html.contains("data-genesis-preview"));
+    assert!(
+        !html.contains("data-genesis-preview") && !html.contains("genesis__preview"),
+        "Genesis viewport must not embed a 2D SVG fallback: {html}"
+    );
     assert!(html.contains("data-genesis-summary=\"Helios · Primary Star · 180° · Steady 50%\""));
     assert!(html.contains(&format!(
         "data-genesis-temperament=\"{}\"",
@@ -261,18 +264,19 @@ fn the_first_agent_born_is_the_crew_sun_and_every_later_one_a_planet() {
             .and_then(|rest| rest.split('"').next())
             .expect("data-genesis-rank")
             .to_string();
-        let art = &form[form.find("data-genesis-preview").expect("preview")..];
-        let body = art
-            .split("data-body=\"")
+        let summary = form
+            .split("data-genesis-summary=\"")
             .nth(1)
             .and_then(|rest| rest.split('"').next())
-            .expect("data-body")
+            .expect("data-genesis-summary")
             .to_string();
-        (rank, body)
+        (rank, summary)
     };
-    assert_eq!(
-        preview(&cosmos_html(&ShellBootstrap::default())),
-        ("sun".to_string(), "star".to_string())
+    let (sun_rank, sun_summary) = preview(&cosmos_html(&ShellBootstrap::default()));
+    assert_eq!(sun_rank, "sun");
+    assert!(
+        sun_summary.starts_with("Helios · Primary Star"),
+        "{sun_summary}"
     );
     let crew = ShellBootstrap {
         agents: vec![AgentListItem {
@@ -284,9 +288,12 @@ fn the_first_agent_born_is_the_crew_sun_and_every_later_one_a_planet() {
         }],
         ..Default::default()
     };
-    let (rank, body) = preview(&cosmos_html(&crew));
+    let (rank, summary) = preview(&cosmos_html(&crew));
     assert_eq!(rank, "orbiter");
-    assert_ne!(body, "star", "only the first agent is a star");
+    assert!(
+        !summary.contains("Primary Star"),
+        "only the first agent is a star: {summary}"
+    );
 }
 
 fn crew_of(size: usize) -> ShellBootstrap {

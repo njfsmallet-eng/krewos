@@ -1,36 +1,9 @@
-//! Every server presence has a look and motion; OS reduced-motion flags are intentionally bypassed.
+//! Dark-only, self-contained CSS contract with zero 2D WebGL fallbacks and unthrottled motion.
 
-use krewos_events::Presence;
 use krewos_web::styles::{APP_CSS, APP_CSS_PARTS};
 
-fn keyframes(presence: Presence) -> &'static str {
-    match presence {
-        Presence::Idle => "mc-idle",
-        Presence::Queued => "mc-queued",
-        Presence::Thinking => "mc-thinking",
-        Presence::Speaking => "mc-speaking",
-        Presence::Tool => "mc-tool",
-        Presence::AwaitingApproval => "mc-awaiting_approval",
-        Presence::Dreaming => "mc-dreaming",
-        Presence::Error => "mc-error",
-    }
-}
-
 #[test]
-fn every_presence_has_a_selector_keyframes_and_unthrottled_motion() {
-    for presence in Presence::ALL {
-        let selector = format!("[data-agent-state=\"{}\"]", presence.as_str());
-        assert!(APP_CSS.contains(&selector), "{selector}");
-        let name = keyframes(presence);
-        assert!(
-            APP_CSS.contains(&format!("@keyframes {name} ")),
-            "@keyframes {name}"
-        );
-        assert!(
-            APP_CSS.contains(&format!("animation: {name} ")),
-            "{name} is used"
-        );
-    }
+fn webgl_is_mandatory_and_no_2d_fallback_css_remains() {
     assert!(
         !APP_CSS.contains("prefers-reduced-motion"),
         "OS prefers-reduced-motion must never disable CSS animations or transitions"
@@ -39,9 +12,41 @@ fn every_presence_has_a_selector_keyframes_and_unthrottled_motion() {
         !APP_CSS.contains("content: \"○\""),
         "no presence glyph symbols in CSS"
     );
-    for name in ["mc-birth", "mc-ripple"] {
-        assert!(APP_CSS.contains(&format!("@keyframes {name} ")), "{name}");
+    for forbidden in [
+        "mc-ember-pulse",
+        "mc-thread-flow",
+        ".orbit-track",
+        "\n.thread {",
+        ".genesis__preview",
+        ":has(.orrery[data-ready])",
+        ":has(> .orrery[data-ready])",
+        ":not(:has(> .orrery[data-ready]))",
+        ":not(:has(.orrery[data-ready]))",
+        "--cam-x",
+        "--cam-y",
+        "--cam-scale",
+        "--orbit-pin",
+        "--mc-sigil-size",
+        "@keyframes mc-idle ",
+        "@keyframes mc-queued ",
+        "@keyframes mc-speaking ",
+        "@keyframes mc-ripple ",
+        "@keyframes mc-tool ",
+        "@keyframes mc-awaiting_approval ",
+        "@keyframes mc-dreaming ",
+        "@keyframes mc-error ",
+        "@keyframes mc-beat ",
+        "@keyframes mc-glow ",
+    ] {
+        assert!(
+            !APP_CSS.contains(forbidden),
+            "2D WebGL fallback CSS must be completely removed: {forbidden}"
+        );
     }
+    assert!(
+        APP_CSS.contains("@keyframes mc-birth "),
+        "entry animation remains"
+    );
 }
 
 #[test]

@@ -287,6 +287,32 @@
   transition: none;
 }
 
+/* Fail-closed WebGL2 requirement notice (no 2D fallback) */
+.orrery-loader[data-state="unsupported"] .orrery-loader__track,
+.orrery-loader[data-state="unsupported"] .orrery-loader__pct {
+  display: none;
+}
+
+.orrery-loader[data-state="unsupported"] .orrery-loader__meta {
+  justify-content: center;
+  margin-top: 0;
+}
+
+.orrery-loader[data-state="unsupported"] .orrery-loader__label,
+.orrery-loader__error {
+  margin: 0;
+  font-size: 0.82rem;
+  line-height: 1.5;
+  color: var(--danger);
+  text-align: center;
+  white-space: normal;
+}
+
+.orrery-loader[data-state="unsupported"] .orrery-loader__ring {
+  animation-play-state: paused;
+  opacity: 0.35;
+}
+
 @keyframes mc-loader-orbit {
   from {
     transform: rotate(0deg);

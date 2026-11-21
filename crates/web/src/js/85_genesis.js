@@ -1,8 +1,5 @@
 
-  /* ---- genesis: preview the user's own dials and morphology in 3D; the server shapes the sigil ---- */
-
-  const SIGIL_PREVIEW_DELAY_MS = 220;
-  let sigilPreviewTimer = 0;
+  /* ---- genesis: preview the user's own dials and morphology in the live 3D WebGL2 viewport ---- */
 
   /** Same scale as the server's sigil style vars: hue as is, other dials as a 0..1 share. */
   function dialValue(input) {
@@ -162,33 +159,6 @@
     orreryView()?.previewGenesis(null);
   }
 
-  function previewStructure(form) {
-    window.clearTimeout(sigilPreviewTimer);
-    if (orreryView()) return;
-    sigilPreviewTimer = window.setTimeout(async () => {
-      const params = new URLSearchParams();
-      // An existing agent keeps its seed (its id): renaming it never changes its body.
-      const seed = form.getAttribute("data-genesis-seed");
-      const name = $("[data-agent-create-name]", form);
-      const rigor = $("[data-genesis-trait][name=\"rigor\"]", form);
-      const morph = morphologyOf(form);
-      params.set("name", seed || (name ? name.value : ""));
-      if (rigor) params.set("rigor", rigor.value);
-      // The crew's first agent is its sun: the server tells each form which rank it shapes.
-      params.set("rank", morph.rank);
-      if (morph.body) params.set("body", morph.body);
-      if (morph.moons !== null) params.set("moons", String(morph.moons));
-      if (morph.variant > 0) params.set("variant", String(morph.variant));
-      try {
-        const svg = await getHtml(`${cosmosData("data-ui-sigil-path")}?${params}`);
-        const art = $("[data-genesis-preview] .sigil__art", form);
-        if (art) art.replaceChildren(svg);
-      } catch (failure) {
-        console.warn("krewos:", failure);
-      }
-    }, SIGIL_PREVIEW_DELAY_MS);
-  }
-
   /** Persona dials and morphology overrides of `form`, as the API reads them. */
   function personaOf(form) {
     const persona = {};
@@ -257,7 +227,7 @@
       form.submit();
       return;
     }
-    pulse(starOf(id), "data-glow");
+    orreryView()?.pulseBody(id, 1.2);
   }
 
   /** Reshape an existing agent (never its name: fixed at genesis); a refusal keeps the dialog open
@@ -282,7 +252,7 @@
     const agentId = form.getAttribute("data-genesis-seed") || "";
     form.closest("dialog")?.close();
     await refreshView();
-    pulse(starOf(agentId), "data-glow");
+    orreryView()?.pulseBody(agentId, 1.2);
   }
 
   function openReshape() {
@@ -388,7 +358,6 @@
         if (form && variantInput) {
           variantInput.value = String(((Number(variantInput.value) || 0) + 1) % 1000);
           previewDials(form);
-          previewStructure(form);
         }
         return;
       }
@@ -494,12 +463,6 @@
       ) {
         previewDials(form);
       }
-      if (
-        input.matches("[data-agent-create-name], [data-genesis-body], [data-genesis-moons]") ||
-        input.name === "rigor"
-      ) {
-        previewStructure(form);
-      }
     });
     document.addEventListener("change", (event) => {
       const input = event.target;
@@ -508,7 +471,6 @@
       if (!form) return;
       if (input.matches("[data-genesis-body], [data-genesis-moons]")) {
         previewDials(form);
-        previewStructure(form);
       }
     });
     document.addEventListener("submit", (event) => {

@@ -15,7 +15,7 @@ use crate::persona::{
     TraitLevel, energy_descriptor, orbiter_morphology, rigor_descriptor, temperament_sentence,
     warmth_descriptor,
 };
-use crate::sigil::{CrewRank, SigilSize, sigil_style_vars, sigil_svg};
+use crate::sigil::{CrewRank, sigil_style_vars, sigil_svg};
 
 use super::{UI_AGENTS_PATH, UI_CIRCLES_PATH};
 
@@ -387,14 +387,7 @@ fn agent_edit(bootstrap: &ShellBootstrap) -> Option<impl IntoView + use<>> {
                                 <span class="genesis__pane-title">"Persona"</span>
                             </div>
                             <div class="genesis__stage">
-                                <div class="genesis__viewport" data-genesis-viewport>
-                                    <div class="genesis__preview" data-genesis-preview aria-hidden="true">
-                                        <span
-                                            class="sigil__art"
-                                            inner_html=sigil_svg(&agent.persona, rank, SigilSize::Genesis)
-                                        ></span>
-                                    </div>
-                                </div>
+                                <div class="genesis__viewport" data-genesis-viewport></div>
                                 <div class="genesis__stage-caption">
                                     <span class="genesis__stage-summary" data-genesis-summary=summary></span>
                                 </div>
@@ -577,11 +570,7 @@ pub fn genesis(bootstrap: &ShellBootstrap) -> impl IntoView + use<> {
                                         <span class="genesis__pane-title">"Persona"</span>
                                     </div>
                                     <div class="genesis__stage">
-                                        <div class="genesis__viewport" data-genesis-viewport>
-                                            <div class="genesis__preview" data-genesis-preview aria-hidden="true">
-                                                <span class="sigil__art" inner_html=sigil_svg(&preview, rank, SigilSize::Genesis)></span>
-                                            </div>
-                                        </div>
+                                        <div class="genesis__viewport" data-genesis-viewport></div>
                                         <div class="genesis__stage-caption">
                                             <span class="genesis__stage-summary" data-genesis-summary=summary></span>
                                         </div>
@@ -652,7 +641,7 @@ fn circle_member_label(
             />
             <span
                 class="circle-form__sigil"
-                inner_html=sigil_svg(&agent.persona, rank, SigilSize::Field)
+                inner_html=sigil_svg(&agent.persona, rank)
             ></span>
             <span class="circle-form__card-body">
                 <span class="circle-form__card-name">{inscription(agent.name.clone())}</span>
@@ -1063,11 +1052,13 @@ fn circle_row(bootstrap: &ShellBootstrap, circle: &CircleSummary) -> impl IntoVi
         .unwrap_or_default();
     let count_badge = format!("{chosen_count} / 6");
     let reshape_title = format!("Reshape · {label}");
+    let circle_members = circle.member_ids.join(" ");
     view! {
         <li
             class="circles__row"
             data-circle-row
             data-circle-id=circle.id.clone()
+            data-circle-members=circle_members
             data-circle-thread-path=thread_item_api_path(&circle.id)
         >
             <a

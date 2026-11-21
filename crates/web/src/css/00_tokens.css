@@ -25,9 +25,6 @@
   --font: "Sora", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
   --font-mono: "Iosevka Term", ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas, monospace;
   --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
-  --cam-x: 0%;
-  --cam-y: 0%;
-  --cam-scale: 1;
   /* Lightness of text drawn in a sigil hue (speaker names), readable on the void. */
   --hue-ink-l: 66%;
   /* Golden ratio (φ ≈ 1.618034, harmonic 1 − 1/φ³ = 2/φ² ≈ 76.3932%): Observatory 3D rituals

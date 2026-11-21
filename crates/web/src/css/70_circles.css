@@ -965,16 +965,12 @@
   flex-direction: column;
   flex-shrink: 0;
   border-bottom: 1px solid var(--border-subtle);
-  background: var(--bg-recessed);
-}
-
-.cosmos:has(.orrery[data-ready]) .circle-form__stage {
   background: transparent;
 }
 
 .circle-form__viewport {
   position: relative;
-  display: none;
+  display: block;
   width: 100%;
   height: clamp(6.5rem, 13.5dvh, 8.25rem);
   overflow: hidden;
@@ -993,10 +989,6 @@
   pointer-events: none;
 }
 
-.cosmos:has(.orrery[data-ready]) .circle-form__viewport {
-  display: block;
-}
-
 .circle-form__stage-bar {
   display: flex;
   align-items: center;
@@ -1005,10 +997,6 @@
   padding: 0 1rem 0.6rem;
   border-top: 0;
   background: var(--bg-recessed);
-}
-
-.cosmos:not(:has(.orrery[data-ready])) .circle-form__stage-bar {
-  padding: 0.6rem 1.25rem;
 }
 
 .circle-form__orbit-dial {

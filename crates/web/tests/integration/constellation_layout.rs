@@ -7,7 +7,7 @@ use krewos_web::constellation::{
     FIELD_EDGE_PX, FIELD_REF_HEIGHT_PX, FIELD_REF_WIDTH_PX, FieldLayout, LAYOUT_MARGIN,
     MAX_INDIVIDUAL_ORBITS, ORBITER_DIAMETER, Point, RING_BODY_SPACING, RING_GAP, RING_INNER_RADIUS,
     SUN_DIAMETER, WorldPoint, field_layout, field_positions, ring_capacity, row_positions,
-    silhouette, thread_order,
+    silhouette,
 };
 
 fn ids(n: usize) -> Vec<String> {
@@ -58,35 +58,6 @@ fn circle_members_sit_evenly_in_a_row() {
             );
         }
     }
-}
-
-#[test]
-fn a_constellation_thread_visits_every_member_once_from_the_first() {
-    use krewos_web::constellation::thread_path;
-    assert_eq!(thread_path(&[]), None);
-    assert_eq!(thread_path(&[Point { x: 10.0, y: 10.0 }]), None);
-    let points = [
-        Point { x: 10.0, y: 10.0 },
-        Point { x: 90.0, y: 90.0 },
-        Point { x: 20.0, y: 12.0 },
-    ];
-    // Nearest neighbour first: 0 → 2 → 1.
-    assert_eq!(
-        thread_path(&points).as_deref(),
-        Some("M10.00,10.00 L20.00,12.00 L90.00,90.00")
-    );
-    assert_eq!(thread_path(&points), thread_path(&points));
-}
-
-#[test]
-fn a_thread_order_is_the_nearest_neighbour_walk_from_the_first_member() {
-    assert!(thread_order(&[]).is_empty());
-    let points = [
-        Point { x: 10.0, y: 10.0 },
-        Point { x: 90.0, y: 90.0 },
-        Point { x: 20.0, y: 12.0 },
-    ];
-    assert_eq!(thread_order(&points), [0, 2, 1]);
 }
 
 fn crew_layout(n: usize) -> FieldLayout {

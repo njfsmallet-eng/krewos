@@ -73,18 +73,15 @@ fn conversation_view_pins_stage_and_composer() {
         "intimate view uses viewport height"
     );
     assert!(
-        css.contains("--mc-sigil-size") && css.contains("--mc-stage-budget"),
-        "conversation layout scales from viewport tokens"
-    );
-    assert!(
-        css.contains(".cosmos[data-view=\"intimate\"] .constellation")
-            && css.contains("transform: none"),
-        "intimate stage keeps the full sigil in normal flow"
+        css.contains("grid-template-rows: auto minmax(8.5rem, 16.5dvh) minmax(0, 1fr) auto auto;")
+            && css
+                .contains("grid-template-rows: auto minmax(9rem, 17dvh) minmax(0, 1fr) auto auto;"),
+        "conversation views reserve the compact spatial 3D header band"
     );
     for view in ["intimate", "circle"] {
         assert!(
-            css.contains(&format!(".cosmos[data-view=\"{view}\"] .field")),
-            "{view} keeps the avatar stage"
+            css.contains(&format!(".cosmos[data-view=\"{view}\"] .field .star")),
+            "{view} projects star anchors onto 3D header bodies"
         );
         assert!(
             css.contains(&format!(".cosmos[data-view=\"{view}\"] .stream"))
@@ -136,14 +133,14 @@ fn cosmos_always_pins_hub_left_with_bounded_width() {
         circles.contains("min-width: 0") && circles.contains("text-overflow: ellipsis"),
         "thread titles truncate inside the hub: {circles}"
     );
-    let field_row = css
-        .split(".cosmos[data-crew-empty=\"false\"][data-view=\"field\"] > .field")
+    let field = css
+        .split("\n.field {")
         .nth(1)
         .and_then(|tail| tail.split('}').next())
-        .expect("field view workspace row rule");
+        .expect(".field rule");
     assert!(
-        field_row.contains("grid-row: 2") && field_row.contains("align-self: stretch"),
-        "field stage must fill the tall grid row so absolute sigils have height: {field_row}"
+        field.contains("position: fixed;") && field.contains("inset: 0;"),
+        "WebGL2 3D field unconditionally spans the viewport: {field}"
     );
 }
 
@@ -155,8 +152,8 @@ fn empty_crew_cosmos_layout_centers_genesis_without_moving_meridian() {
         "first-visit layout hook"
     );
     assert!(
-        css.contains(".cosmos[data-crew-empty=\"true\"] .field") && css.contains("display: none"),
-        "hide the empty constellation stage"
+        !css.contains(".cosmos[data-crew-empty=\"true\"] .field"),
+        "3D WebGL2 field remains mounted behind the empty-crew onboarding console"
     );
     let genesis = css
         .split(".cosmos[data-crew-empty=\"true\"] .genesis {")
@@ -225,29 +222,17 @@ fn genesis_inline_dialog_overrides_ua_open_positioning() {
 }
 
 #[test]
-fn circle_stage_reserves_room_below_avatars() {
+fn circle_stage_reserves_compact_3d_header_band() {
     let css = krewos_web::styles::APP_CSS;
-    let block = css
-        .split(".cosmos[data-view=\"circle\"] {")
-        .filter_map(|tail| tail.split('}').next())
-        .find_map(|rule| rule.split("--mc-stage-meta:").nth(1))
-        .and_then(|tail| tail.split(';').next())
-        .expect("circle stage-meta token");
-    // Smallest rem value in the declaration (plain length or clamp() minimum).
-    let min_rem = block
-        .split(|c: char| !(c.is_ascii_digit() || c == '.' || c == 'r' || c == 'e' || c == 'm'))
-        .filter_map(|part| part.strip_suffix("rem")?.parse::<f64>().ok())
-        .fold(f64::INFINITY, f64::min);
     assert!(
-        min_rem >= 3.5,
-        "circle stage must fit the name + title under each sigil: {block}"
+        css.contains(
+            ".cosmos[data-view=\"circle\"] {\n  grid-template-rows: auto minmax(9rem, 17dvh)"
+        ),
+        "circle view reserves room for the 3D council header and name/title labels"
     );
     assert!(
-        css.split(".cosmos[data-view=\"circle\"] .field {")
-            .skip(1)
-            .filter_map(|tail| tail.split('}').next())
-            .any(|rule| rule.contains("margin-bottom")),
-        "circle stage keeps a gap before whispers / transcript"
+        css.contains(".circle-form__viewport {\n  position: relative;\n  display: block;"),
+        "circle console unconditionally opens the 3D WebGL2 Observatory Window"
     );
 }
 
@@ -364,21 +349,16 @@ fn a_live_line_keeps_its_height_from_one_phase_to_the_next() {
 }
 
 #[test]
-fn three_d_orrery_turns_field_into_full_viewport_spatial_stage() {
+fn three_d_orrery_owns_the_full_viewport_spatial_stage_unconditionally() {
     let css = krewos_web::styles::APP_CSS;
     assert!(
-        css.contains(".cosmos:has(.orrery[data-ready]) > .field")
-            && css.contains("position: fixed"),
-        "when WebGL is ready, the 3D cosmos spans the full viewport across views"
+        css.contains("\n.field {\n  display: block;\n  position: fixed;\n  inset: 0;")
+            && css.contains(".cosmos > :not(.field) {\n  position: relative;\n  z-index: 2;\n}"),
+        "3D cosmos unconditionally spans the full viewport across views beneath interactive lanes"
     );
     assert!(
-        css.contains(".field:has(> .orrery[data-ready]) .sigil__svg") && css.contains("opacity: 0"),
-        "3D celestial bodies replace the flat 2D SVG spheres in the sky while preserving hitboxes"
-    );
-    assert!(
-        css.contains(".cosmos[data-view=\"intimate\"] .field:has(> .orrery[data-ready]) .star")
-            && css
-                .contains(".cosmos[data-view=\"circle\"] .field:has(> .orrery[data-ready]) .star")
+        css.contains(".cosmos[data-view=\"intimate\"] .field .star {")
+            && css.contains(".cosmos[data-view=\"circle\"] .field .star {")
             && css.contains("--body: var(--star-px, 5.4rem)")
             && css.contains("--body: var(--star-px, 4.5rem)")
             && css.contains("@keyframes mc-conv-lane-in")
@@ -386,25 +366,20 @@ fn three_d_orrery_turns_field_into_full_viewport_spatial_stage() {
         "intimate and circle star labels project onto their 3D celestial bodies with live --star-px anchoring and coordinated lane fade-in"
     );
     assert!(
-        css.contains(
-            ".cosmos[data-view=\"intimate\"] .field:has(> .orrery[data-ready]) .star .sigil__name"
-        ) && css.contains(
-            ".cosmos[data-view=\"intimate\"] .field:has(> .orrery[data-ready]) .star .sigil__title"
-        ) && css.contains(
-            ".cosmos[data-view=\"intimate\"] .field:has(> .orrery[data-ready]) .star .star__edit"
-        ),
+        css.contains(".cosmos[data-view=\"intimate\"] .field .star .sigil__name,")
+            && css.contains(".cosmos[data-view=\"intimate\"] .field .star .sigil__title,")
+            && css.contains(".cosmos[data-view=\"intimate\"] .field .star .star__edit {"),
         "intimate 3D HUD cartouche keeps agent name, title, and reshape button visible above stream"
     );
     assert!(
-        css.contains(".field .sigil__svg {\n  opacity: 0;")
-            && css.contains(".field .sigil__svg * {\n  display: none;\n  animation: none;\n}")
-            && css.contains(".cosmos:has(.orrery[data-ready]) .genesis__preview .sigil__svg")
-            && css.contains(".field:not(:has(> .orrery[data-ready])) .sigil__art::before")
+        css.contains(".field .sigil__art {\n  position: relative;\n  width: var(--body);\n  height: var(--body);\n}")
             && css.contains(".star .inscription::before {\n  display: none;")
             && css.contains(
                 ".star .inscription > .inscription__plain {\n  color: inherit;\n  opacity: 1;"
-            ),
-        "enriched UX never flashes flat 2D sigils on agent stars while WebGL wakes and suspends hidden SVG animations"
+            )
+            && !css.contains("mc-ember-pulse")
+            && !css.contains(".genesis__preview"),
+        "WebGL2-only cosmos renders no 2D sigils, no ember halo, and no Genesis 2D SVG preview"
     );
 }
 
@@ -420,15 +395,17 @@ fn cosmos_field_labels_resist_right_edge_truncation_and_keep_high_contrast_over_
         star_block.contains("width: max-content;") && star_block.contains("max-width: 15rem;"),
         ".star must use width: max-content and max-width: 15rem so right-side orbits never shrink-to-fit and truncate titles: {star_block}"
     );
+    let orbit_block = css
+        .split(".cosmos[data-view=\"field\"] .star[data-orbit] {")
+        .nth(1)
+        .and_then(|tail| tail.split('}').next())
+        .expect("field orbit star block");
     assert!(
-        css.contains("html[data-scripted] .cosmos[data-view=\"field\"] .star[data-orbit]")
-            && css.contains(
-                ".cosmos[data-view=\"field\"]:has(.orrery[data-ready]) .star[data-orbit]"
-            ),
-        "scripted / 3D field orbiters must not multiply parent .star opacity with child --label-alpha"
+        orbit_block.contains("opacity: 1;"),
+        "3D field orbiters must not multiply parent .star opacity with child --label-alpha: {orbit_block}"
     );
     let shadow_block = css
-        .split(".star :is(.sigil__name, .sigil__title),\n.field:has(> .orrery[data-ready]) .star :is(.sigil__name, .sigil__title) {")
+        .split(".star :is(.sigil__name, .sigil__title) {")
         .nth(1)
         .and_then(|tail| tail.split('}').next())
         .expect("star label text-shadow block");
@@ -441,43 +418,33 @@ fn cosmos_field_labels_resist_right_edge_truncation_and_keep_high_contrast_over_
             && css.contains("color-mix(in srgb, var(--ink) 74%, var(--glow) 26%)"),
         "field titles must use a cool lunar silver-blue tint to contrast against warm golden dust"
     );
-    for selector in [
-        ".cosmos[data-view=\"intimate\"] .field .star .sigil__name,\n.cosmos[data-view=\"intimate\"] .field:has(> .orrery[data-ready]) .star .sigil__name {",
-        ".cosmos[data-view=\"circle\"] .field .star .sigil__name,\n.cosmos[data-view=\"circle\"] .field:has(> .orrery[data-ready]) .star .sigil__name {",
-    ] {
-        let block = css
-            .split(selector)
-            .nth(1)
-            .and_then(|tail| tail.split('}').next())
-            .unwrap_or_else(|| panic!("missing rule for {selector}"));
-        assert!(
-            block.contains("font-size: 1rem;")
-                && block.contains("font-weight: 600;")
-                && block.contains("letter-spacing: 0.02em;")
-                && block.contains("color: var(--ink);")
-                && block.matches("var(--void)").count() >= 4,
-            "{selector} must match Cosmos field .sigil__name typography: {block}"
-        );
-    }
-    for selector in [
-        ".cosmos[data-view=\"intimate\"] .field .star .sigil__title,\n.cosmos[data-view=\"intimate\"] .field:has(> .orrery[data-ready]) .star .sigil__title {",
-        ".cosmos[data-view=\"circle\"] .field .star .sigil__title,\n.cosmos[data-view=\"circle\"] .field:has(> .orrery[data-ready]) .star .sigil__title {",
-    ] {
-        let block = css
-            .split(selector)
-            .nth(1)
-            .and_then(|tail| tail.split('}').next())
-            .unwrap_or_else(|| panic!("missing rule for {selector}"));
-        assert!(
-            block.contains("font-size: 0.8rem;")
-                && block.contains("font-weight: 450;")
-                && block.contains("letter-spacing: 0.015em;")
-                && block.contains("color: #c6d4ec;")
-                && block.contains("color: color-mix(in srgb, var(--ink) 74%, var(--glow) 26%);")
-                && block.matches("var(--void)").count() >= 4,
-            "{selector} must match Cosmos field .sigil__title typography: {block}"
-        );
-    }
+    let name_block = css
+        .split(".cosmos[data-view=\"intimate\"] .field .star .sigil__name,\n.cosmos[data-view=\"circle\"] .field .star .sigil__name {")
+        .nth(1)
+        .and_then(|tail| tail.split('}').next())
+        .expect("missing conversation .sigil__name rule");
+    assert!(
+        name_block.contains("font-size: 1rem;")
+            && name_block.contains("font-weight: 600;")
+            && name_block.contains("letter-spacing: 0.02em;")
+            && name_block.contains("color: var(--ink);")
+            && name_block.matches("var(--void)").count() >= 4,
+        "conversation .sigil__name must match Cosmos field typography: {name_block}"
+    );
+    let title_block = css
+        .split(".cosmos[data-view=\"intimate\"] .field .star .sigil__title,\n.cosmos[data-view=\"circle\"] .field .star .sigil__title {")
+        .nth(1)
+        .and_then(|tail| tail.split('}').next())
+        .expect("missing conversation .sigil__title rule");
+    assert!(
+        title_block.contains("font-size: 0.8rem;")
+            && title_block.contains("font-weight: 450;")
+            && title_block.contains("letter-spacing: 0.015em;")
+            && title_block.contains("color: #c6d4ec;")
+            && title_block.contains("color: color-mix(in srgb, var(--ink) 74%, var(--glow) 26%);")
+            && title_block.matches("var(--void)").count() >= 4,
+        "conversation .sigil__title must match Cosmos field typography: {title_block}"
+    );
     assert!(
         css.contains(".cosmos[data-view=\"field\"] .star[data-orbit][data-rings]")
             && css.contains("--label-ring-gap:"),
@@ -573,7 +540,7 @@ fn tool_panels_use_inset_obsidian_panel_while_observatory_rituals_follow_golden_
     assert!(
         css.contains(".terminal__dialog:modal")
             && css.contains(".diff__dialog:modal")
-            && css.contains("> .field > .orrery[data-ready]"),
+            && css.contains("> .field > .orrery {"),
         "opening any Inset Panel tool console must dim the 3D planet into pure --bg-void (#000000)"
     );
 

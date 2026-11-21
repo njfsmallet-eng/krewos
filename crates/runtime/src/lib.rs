@@ -477,9 +477,8 @@ pub fn store_api_test_router_with_body_limit(state: RuntimeApiState, limit_bytes
 fn ui_router<S>(state: RuntimeApiState) -> Router<S> {
     use krewos_web::cosmos::{
         UI_AGENTS_PATH, UI_BROWSER_PATH, UI_CIRCLES_PATH, UI_CONSTELLATION_PATH, UI_COSMOS_PATH,
-        UI_DIFF_PATH, UI_PERMISSIONS_PATH, UI_ROUTINES_PATH, UI_SIGIL_PATH, UI_STREAM_PATH,
-        UI_TERMINAL_PATH, UI_TURNS_PATH, UI_TURNS_RETRY_PATH, UI_TURNS_STOP_PATH, UI_VAULT_PATH,
-        UI_WORKSPACE_PATH,
+        UI_DIFF_PATH, UI_PERMISSIONS_PATH, UI_ROUTINES_PATH, UI_STREAM_PATH, UI_TERMINAL_PATH,
+        UI_TURNS_PATH, UI_TURNS_RETRY_PATH, UI_TURNS_STOP_PATH, UI_VAULT_PATH, UI_WORKSPACE_PATH,
     };
     Router::new()
         .route(UI_AGENTS_PATH, post(ui_routes::post_ui_agent))
@@ -490,7 +489,6 @@ fn ui_router<S>(state: RuntimeApiState) -> Router<S> {
         .route(UI_CONSTELLATION_PATH, get(ui_routes::get_ui_constellation))
         .route(UI_STREAM_PATH, get(ui_routes::get_ui_stream))
         .route(UI_COSMOS_PATH, get(ui_routes::get_ui_cosmos))
-        .route(UI_SIGIL_PATH, get(ui_routes::get_ui_sigil))
         .route(UI_WORKSPACE_PATH, get(ui_routes::get_ui_workspace))
         .route(UI_TERMINAL_PATH, get(ui_routes::get_ui_terminal))
         .route(UI_BROWSER_PATH, get(ui_routes::get_ui_browser))

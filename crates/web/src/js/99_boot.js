@@ -20,7 +20,6 @@
     }
     const view = root.getAttribute("data-view");
     if (view === "intimate" || view === "circle") pinStream();
-    wireSigils();
     wireConstellation();
     wireComposerAttachments();
     wireLightbox();

@@ -48,20 +48,24 @@ fn orrery_loader_renders_eclipse_horizon_markup_with_helios_hue_and_progressbar(
             && html.contains("orrery-loader__comet")
             && html.contains("data-orrery-loader-label")
             && html.contains("data-orrery-loader-pct")
-            && html.contains(">0%<"),
-        "luminous filament progress bar and accessible telemetry must be rendered: {html}"
+            && html.contains(">0%<")
+            && html.contains("<noscript>")
+            && html.contains("orrery-loader__error")
+            && html.contains("WebGL2 and JavaScript are required"),
+        "luminous filament progress bar, telemetry, and fail-closed noscript notice must be rendered: {html}"
     );
 }
 
 #[test]
-fn login_page_includes_orrery_loader_and_noscript_fallback_while_cosmos_fragment_omits_it() {
+fn login_page_includes_orrery_loader_and_noscript_requirement_while_cosmos_fragment_omits_it() {
     let default_login = login_page_html(None, "");
     assert!(
         default_login.contains("data-orrery-loader")
             && default_login.contains("--sigil-hue:180;")
             && default_login.contains("<noscript><style>")
-            && default_login.contains(ORRERY_LOADER_NOSCRIPT_CSS),
-        "login page must embed SSR veil + noscript hide rule: {default_login}"
+            && default_login.contains(ORRERY_LOADER_NOSCRIPT_CSS)
+            && !ORRERY_LOADER_NOSCRIPT_CSS.contains(".orrery-loader{display:none"),
+        "login page must embed SSR veil + noscript fail-closed error reveal (no 2D fallback): {default_login}"
     );
 
     let custom_sun = Persona::new(
@@ -102,6 +106,8 @@ fn orrery_loader_css_defines_eclipse_horizon_states_and_compositor_motion() {
         ".orrery-loader[data-state=\"complete\"]",
         ".orrery-loader[data-state=\"exiting\"]",
         ".orrery-loader[data-state=\"fast-exit\"]",
+        ".orrery-loader[data-state=\"unsupported\"]",
+        ".orrery-loader__error",
         ".orrery-loader__eclipse",
         ".orrery-loader__ring--outer",
         ".orrery-loader__ring--inner",
@@ -141,10 +147,16 @@ fn orrery_js_owns_async_shader_precompiler_and_loader_lifecycle() {
         "Forging celestial bodies…",
         "Tuning resonance arcs…",
         "Calibrating atmosphere…",
+        "failOrreryLoader",
+        "WebGL2 is required to run KrewOS.",
     ] {
         assert!(
             js.contains(needle),
             "62_orrery.js missing shader preloader contract token: {needle}"
         );
     }
+    assert!(
+        !js.contains("releaseOrreryLoader"),
+        "62_orrery.js must fail closed instead of releasing the veil to a 2D fallback"
+    );
 }

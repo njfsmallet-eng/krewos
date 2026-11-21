@@ -9,13 +9,9 @@ use axum::body::Bytes;
 use axum::extract::{RawQuery, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use krewos_domain::persona::{
-    MoonCount, MorphVariant, Persona, PersonaTraits, PlanetBody, TraitLevel,
-};
 use krewos_web::bootstrap::{CosmosView, ShellBootstrap, UiNotice};
 use krewos_web::composer::composer_turn_skill_id_and_message;
-use krewos_web::cosmos::{GENESIS_PREVIEW_SEED, cosmos_html, field_html, stream_html};
-use krewos_web::sigil::{CrewRank, SigilSize, sigil_svg};
+use krewos_web::cosmos::{cosmos_html, field_html, stream_html};
 use serde_json::{Map, Value, json};
 
 use crate::agent_loop::OneTurnOutcome;
@@ -24,7 +20,7 @@ use crate::application_services::{
     self, AgentServiceError, CreateAgent, TurnSubmission, TurnSubmissionError,
 };
 use crate::shell_bootstrap::{ShellQuery, try_load_shell_bootstrap};
-use crate::store::{StoreError, agent_slug_from_name};
+use crate::store::StoreError;
 
 const TRAIT_FIELDS: [&str; 4] = ["hue", "energy", "warmth", "rigor"];
 
@@ -333,81 +329,6 @@ pub async fn get_ui_stream(
         Ok(bootstrap) => html(stream_html(&bootstrap)),
         Err(status) => status.into_response(),
     }
-}
-
-/// `GET /ui/sigil?name=&rigor=&rank=` → genesis preview SVG (structure only depends on these;
-/// `rank` is `sun` or `orbiter`, the default).
-pub async fn get_ui_sigil(RawQuery(query): RawQuery) -> Response {
-    let pairs: Vec<(String, String)> =
-        form_urlencoded::parse(query.as_deref().unwrap_or("").as_bytes())
-            .map(|(k, v)| (k.into_owned(), v.into_owned()))
-            .collect();
-    let slug = agent_slug_from_name(form_value(&pairs, "name").unwrap_or("").trim());
-    let seed = if slug.is_empty() {
-        GENESIS_PREVIEW_SEED.to_string()
-    } else {
-        slug
-    };
-    let mut traits = PersonaTraits::BALANCED;
-    if let Some(raw) = form_value(&pairs, "rigor") {
-        let Some(rigor) = raw
-            .trim()
-            .parse::<u8>()
-            .ok()
-            .and_then(|r| TraitLevel::try_from(r).ok())
-        else {
-            return StatusCode::BAD_REQUEST.into_response();
-        };
-        traits.rigor = rigor;
-    }
-    if let Some(raw) = form_value(&pairs, "body")
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let Some(body_kind) = PlanetBody::from_name(raw) else {
-            return StatusCode::BAD_REQUEST.into_response();
-        };
-        traits.body = Some(body_kind);
-    }
-    if let Some(raw) = form_value(&pairs, "moons")
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let Some(moons) = raw
-            .parse::<u8>()
-            .ok()
-            .and_then(|m| MoonCount::try_from(m).ok())
-        else {
-            return StatusCode::BAD_REQUEST.into_response();
-        };
-        traits.moons = Some(moons);
-    }
-    if let Some(raw) = form_value(&pairs, "variant")
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let Some(variant) = raw
-            .parse::<u16>()
-            .ok()
-            .and_then(|v| MorphVariant::try_from(v).ok())
-        else {
-            return StatusCode::BAD_REQUEST.into_response();
-        };
-        traits.variant = Some(variant);
-    }
-    let rank = match form_value(&pairs, "rank") {
-        None => CrewRank::Orbiter,
-        Some(raw) => match CrewRank::from_name(raw.trim()) {
-            Some(rank) => rank,
-            None => return StatusCode::BAD_REQUEST.into_response(),
-        },
-    };
-    (
-        StatusCode::OK,
-        [(header::CONTENT_TYPE, "image/svg+xml")],
-        sigil_svg(&Persona::new(seed, traits), rank, SigilSize::Genesis),
-    )
-        .into_response()
 }
 
 async fn load_console_bootstrap_and_query(

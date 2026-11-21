@@ -1,8 +1,9 @@
-//! The vendored Three.js build behind the cosmos's WebGL orrery and its SSR shader preloading veil.
+//! The vendored Three.js build behind the cosmos's WebGL2 orrery and its SSR shader preloading veil.
 //!
-//! The page never depends on WebGL: the field is complete HTML, `<noscript>` hides the preloading
-//! veil when JavaScript is disabled, and the shell script loads Three.js on demand (`import()`) to
-//! pre-compile all 9 procedural GLSL shaders asynchronously before revealing the live 3D sky.
+//! KrewOS strictly requires WebGL2 (no 2D fallback): `<noscript>` reveals an explicit WebGL2 &
+//! JavaScript requirement notice inside the veil when scripts are disabled, and the shell script
+//! loads Three.js on demand (`import()`) to pre-compile all 9 procedural GLSL shaders
+//! asynchronously before revealing the live 3D sky.
 
 use leptos::prelude::*;
 
@@ -20,13 +21,14 @@ pub const THREE_MODULE_JS: &str = include_str!("../assets/vendor/three/three.mod
 pub const THREE_CORE_JS: &str = include_str!("../assets/vendor/three/three.core.js");
 pub const THREE_LICENSE: &str = include_str!("../assets/vendor/three/LICENSE");
 
-/// Inline `<noscript>` stylesheet rule that hides the SSR shader preloader when JS is unavailable.
-pub const ORRERY_LOADER_NOSCRIPT_CSS: &str = ".orrery-loader{display:none!important}";
+/// Inline `<noscript>` stylesheet rule that reveals the WebGL2/JavaScript requirement notice inside
+/// the veil instead of falling back to an unrendered 2D stage.
+pub const ORRERY_LOADER_NOSCRIPT_CSS: &str = ".orrery-loader__ambient,.orrery-loader__stage{opacity:1;transform:none}.orrery-loader__track,.orrery-loader__meta{display:none}";
 
 /// Server-rendered Eclipse & Horizon shader preloading veil.
 ///
 /// Painted on first byte in pure abyssal `--void` so the user never sees a flash of unshaded UI
-/// or a main-thread shader freeze. Hidden automatically via `<noscript>` when JavaScript is off.
+/// or a main-thread shader freeze. Fails closed when JavaScript or WebGL2 is unavailable.
 pub fn orrery_loader(sun_hue: u16) -> impl IntoView + use<> {
     view! {
         <div
@@ -67,6 +69,11 @@ pub fn orrery_loader(sun_hue: u16) -> impl IntoView + use<> {
                     </span>
                     <span class="orrery-loader__pct" data-orrery-loader-pct>"0%"</span>
                 </div>
+                <noscript>
+                    <p class="orrery-loader__error">
+                        "WebGL2 and JavaScript are required to run KrewOS."
+                    </p>
+                </noscript>
             </div>
         </div>
     }

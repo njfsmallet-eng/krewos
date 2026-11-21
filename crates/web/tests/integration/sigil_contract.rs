@@ -1,9 +1,7 @@
-//! Generative sigil: deterministic SVG identity per persona, safe to inline in SSR.
+//! Generative sigil: deterministic SVG miniature icon per persona (for Crew cards), safe in SSR.
 
 use krewos_web::persona::{Persona, PersonaTraits};
-use krewos_web::sigil::{
-    CelestialBody, CrewRank, SigilSize, sigil_body, sigil_style_vars, sigil_svg,
-};
+use krewos_web::sigil::{CelestialBody, CrewRank, sigil_body, sigil_style_vars, sigil_svg};
 
 fn persona(seed: &str, rigor: u8) -> Persona {
     let traits: PersonaTraits = serde_json::from_value(serde_json::json!({
@@ -13,7 +11,6 @@ fn persona(seed: &str, rigor: u8) -> Persona {
     Persona::new(seed, traits)
 }
 
-/// Every number in the SVG markup (attributes and path data).
 /// A crew of 64: the first agent is its sun, every other one circles it.
 fn rank(i: usize) -> CrewRank {
     if i == 0 {
@@ -23,6 +20,7 @@ fn rank(i: usize) -> CrewRank {
     }
 }
 
+/// Every number in the SVG markup (attributes and path data).
 fn numbers(svg: &str) -> Vec<f64> {
     let mut out = Vec::new();
     let mut current = String::new();
@@ -43,21 +41,18 @@ fn numbers(svg: &str) -> Vec<f64> {
 fn same_persona_renders_the_same_sigil() {
     let nova = persona("nova", 90);
     assert_eq!(
-        sigil_svg(&nova, CrewRank::Orbiter, SigilSize::Field),
-        sigil_svg(&nova, CrewRank::Orbiter, SigilSize::Field)
+        sigil_svg(&nova, CrewRank::Orbiter),
+        sigil_svg(&nova, CrewRank::Orbiter)
     );
 }
 
 #[test]
 fn seed_and_rigor_shape_the_structure() {
-    let nova = sigil_svg(&persona("nova", 90), CrewRank::Orbiter, SigilSize::Field);
+    let nova = sigil_svg(&persona("nova", 90), CrewRank::Orbiter);
+    assert_ne!(nova, sigil_svg(&persona("rook", 90), CrewRank::Orbiter));
     assert_ne!(
         nova,
-        sigil_svg(&persona("rook", 90), CrewRank::Orbiter, SigilSize::Field)
-    );
-    assert_ne!(
-        nova,
-        sigil_svg(&persona("nova", 10), CrewRank::Orbiter, SigilSize::Field),
+        sigil_svg(&persona("nova", 10), CrewRank::Orbiter),
         "low rigor roughens the body"
     );
 }
@@ -71,9 +66,9 @@ fn hue_energy_and_warmth_are_css_variables_not_geometry() {
     b_traits.warmth = 99.try_into().expect("warmth");
     let b = Persona::new(a.seed(), b_traits);
     assert_eq!(
-        sigil_svg(&a, CrewRank::Orbiter, SigilSize::Field),
-        sigil_svg(&b, CrewRank::Orbiter, SigilSize::Field),
-        "slider previews morph through CSS, never through a re-render"
+        sigil_svg(&a, CrewRank::Orbiter),
+        sigil_svg(&b, CrewRank::Orbiter),
+        "colour traits live in CSS variables, never geometry"
     );
     assert_eq!(
         sigil_style_vars(&a),
@@ -87,7 +82,7 @@ fn every_kind_of_celestial_body_is_reachable_and_named_in_the_markup() {
     for i in 0..64 {
         let p = persona(&format!("agent-{i}"), 50);
         let body = sigil_body(&p, rank(i));
-        let svg = sigil_svg(&p, rank(i), SigilSize::Field);
+        let svg = sigil_svg(&p, rank(i));
         assert!(
             svg.contains(&format!("data-body=\"{}\"", body.name())),
             "{svg}"
@@ -103,7 +98,7 @@ fn every_kind_of_celestial_body_is_reachable_and_named_in_the_markup() {
 fn each_kind_draws_its_own_features() {
     for i in 0..64 {
         let p = persona(&format!("agent-{i}"), 50);
-        let svg = sigil_svg(&p, rank(i), SigilSize::Field);
+        let svg = sigil_svg(&p, rank(i));
         let count = |class: &str| svg.matches(&format!("class=\"{class}\"")).count();
         match sigil_body(&p, rank(i)) {
             CelestialBody::Star => {
@@ -135,7 +130,7 @@ fn markup_has_named_layers_and_stays_inside_the_view_box() {
             .into_iter()
             .flat_map(|rigor| [(rigor, CrewRank::Sun), (rigor, CrewRank::Orbiter)])
         {
-            let svg = sigil_svg(&persona(seed, rigor), rank, SigilSize::Intimate);
+            let svg = sigil_svg(&persona(seed, rigor), rank);
             for layer in [
                 "sigil__rings",
                 "sigil__body",
@@ -160,11 +155,7 @@ fn markup_has_named_layers_and_stays_inside_the_view_box() {
 
 #[test]
 fn markup_is_inert_and_carries_no_user_text() {
-    let svg = sigil_svg(
-        &persona("nova-secret-name", 40),
-        CrewRank::Orbiter,
-        SigilSize::Genesis,
-    );
+    let svg = sigil_svg(&persona("nova-secret-name", 40), CrewRank::Orbiter);
     assert!(!svg.contains("<script"));
     assert!(!svg.contains(" on"), "no event handler attributes: {svg}");
     assert!(!svg.contains("href"));
@@ -172,20 +163,10 @@ fn markup_is_inert_and_carries_no_user_text() {
     assert!(svg.contains("aria-hidden=\"true\""));
 }
 
-#[test]
-fn sizes_only_change_the_rendered_box() {
-    let nova = persona("nova", 90);
-    let field = sigil_svg(&nova, CrewRank::Orbiter, SigilSize::Field);
-    let intimate = sigil_svg(&nova, CrewRank::Orbiter, SigilSize::Intimate);
-    assert_ne!(field, intimate);
-    let strip = |svg: &str| svg.split_once('>').map(|(_, body)| body.to_string());
-    assert_eq!(strip(&field), strip(&intimate));
-}
-
 /// Sigils must never reshuffle across releases: an agent keeps its face forever.
 #[test]
 fn nova_sigil_matches_the_golden_file() {
-    let svg = sigil_svg(&persona("nova", 90), CrewRank::Orbiter, SigilSize::Field);
+    let svg = sigil_svg(&persona("nova", 90), CrewRank::Orbiter);
     assert_eq!(svg, include_str!("../fixtures/sigil_nova.svg").trim_end());
 }
 
@@ -198,7 +179,7 @@ fn the_crew_sun_is_always_a_star() {
             CelestialBody::Star,
             "agent-{i}"
         );
-        let svg = sigil_svg(&p, CrewRank::Sun, SigilSize::Field);
+        let svg = sigil_svg(&p, CrewRank::Sun);
         assert!(svg.contains("data-body=\"star\""), "{svg}");
     }
 }

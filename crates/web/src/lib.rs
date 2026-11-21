@@ -116,7 +116,7 @@ mod authentication_tests {
     }
 
     #[test]
-    fn main_shell_embeds_orrery_loader_with_helios_hue_and_noscript_shell_fallback() {
+    fn main_shell_embeds_orrery_loader_with_helios_hue() {
         let mut bootstrap = crate::bootstrap::ShellBootstrap::default();
         bootstrap.agents.push(crate::agents_model::AgentListItem {
             id: "helios".into(),

@@ -1,7 +1,7 @@
 /* Genesis & Reshape: full-width neutral obsidian Inset Panel matching Terminal, Explorer,
  * Routines, and Vault. Left pane anchors Identity (`--bg-canvas`); right pane anchors Persona
- * (`--bg-surface`) with an integrated 3D Observatory Window (2D SVG fallback when WebGL is absent)
- * above morphology controls and 2x2 temperament dials. */
+ * (`--bg-surface`) with an integrated WebGL2 3D Observatory Window above morphology controls
+ * and 2x2 temperament dials. */
 .genesis {
   width: var(--mc-split-width);
   max-width: var(--mc-split-width);
@@ -56,8 +56,7 @@
 }
 
 /* Integrated Sigil Inspector stage at the top of the right Persona column:
- * transparent Observatory Window over the scissor-clipped 3D Orrery canvas when WebGL is live,
- * falling back to `--bg-recessed` + 2D SVG sigil when WebGL is absent. */
+ * transparent Observatory Window over the scissor-clipped WebGL2 3D Orrery canvas. */
 .genesis__stage {
   position: relative;
   display: flex;
@@ -65,12 +64,8 @@
   flex-shrink: 0;
   padding: 0;
   border-bottom: 1px solid var(--border-subtle);
-  background: var(--bg-recessed);
-  pointer-events: none;
-}
-
-.cosmos:has(.orrery[data-ready]) .genesis__stage {
   background: transparent;
+  pointer-events: none;
 }
 
 .genesis__viewport {
@@ -101,32 +96,6 @@
     transparent 72%
   );
   pointer-events: none;
-}
-
-.genesis__preview {
-  display: grid;
-  place-items: center;
-  line-height: 0;
-}
-
-.genesis__preview .sigil__svg {
-  width: 8.75rem;
-  height: 8.75rem;
-}
-
-/* When the 3D WebGL orrery is live, hide the flat 2D SVG fallback inside the viewport cutout. */
-.cosmos:has(.orrery[data-ready]) .genesis__preview {
-  opacity: 0;
-  height: 0;
-  margin: 0;
-  overflow: hidden;
-}
-
-.cosmos:has(.orrery[data-ready]) .genesis__preview .sigil__svg,
-.cosmos:has(.orrery[data-ready]) .genesis__preview .sigil__svg * {
-  filter: none;
-  animation: none;
-  display: none;
 }
 
 .genesis__stage-caption {
@@ -993,9 +962,9 @@
 }
 
 /* Keep the top-layer `<dialog>::backdrop` transparent so it never dims the Meridian (`z-index: 10`),
- * and paint pure `--bg-void` (`#000000`) on `.field::after` when WebGL is absent or a utility
- * console is open. When a creation/edit console is open with live WebGL, `62_orrery.js` itself
- * clears the outer canvas to `#000000` and scissor-renders only inside the preview viewport. */
+ * and paint pure `--bg-void` (`#000000`) on `.field::after` when a utility console is open.
+ * When a creation/edit console is open, `62_orrery.js` clears the outer WebGL2 canvas to `#000000`
+ * and scissor-renders only inside the preview viewport. */
 .genesis__dialog::backdrop {
   background: transparent;
 }
@@ -1016,17 +985,6 @@
   transition: opacity 240ms var(--ease-out);
 }
 
-.cosmos[data-cosmos]:not(:has(> .field > .orrery[data-ready])):has(
-    .genesis__dialog:modal,
-    .genesis__ritual[open] .genesis__dialog[open],
-    .circle-form:is([open], :target),
-    [data-circle-rename-form]:not([hidden])
-  )
-  > .field::after {
-  background: var(--bg-void);
-  opacity: 1;
-}
-
 /* When any Inset Panel tool or inspection console is open, recede the 3D scene softly into the
  * exact `--bg-void` (`#000000`) chassis so the left Meridian and outer 8px gutter share pure black. */
 .cosmos[data-cosmos]:has(
@@ -1038,7 +996,7 @@
     .permissions__dialog:modal,
     .diff__dialog:modal
   )
-  > .field > .orrery[data-ready] {
+  > .field > .orrery {
   opacity: 0.08;
   filter: blur(10px) saturate(0.2);
   transition:
@@ -1161,10 +1119,6 @@
   color: var(--ink);
 }
 
-.genesis__form--edit[aria-busy="true"] .genesis__preview {
-  animation: mc-idle 900ms ease-in-out infinite;
-}
-
 .genesis__error {
   margin: 0;
   padding: 0.45rem 1.25rem;
@@ -1226,14 +1180,7 @@
   color: hsl(0 75% 66%);
 }
 
-/* The star dims as the pointer lingers on its farewell (both 3D viewport scrim and 2D SVG). */
-.genesis__dialog--edit:has(.genesis__fade-ask:hover) .genesis__preview,
-.genesis__dialog--edit:has(.genesis__fade-confirm:not([hidden])) .genesis__preview {
-  opacity: 0.35;
-  filter: grayscale(0.7);
-  transition: opacity 600ms var(--ease-out), filter 600ms var(--ease-out);
-}
-
+/* The 3D star dims behind the viewport scrim as the pointer lingers on its farewell. */
 .genesis__dialog--edit:has(.genesis__fade-ask:hover) .genesis__viewport::before,
 .genesis__dialog--edit:has(.genesis__fade-confirm:not([hidden])) .genesis__viewport::before {
   background: rgb(3 4 6 / 0.68);

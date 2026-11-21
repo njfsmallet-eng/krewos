@@ -361,9 +361,7 @@ fn data_attributes(js: &str) -> BTreeSet<String> {
 
 /// Attributes the script itself sets for motion or its own preview; never facts.
 const SCRIPT_OWNED: &[&str] = &[
-    "data-beat",
     "data-chosen",
-    "data-gazed",
     "data-glow",
     "data-scripted",
     "data-lit",
@@ -566,8 +564,6 @@ fn every_data_attribute_the_script_reads_is_rendered_by_the_server() {
 fn script_owned_motion_attributes_have_css() {
     let css = krewos_web::styles::APP_CSS;
     for name in [
-        "data-beat",
-        "data-gazed",
         "data-glow",
         "data-pending",
         "data-ready",
@@ -604,15 +600,21 @@ fn the_sky_is_loaded_by_one_module_from_the_path_the_server_names() {
     assert!(orrery.contains("getAttribute(\"data-three-module\")"));
     assert!(
         orrery.contains("getContext(\"webgl2\")"),
-        "no WebGL2, no download"
+        "WebGL2 is strictly required before loading Three.js"
     );
     assert!(
         !orrery.contains("/vendor/"),
         "the module path is a server fact, not a script literal"
     );
     assert!(
-        orrery.contains("webglcontextlost"),
-        "a lost GPU falls back to the flat view"
+        orrery.contains("webglcontextlost") && orrery.contains("failOrreryLoader"),
+        "a lost or unavailable GPU context fails closed without any 2D fallback"
+    );
+    assert!(
+        !module("85_genesis").contains("previewStructure")
+            && !SHELL_PROGRESSIVE_JS.contains("data-ui-sigil-path")
+            && !SHELL_PROGRESSIVE_JS.contains("data-genesis-preview"),
+        "2D Genesis SVG preview fallback must be completely removed"
     );
 }
 
