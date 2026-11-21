@@ -275,7 +275,7 @@ mod tests {
         let (worker, version) = first.await.expect("first");
         assert_ne!(worker, caller);
         assert_eq!(worker, second.await.expect("second"));
-        assert_eq!(version, 10);
+        assert_eq!(version, crate::store::LATEST_SCHEMA_VERSION);
     }
 
     #[tokio::test]
@@ -365,7 +365,7 @@ mod tests {
                 .expect("next")
                 .await
                 .expect("version"),
-            10
+            crate::store::LATEST_SCHEMA_VERSION
         );
     }
 
@@ -377,7 +377,7 @@ mod tests {
             .execute_blocking(|store| Ok((std::thread::current().id(), store.schema_version()?)))
             .expect("blocking call");
         assert_ne!(worker, caller);
-        assert_eq!(version, 10);
+        assert_eq!(version, crate::store::LATEST_SCHEMA_VERSION);
 
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();

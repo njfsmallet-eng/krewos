@@ -525,7 +525,10 @@ mod tests {
     #[test]
     fn schema_version_includes_the_audit_migration() {
         let (_dir, store) = store();
-        assert_eq!(store.schema_version().expect("version"), 10);
+        assert_eq!(
+            store.schema_version().expect("version"),
+            crate::store::LATEST_SCHEMA_VERSION
+        );
         assert!(store.table_exists("tool_audit_log").expect("table"));
     }
 }

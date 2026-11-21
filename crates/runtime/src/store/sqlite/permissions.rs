@@ -1784,8 +1784,11 @@ mod tests {
             )
             .expect("insert v9 audit row");
 
-        store.migrate().expect("upgrade to v10");
-        assert_eq!(store.schema_version().expect("v10"), 10);
+        store.migrate().expect("upgrade from v9");
+        assert_eq!(
+            store.schema_version().expect("latest"),
+            crate::store::LATEST_SCHEMA_VERSION
+        );
         let preserved = store.list_tool_audit_for_turn("t-v9").expect("v9 row");
         assert_eq!(preserved.len(), 1);
 

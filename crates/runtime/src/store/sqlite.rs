@@ -19,6 +19,7 @@ pub use messages::{
     USER_MESSAGE_TURN_STATUS_UPSTREAM_REJECTED_IMAGES,
     USER_MESSAGE_TURN_STATUS_UPSTREAM_UNAUTHORIZED, USER_MESSAGE_TURN_STATUS_UPSTREAM_UNREACHABLE,
 };
+pub use migrations::LATEST_SCHEMA_VERSION;
 pub use outbox::{OUTBOX_MAX_ROWS, OutboxEvent, OutboxReplay};
 pub use peer_inbox::{
     MAX_BOOTSTRAP_WHISPERS, PeerInboxCompactionState, PeerInboxRow, Whisper, WhisperPage,
