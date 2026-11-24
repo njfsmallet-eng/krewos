@@ -160,7 +160,8 @@
 .terminal__action:hover,
 .terminal__action:focus-visible {
   color: var(--ink);
-  background: rgb(255 255 255 / 0.05);
+  border-color: rgb(255 255 255 / 0.18);
+  background: var(--bg-active);
 }
 
 .terminal__action[aria-pressed="true"],
@@ -291,8 +292,8 @@
 .terminal__tab-new:hover,
 .terminal__tab-new:focus-visible {
   color: var(--ink);
-  border-color: rgb(255 255 255 / 0.14);
-  background: rgb(255 255 255 / 0.05);
+  border-color: rgb(255 255 255 / 0.18);
+  background: var(--bg-active);
 }
 
 .terminal__viewport {

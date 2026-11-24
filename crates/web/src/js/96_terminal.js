@@ -25,23 +25,26 @@
   const CSI_INTRO = "\x1b\x5b";
   const OSC_INTRO = "\x1b\x5d";
 
+  /* Quiet-dark KrewOS 16-color ANSI palette: neutral recessed black (#09090b),
+   * muted chromatic accents matching the KrewOS obsidian UI, and WCAG AA (>= 4.5:1)
+   * readability on --bg-canvas (#111114) for all foreground entries 1..=15. */
   const ANSI_PALETTE = [
-    "#090b12",
-    "#f06b78",
-    "#5ce0a0",
-    "#f2c96d",
-    "#6eb5ff",
-    "#c792ea",
-    "#68dce8",
-    "#dce2f2",
-    "#58607a",
-    "#ff8692",
-    "#7df0b8",
-    "#ffe08a",
-    "#8fd3ff",
-    "#ddb3ff",
-    "#8cf0fa",
-    "#f5f7ff",
+    "#09090b", // 0 black (--bg-recessed)
+    "#e27884", // 1 red (soft coral)
+    "#62c99b", // 2 green (muted emerald)
+    "#dfba6f", // 3 yellow (warm KrewOS amber)
+    "#78a9e6", // 4 blue (calm celestial blue)
+    "#bc8ee0", // 5 magenta (soft KrewOS amethyst)
+    "#6ccad8", // 6 cyan (muted KrewOS cyan)
+    "#dce2f2", // 7 white (default ink)
+    "#7d8396", // 8 bright black / dim metadata (neutral slate, ~5.0:1 on #111114)
+    "#ef949e", // 9 bright red
+    "#85dcb4", // 10 bright green
+    "#edd08e", // 11 bright yellow
+    "#99c2f2", // 12 bright blue
+    "#d2aef0", // 13 bright magenta
+    "#8cdce8", // 14 bright cyan
+    "#f5f7ff", // 15 bright white
   ];
 
   function color256ToCss(index) {

@@ -39,9 +39,9 @@
   --mc-panel-top: 15.6dvh;
   /* Inset Panel workspace stage (Browser, Explorer, Permissions, Routines, Terminal, Vault, Diff):
    * neutral obsidian card floating 8px off the top, right, and bottom viewport edges to the right
-   * of the left Meridian hub (`1.25rem` cosmos inset + `min(14rem, 34vw)` hub + `0.75rem` gutter). */
+   * of the left Meridian hub (`1.25rem` cosmos inset + `min(14rem, 34vw)` hub + `1.25rem` symmetrical gutter). */
   --mc-split-gap: 8px;
-  --mc-split-left: calc(min(14rem, 34vw) + 2rem);
+  --mc-split-left: calc(min(14rem, 34vw) + 2.5rem);
   --mc-split-width: calc(100vw - var(--mc-split-left) - var(--mc-split-gap));
   --mc-split-height: calc(100dvh - 2 * var(--mc-split-gap));
 }

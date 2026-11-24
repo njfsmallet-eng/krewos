@@ -469,7 +469,7 @@ fn tool_panels_use_inset_obsidian_panel_while_observatory_rituals_follow_golden_
         "--border-subtle: rgb(255 255 255 / 0.08);",
         "--border-panel: rgb(255 255 255 / 0.09);",
         "--mc-split-gap: 8px;",
-        "--mc-split-left:",
+        "--mc-split-left: calc(min(14rem, 34vw) + 2.5rem);",
         "--mc-split-width:",
         "--mc-split-height:",
     ] {

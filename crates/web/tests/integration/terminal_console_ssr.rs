@@ -376,6 +376,25 @@ fn terminal_console_renders_pty_tabs_and_live_agent_activity_drawer() {
             && term_css.contains("font-size: 0.8125rem;"),
         "79_terminal.css must use the unified 5-token obsidian scale (--bg-canvas for PTY, --bg-surface for Agent Activity, --bg-recessed for exec output wells, --bg-active for active tabs), one unified 2.75rem header row across both columns, desktop-hidden close button, and single-tab '+' collapse"
     );
+
+    // Quiet micro-actions (`+` new tab and `▸ Run in PTY`) stay borderless & transparent at rest,
+    // and reveal unmistakable hover/focus affordance via `--bg-active` + crisp 18% hairline border.
+    for hover_selector in [
+        ".terminal__action:hover,\n.terminal__action:focus-visible {",
+        ".terminal__tab-new:hover,\n.terminal__tab-new:focus-visible {",
+    ] {
+        let block = term_css
+            .split(hover_selector)
+            .nth(1)
+            .and_then(|tail| tail.split('}').next())
+            .unwrap_or_else(|| panic!("missing hover/focus rule for {hover_selector}"));
+        assert!(
+            block.contains("color: var(--ink);")
+                && block.contains("border-color: rgb(255 255 255 / 0.18);")
+                && block.contains("background: var(--bg-active);"),
+            "{hover_selector} must upgrade to crisp --bg-active + 18% border contrast on hover/focus: {block}"
+        );
+    }
 }
 
 #[test]
@@ -1785,16 +1804,36 @@ for (const f of usrFills) {
   assert.equal(f.fillStyle, "#26262b", "ANSI 47;30 white header bar must harmonize to --bg-active (#26262b) obsidian Dark UI");
 }
 
-// 3. Explicit chromatic ANSI colors (green bg and cyan inverse) must stay faithful.
+// 3. Explicit chromatic ANSI colors (green bg and cyan inverse) must stay faithful
+//    to the muted KrewOS quiet-dark 16-color palette, and every foreground 1..=15 must meet WCAG AA (>= 4.5:1) on #111114.
 const okFills = fillRectCalls.filter((c) => c.x >= 12 + 8 * 7 && c.x < 12 + 10 * 7 && c.h === 19);
 assert.equal(okFills.length, 2);
 for (const f of okFills) {
-  assert.equal(f.fillStyle, "#5ce0a0", "explicit ANSI green background must remain faithful");
+  assert.equal(f.fillStyle, "#62c99b", "explicit ANSI green background must use muted KrewOS emerald #62c99b");
 }
 const cyFills = fillRectCalls.filter((c) => c.x >= 12 + 11 * 7 && c.x < 12 + 13 * 7 && c.h === 19);
 assert.equal(cyFills.length, 2);
 for (const f of cyFills) {
-  assert.equal(f.fillStyle, "#68dce8", "explicit chromatic ANSI inverse must remain faithful");
+  assert.equal(f.fillStyle, "#6ccad8", "explicit chromatic ANSI inverse must use muted KrewOS cyan #6ccad8");
+}
+const pal = sandbox.__test.ANSI_PALETTE;
+assert.equal(pal[0], "#09090b", "ANSI black must match neutral --bg-recessed #09090b");
+assert.equal(pal[3], "#dfba6f", "ANSI yellow must use warm KrewOS amber #dfba6f");
+assert.equal(pal[5], "#bc8ee0", "ANSI magenta must use soft KrewOS amethyst #bc8ee0");
+assert.equal(pal[8], "#7d8396", "ANSI bright black / dim metadata must use neutral readable slate #7d8396");
+function hexRelLum(hex) {
+  const n = parseInt(hex.slice(1), 16);
+  const chan = (c) => {
+    const s = c / 255;
+    return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+  };
+  return 0.2126 * chan((n >> 16) & 255) + 0.7152 * chan((n >> 8) & 255) + 0.0722 * chan(n & 255);
+}
+const canvasLum = hexRelLum("#111114");
+for (let i = 1; i < 16; i += 1) {
+  const lum = hexRelLum(pal[i]);
+  const ratio = (Math.max(lum, canvasLum) + 0.05) / (Math.min(lum, canvasLum) + 0.05);
+  assert.ok(ratio >= 4.5, `ANSI_PALETTE[${i}] (${pal[i]}) must meet WCAG AA >= 4.5:1 on #111114, got ${ratio.toFixed(2)}:1`);
 }
 
 // 4. refreshTerminal must patch [data-terminal-tabs-bar] in place while keeping the live viewport & canvas intact.
