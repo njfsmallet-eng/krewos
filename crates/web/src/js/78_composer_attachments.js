@@ -21,6 +21,30 @@
     return `${threadId}\n${agentId}`;
   }
 
+  const COMPOSER_LAUNCH_GLIDE_MS = 380;
+  const COMPOSER_LAUNCH_RESET_MS = 180;
+  const COMPOSER_TYPING_PULSE_MS = 200;
+
+  function composerToggleClass(el, name, active) {
+    if (!el) return;
+    if (el.classList && typeof el.classList.toggle === "function") {
+      el.classList.toggle(name, Boolean(active));
+      return;
+    }
+    const tokens = new Set(String(el.className || "").split(/\s+/).filter(Boolean));
+    if (active) tokens.add(name);
+    else tokens.delete(name);
+    el.className = [...tokens].join(" ");
+  }
+
+  function composerHasClass(el, name) {
+    if (!el) return false;
+    if (el.classList && typeof el.classList.contains === "function") {
+      return el.classList.contains(name);
+    }
+    return String(el.className || "").split(/\s+/).includes(name);
+  }
+
   function composerAttachmentBucket(form) {
     if (!(form instanceof HTMLFormElement)) return null;
     const key = composerConversationKey(form);
@@ -33,10 +57,139 @@
         stopping: false,
         launching: false,
         launchTicket: 0,
+        gliding: false,
+        glideToken: 0,
+        glideTimer: 0,
+        resetting: false,
+        resetTimer: 0,
+        typingPulsing: false,
+        typingPulseTimer: 0,
       };
       composerConversations.set(key, bucket);
     }
     return bucket;
+  }
+
+  function composerApplyGlideClasses(form, bucket) {
+    if (!form || !bucket) return;
+    const submit = $("[data-composer-submit]", form);
+    composerToggleClass(form, "is-launching", bucket.gliding === true);
+    composerToggleClass(submit, "is-launching", bucket.gliding === true);
+    composerToggleClass(submit, "is-resetting", bucket.resetting === true);
+    composerToggleClass(form, "is-typing-pulse", bucket.typingPulsing === true);
+    composerToggleClass(submit, "is-typing-pulse", bucket.typingPulsing === true);
+  }
+
+  function composerClearTypingPulse(form) {
+    const bucket = composerAttachmentBucket(form);
+    if (!bucket) return;
+    if (bucket.typingPulseTimer && typeof clearTimeout === "function") {
+      clearTimeout(bucket.typingPulseTimer);
+    }
+    bucket.typingPulseTimer = 0;
+    if (!bucket.typingPulsing) return;
+    bucket.typingPulsing = false;
+    composerApplyGlideClasses(form, bucket);
+    const live = composerFormFor(composerConversationKey(form));
+    if (live && live !== form) composerApplyGlideClasses(live, bucket);
+  }
+
+  function composerTriggerTypingPulse(form) {
+    const bucket = composerAttachmentBucket(form);
+    if (!bucket || bucket.gliding) return;
+    if (!composerHasClass(form, "has-text")) {
+      composerClearTypingPulse(form);
+      return;
+    }
+    if (bucket.typingPulseTimer && typeof clearTimeout === "function") {
+      clearTimeout(bucket.typingPulseTimer);
+      bucket.typingPulseTimer = 0;
+    }
+    bucket.typingPulsing = true;
+    composerApplyGlideClasses(form, bucket);
+    const live = composerFormFor(composerConversationKey(form));
+    if (live && live !== form) composerApplyGlideClasses(live, bucket);
+    if (typeof setTimeout === "function") {
+      bucket.typingPulseTimer = setTimeout(() => {
+        composerClearTypingPulse(form);
+      }, COMPOSER_TYPING_PULSE_MS);
+    }
+  }
+
+  function composerClearLaunchReset(form) {
+    const bucket = composerAttachmentBucket(form);
+    if (!bucket) return;
+    if (bucket.resetTimer && typeof clearTimeout === "function") {
+      clearTimeout(bucket.resetTimer);
+    }
+    bucket.resetTimer = 0;
+    if (!bucket.resetting) return;
+    bucket.resetting = false;
+    composerApplyGlideClasses(form, bucket);
+    const live = composerFormFor(composerConversationKey(form));
+    if (live && live !== form) composerApplyGlideClasses(live, bucket);
+  }
+
+  function composerClearLaunchGlide(form, expectedToken, silentReset = false) {
+    const bucket = composerAttachmentBucket(form);
+    if (!bucket) return;
+    if (expectedToken != null && bucket.glideToken !== expectedToken) return;
+    if (bucket.glideTimer && typeof clearTimeout === "function") {
+      clearTimeout(bucket.glideTimer);
+    }
+    bucket.glideTimer = 0;
+    bucket.gliding = false;
+    if (bucket.resetTimer && typeof clearTimeout === "function") {
+      clearTimeout(bucket.resetTimer);
+      bucket.resetTimer = 0;
+    }
+    const live = composerFormFor(composerConversationKey(form)) || form;
+    const isArmedNow = composerHasClass(live, "has-text");
+    const liveTurnNow = composerHasLiveTurn(live);
+    bucket.resetting = Boolean(silentReset && !isArmedNow && !liveTurnNow);
+    composerApplyGlideClasses(form, bucket);
+    if (live && live !== form) composerApplyGlideClasses(live, bucket);
+    syncComposerSubmitState(form);
+    if (live && live !== form) syncComposerSubmitState(live);
+    if (bucket.resetting && typeof setTimeout === "function") {
+      bucket.resetTimer = setTimeout(() => {
+        composerClearLaunchReset(form);
+      }, COMPOSER_LAUNCH_RESET_MS);
+    }
+  }
+
+  function composerTriggerLaunchGlide(form) {
+    const bucket = composerAttachmentBucket(form);
+    if (!bucket) return;
+    if (bucket.glideTimer && typeof clearTimeout === "function") {
+      clearTimeout(bucket.glideTimer);
+      bucket.glideTimer = 0;
+    }
+    if (bucket.resetTimer && typeof clearTimeout === "function") {
+      clearTimeout(bucket.resetTimer);
+      bucket.resetTimer = 0;
+    }
+    if (bucket.typingPulseTimer && typeof clearTimeout === "function") {
+      clearTimeout(bucket.typingPulseTimer);
+      bucket.typingPulseTimer = 0;
+    }
+    bucket.glideToken = (bucket.glideToken || 0) + 1;
+    const token = bucket.glideToken;
+    bucket.gliding = true;
+    bucket.resetting = false;
+    bucket.typingPulsing = false;
+    composerApplyGlideClasses(form, bucket);
+    syncComposerSubmitState(form);
+    const live = composerFormFor(composerConversationKey(form));
+    if (live && live !== form) {
+      composerApplyGlideClasses(live, bucket);
+      syncComposerSubmitState(live);
+    }
+    if (typeof setTimeout === "function") {
+      bucket.glideTimer = setTimeout(() => {
+        composerClearLaunchGlide(form, token, true);
+      }, COMPOSER_LAUNCH_GLIDE_MS);
+    }
   }
 
   function composerHasLiveTurn(form) {
@@ -151,6 +304,7 @@
     } else {
       if (attach) attach.removeAttribute("disabled");
     }
+    if (bucket) composerApplyGlideClasses(form, bucket);
     syncComposerSubmitState(form);
   }
 
@@ -302,6 +456,7 @@
       bucket.items = merged.slice(0, max);
     }
     draft.items = [];
+    composerClearLaunchGlide(form, null, false);
     renderComposerAttachmentStrip(form);
     syncComposerSubmitState(form);
   }
@@ -368,12 +523,14 @@
       hasSendableDraft || Boolean(composerAttachmentBucket(form)?.items.length);
     const liveTurn = composerHasLiveTurn(form);
     const stopping = composerIsStopInFlight(form);
+    const bucket = composerAttachmentBucket(form);
+    const gliding = bucket?.gliding === true;
     const sendBusy =
       composerAttachmentsUploading(form) ||
       stopping ||
       (composerIsSendInFlight(form) && !liveTurn);
     if (stop) {
-      if (liveTurn) {
+      if (liveTurn && !gliding) {
         stop.removeAttribute("hidden");
         if (stopping) stop.setAttribute("disabled", "");
         else stop.removeAttribute("disabled");
@@ -382,17 +539,32 @@
         stop.setAttribute("disabled", "");
       }
     }
-    if (!submit || !field) return;
-    if (liveTurn && !hasAnyDraft) {
+    if (!submit || !field) {
+      composerToggleClass(form, "has-text", false);
+      return;
+    }
+    if (liveTurn && !hasAnyDraft && !gliding) {
       submit.setAttribute("hidden", "");
       submit.setAttribute("disabled", "");
+      composerToggleClass(form, "has-text", false);
+      composerToggleClass(submit, "is-armed", false);
+      if (bucket && bucket.typingPulsing) composerClearTypingPulse(form);
       return;
     }
     submit.removeAttribute("hidden");
-    if (sendBusy || !hasSendableDraft) {
+    const isArmed = !sendBusy && hasSendableDraft;
+    if (!isArmed) {
       submit.setAttribute("disabled", "");
     } else {
       submit.removeAttribute("disabled");
+    }
+    composerToggleClass(form, "has-text", isArmed);
+    composerToggleClass(submit, "is-armed", isArmed);
+    if (isArmed) {
+      if (bucket && bucket.gliding) composerClearLaunchGlide(form, null, false);
+      else if (bucket && bucket.resetting) composerClearLaunchReset(form);
+    } else if (bucket && bucket.typingPulsing) {
+      composerClearTypingPulse(form);
     }
   }
 
@@ -541,7 +713,11 @@
       event.preventDefault();
       composerTryAddFiles(form, files);
     });
-    field?.addEventListener("input", () => syncComposerSubmitState(form));
+    field?.addEventListener("input", () => {
+      syncComposerSubmitState(form);
+      composerTriggerTypingPulse(form);
+    });
+    field?.addEventListener("change", () => syncComposerSubmitState(form));
     wireComposerDrop(form);
     // A re-rendered composer picks up its conversation's staged images and send lock.
     syncComposerSendingLock(form);

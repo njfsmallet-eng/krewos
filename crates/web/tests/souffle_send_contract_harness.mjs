@@ -94,13 +94,29 @@ function createRuntime(js75, js80) {
     }
     get classList() {
       const el = this;
+      const tokens = () =>
+        new Set(el.className.split(/\s+/).filter((token) => token.length > 0));
       return {
         add(name) {
-          const parts = new Set(
-            el.className.split(/\s+/).filter((token) => token.length > 0),
-          );
+          const parts = tokens();
           parts.add(name);
           el.className = [...parts].join(" ");
+        },
+        remove(name) {
+          const parts = tokens();
+          parts.delete(name);
+          el.className = [...parts].join(" ");
+        },
+        toggle(name, force) {
+          const parts = tokens();
+          const on = force === undefined ? !parts.has(name) : Boolean(force);
+          if (on) parts.add(name);
+          else parts.delete(name);
+          el.className = [...parts].join(" ");
+          return on;
+        },
+        contains(name) {
+          return tokens().has(name);
         },
       };
     }
@@ -243,6 +259,12 @@ function createRuntime(js75, js80) {
     HTMLFormElement,
     HTMLTextAreaElement,
     console,
+    setTimeout: (fn, ms) => {
+      const handle = setTimeout(fn, ms);
+      handle.unref?.();
+      return handle;
+    },
+    clearTimeout: (handle) => clearTimeout(handle),
     postJson: async (url, body) => {
       calls.postJson.push({ url, body });
       if (postJsonQueue.length === 0) {

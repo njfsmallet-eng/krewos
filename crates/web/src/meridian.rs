@@ -95,13 +95,57 @@ pub const SEED_GLYPH: &str = concat!(
     "</svg>"
 );
 
-/// Comet (send): a bright head trailing a tapering tail, flying up and to the right.
-pub const COMET_GLYPH: &str = concat!(
-    "<svg class=\"meridian__glyph meridian__glyph--comet\" ",
-    "viewBox=\"-12 -12 24 24\" aria-hidden=\"true\" focusable=\"false\">",
-    "<path class=\"glyph__tail\" d=\"M3.1 -6.9L-10 10L6.9 -3.1Z\"></path>",
-    "<path class=\"glyph__tail glyph__tail--faint\" d=\"M1 -3.5L-6 3L-4.5 4.5L3.5 -1Z\"></path>",
-    "<circle class=\"glyph__core\" cx=\"5\" cy=\"-5\" r=\"2.7\"></circle>",
+/// Project Staircase (send): a 3-sided concave catenary solar sail tethered by 3 gossamer
+/// nanofibers to a radial-glow micro-probe, oriented 45° up-right inside a static `<g>` frame
+/// framed by an elliptical Orbital Chamber launch ring, with dual cross-fade canopy layers,
+/// an isolated equilibrium breathe layer, and 3 laminar slip-stream trails.
+pub const STAIRCASE_GLYPH: &str = concat!(
+    "<svg class=\"meridian__glyph meridian__glyph--staircase staircase-icon\" ",
+    "xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 28 28\" width=\"40\" height=\"40\" ",
+    "fill=\"none\" aria-hidden=\"true\" focusable=\"false\">",
+    "<defs>",
+    "<linearGradient id=\"krewos-staircase-sail\" x1=\"0\" y1=\"-10\" x2=\"0\" y2=\"-24\" gradientUnits=\"userSpaceOnUse\">",
+    "<stop class=\"staircase-sail-stop staircase-sail-stop--base\" offset=\"0%\" stop-color=\"currentColor\" stop-opacity=\"0.24\"/>",
+    "<stop class=\"staircase-sail-stop staircase-sail-stop--mid\" offset=\"58%\" stop-color=\"currentColor\" stop-opacity=\"0.76\"/>",
+    "<stop class=\"staircase-sail-stop staircase-sail-stop--tip\" offset=\"100%\" stop-color=\"#E0F2FE\" stop-opacity=\"0.98\"/>",
+    "</linearGradient>",
+    "<radialGradient id=\"krewos-staircase-probe-glow\" cx=\"0\" cy=\"0\" r=\"4.8\" gradientUnits=\"userSpaceOnUse\">",
+    "<stop class=\"staircase-probe-stop staircase-probe-stop--inner\" offset=\"0%\" stop-color=\"#F8FAFC\" stop-opacity=\"0.95\"/>",
+    "<stop class=\"staircase-probe-stop staircase-probe-stop--mid\" offset=\"38%\" stop-color=\"currentColor\" stop-opacity=\"0.62\"/>",
+    "<stop class=\"staircase-probe-stop staircase-probe-stop--outer\" offset=\"100%\" stop-color=\"currentColor\" stop-opacity=\"0\"/>",
+    "</radialGradient>",
+    "<linearGradient id=\"krewos-staircase-trail\" x1=\"0\" y1=\"2\" x2=\"0\" y2=\"-26\" gradientUnits=\"userSpaceOnUse\">",
+    "<stop offset=\"0%\" stop-color=\"currentColor\" stop-opacity=\"0\"/>",
+    "<stop offset=\"55%\" stop-color=\"currentColor\" stop-opacity=\"0.68\"/>",
+    "<stop class=\"staircase-sail-stop staircase-sail-stop--tip\" offset=\"100%\" stop-color=\"#E0F2FE\" stop-opacity=\"0.95\"/>",
+    "</linearGradient>",
+    "</defs>",
+    "<g class=\"staircase-chamber-orbit\">",
+    "<ellipse class=\"staircase-chamber-ring\" cx=\"14\" cy=\"14\" rx=\"12.6\" ry=\"6.4\" transform=\"rotate(-38 14 14)\" vector-effect=\"non-scaling-stroke\"/>",
+    "</g>",
+    "<g transform=\"translate(5.4 22.6) rotate(45)\">",
+    "<g class=\"staircase-slip-trails\">",
+    "<line class=\"staircase-trail staircase-trail--wing\" x1=\"-9.0\" y1=\"-13.2\" x2=\"-9.0\" y2=\"-26.2\" vector-effect=\"non-scaling-stroke\"/>",
+    "<line class=\"staircase-trail staircase-trail--core\" x1=\"0\" y1=\"0.8\" x2=\"0\" y2=\"-27.0\" vector-effect=\"non-scaling-stroke\"/>",
+    "<line class=\"staircase-trail staircase-trail--wing\" x1=\"9.0\" y1=\"-13.2\" x2=\"9.0\" y2=\"-26.2\" vector-effect=\"non-scaling-stroke\"/>",
+    "</g>",
+    "<g class=\"staircase-glide\">",
+    "<g class=\"staircase-breathe\">",
+    "<g class=\"staircase-rig\">",
+    "<line class=\"staircase-fiber\" x1=\"0\" y1=\"0\" x2=\"-9.2\" y2=\"-13.2\" vector-effect=\"non-scaling-stroke\"/>",
+    "<line class=\"staircase-fiber\" x1=\"0\" y1=\"0\" x2=\"9.2\" y2=\"-13.2\" vector-effect=\"non-scaling-stroke\"/>",
+    "<line class=\"staircase-fiber staircase-fiber--center\" x1=\"0\" y1=\"0\" x2=\"0\" y2=\"-14.7\" vector-effect=\"non-scaling-stroke\"/>",
+    "<path class=\"staircase-canopy staircase-canopy--dormant\" d=\"M -9.2 -13.2 Q -2.2 -17.8 0 -24.4 Q 2.2 -17.8 9.2 -13.2 Q 0 -16.2 -9.2 -13.2 Z\" vector-effect=\"non-scaling-stroke\"/>",
+    "<path class=\"staircase-canopy staircase-canopy--lit\" d=\"M -9.2 -13.2 Q -2.2 -17.8 0 -24.4 Q 2.2 -17.8 9.2 -13.2 Q 0 -16.2 -9.2 -13.2 Z\" vector-effect=\"non-scaling-stroke\"/>",
+    "<path class=\"staircase-crease\" d=\"M 0 -14.7 L 0 -23.9 M -4.6 -14.33 Q -1.6 -18.6 0 -23.9 M 4.6 -14.33 Q 1.6 -18.6 0 -23.9\" vector-effect=\"non-scaling-stroke\"/>",
+    "<path class=\"staircase-rim\" d=\"M -9.2 -13.2 Q -2.2 -17.8 0 -24.4 Q 2.2 -17.8 9.2 -13.2\" vector-effect=\"non-scaling-stroke\"/>",
+    "<path class=\"staircase-trailing-rim\" d=\"M -9.2 -13.2 Q 0 -16.2 9.2 -13.2\" vector-effect=\"non-scaling-stroke\"/>",
+    "</g>",
+    "<circle class=\"staircase-probe-halo\" cx=\"0\" cy=\"0\" r=\"4.8\"/>",
+    "<circle class=\"staircase-probe\" cx=\"0\" cy=\"0\" r=\"1.3\"/>",
+    "</g>",
+    "</g>",
+    "</g>",
     "</svg>"
 );
 

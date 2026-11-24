@@ -123,18 +123,189 @@ fn the_souffle_renders_discovered_skills_for_slash_completion() {
 }
 
 #[test]
-fn the_send_button_is_a_comet_glyph_with_a_spoken_name() {
+fn the_send_button_is_project_staircase_with_a_spoken_name() {
     let html = cosmos_html(&circle_with_transcript());
     let button = region(&html, "data-composer-submit", "</button>");
     assert!(button.contains("type=\"submit\""), "{button}");
     assert!(
-        button.contains("class=\"meridian__glyph meridian__glyph--comet\""),
+        button.contains("class=\"meridian__glyph meridian__glyph--staircase staircase-icon\""),
         "{button}"
     );
+    assert!(button.contains("viewBox=\"0 0 28 28\""), "{button}");
+    assert!(button.contains("id=\"krewos-staircase-sail\""), "{button}");
+    assert!(
+        button.contains("id=\"krewos-staircase-probe-glow\""),
+        "probe halo must use a soft radialGradient rather than a flat solid disc: {button}"
+    );
+    assert!(
+        button.contains("id=\"krewos-staircase-trail\""),
+        "axial glide must expose laminar slip-stream trail gradient: {button}"
+    );
+    assert!(
+        button.contains("transform=\"translate(5.4 22.6) rotate(45)\""),
+        "static 45-degree probe frame must stay an SVG attribute: {button}"
+    );
+    assert!(
+        button.contains("class=\"staircase-chamber-orbit\"")
+            && button.contains("class=\"staircase-chamber-ring\""),
+        "Orbital Chamber send button must include the elliptical orbital launch ring: {button}"
+    );
+    assert!(
+        button.contains("class=\"staircase-slip-trails\""),
+        "laminar slip trails must live inside the static 45-degree frame: {button}"
+    );
+    assert_eq!(
+        button.matches("class=\"staircase-trail ").count(),
+        3,
+        "three parallel laminar slip-stream trails must accompany axial glide: {button}"
+    );
+    assert!(button.contains("class=\"staircase-glide\""), "{button}");
+    assert!(
+        button.contains("class=\"staircase-breathe\""),
+        "dedicated breathe layer isolates equilibrium float from glide and rig unfurl: {button}"
+    );
+    assert!(button.contains("class=\"staircase-rig\""), "{button}");
+    assert_eq!(
+        button.matches("class=\"staircase-fiber").count(),
+        3,
+        "three nanofiber shrouds must tether the sail to the probe: {button}"
+    );
+    assert!(button.contains("staircase-fiber--center"), "{button}");
+    assert!(
+        button.contains("class=\"staircase-canopy staircase-canopy--dormant\"")
+            && button.contains("class=\"staircase-canopy staircase-canopy--lit\""),
+        "dual canopy layers enable smooth dormant-to-photonic opacity cross-fade: {button}"
+    );
+    assert!(
+        button.contains("Q 0 -16.2 -9.2 -13.2 Z"),
+        "trailing edge must arch concavely inward (no convex umbrella dome): {button}"
+    );
+    assert!(button.contains("class=\"staircase-crease\""), "{button}");
+    assert!(button.contains("class=\"staircase-rim\""), "{button}");
+    assert!(
+        button.contains("class=\"staircase-trailing-rim\""),
+        "{button}"
+    );
+    assert!(
+        button.contains("class=\"staircase-probe-halo\""),
+        "{button}"
+    );
+    assert!(button.contains("class=\"staircase-probe\""), "{button}");
+    assert_eq!(
+        button
+            .matches("vector-effect=\"non-scaling-stroke\"")
+            .count(),
+        12,
+        "orbital ring, all 3 trails, 3 fibers, 2 canopy layers, crease, leading rim, and trailing rim must keep non-scaling-stroke: {button}"
+    );
     assert!(button.contains("aria-hidden=\"true\""), "{button}");
+    assert!(button.contains("focusable=\"false\""), "{button}");
     assert!(
         button.ends_with("<span class=\"sr-only\">Send</span>"),
         "the accessible name stays Send: {button}"
+    );
+}
+
+#[test]
+fn the_souffle_exposes_agent_accent_in_dm_and_cyan_fallback_in_circles() {
+    let circle_html = cosmos_html(&circle_with_transcript());
+    let circle_souffle = region(&circle_html, "data-souffle", "</form>");
+    let circle_open = &circle_souffle[..circle_souffle.find('>').expect("form open tag")];
+    assert!(
+        !circle_open.contains("--agent-accent"),
+        "circles omit --agent-accent so --staircase-accent falls back to #38bdf8: {circle_open}"
+    );
+
+    let dm_bootstrap = ShellBootstrap {
+        view: CosmosView::Intimate("rook".into()),
+        agents: vec![agent("rook", "Rook")],
+        ..Default::default()
+    };
+    let expected_hue = dm_bootstrap.agents[0].persona.hue().get();
+    let dm_html = cosmos_html(&dm_bootstrap);
+    let dm_souffle = region(&dm_html, "data-souffle", "</form>");
+    let dm_open = &dm_souffle[..dm_souffle.find('>').expect("dm form open tag")];
+    assert!(
+        dm_open.contains(&format!("--sigil-hue:{expected_hue}"))
+            && dm_open.contains(&format!("--agent-accent:hsl({expected_hue} ")),
+        "1:1 composer exposes the active agent's hue as --agent-accent: {dm_open}"
+    );
+}
+
+#[test]
+fn the_souffle_renders_orbital_chamber_and_staircase_css_contract() {
+    let html = cosmos_html(&circle_with_transcript());
+    let souffle = region(&html, "data-souffle", "</form>");
+    assert!(
+        souffle.contains("rows=\"1\""),
+        "composer starts as a sleek compact 1-line rail that auto-grows on multiline: {souffle}"
+    );
+    assert!(
+        souffle.contains("class=\"souffle__chamber\"")
+            && souffle.contains("class=\"souffle__chamber-sheen\"")
+            && souffle.contains("class=\"souffle__chamber-edge\""),
+        "composer must render the Orbital Chamber diagonal sheen and curved edge: {souffle}"
+    );
+    assert!(
+        !souffle.contains("souffle__photon-wave") && !souffle.contains("souffle__wave-primary"),
+        "sinusoidal bottom wave must be removed in favor of the Orbital Chamber rail: {souffle}"
+    );
+    assert!(
+        souffle.contains("class=\"glyph__frame\"")
+            && souffle.contains("class=\"glyph__horizon\"")
+            && souffle.contains("class=\"glyph__ray\""),
+        "attach button must render the celestial frame glyph: {souffle}"
+    );
+    let row_css = css_rule(".souffle__row {");
+    assert!(
+        row_css.contains("align-items: center;"),
+        "composer row vertically centers left and right buttons: {row_css}"
+    );
+    assert!(
+        APP_CSS.contains(".souffle__attachments:not([hidden])"),
+        "hidden attachments strip must not reserve vertical space above the composer row"
+    );
+    let souffle_css = css_rule("\n.souffle {");
+    assert!(
+        souffle_css.contains("--staircase-accent: var(--agent-accent, #38bdf8);"),
+        "composer defines --staircase-accent with #38bdf8 fallback: {souffle_css}"
+    );
+    let slot_css = css_rule(".souffle__send .meridian__glyph-slot {");
+    assert!(
+        slot_css.contains("width: 2.65rem;") && slot_css.contains("height: 2.65rem;"),
+        "Project Staircase button must render at hero scale (~78% of bar height): {slot_css}"
+    );
+    let rig_css = css_rule(".staircase-rig {");
+    assert!(
+        rig_css.contains("transform-box: view-box;")
+            && rig_css.contains("transform-origin: 0 0;")
+            && rig_css.contains("scaleX(0.24) scaleY(0.84)"),
+        "dormant sail folds into a sleek aerodynamic dart around probe origin: {rig_css}"
+    );
+    assert!(
+        APP_CSS.contains(".souffle__send.is-armed .staircase-rig")
+            && APP_CSS.contains("scaleX(1) scaleY(1)")
+            && APP_CSS.contains("url(#krewos-staircase-sail)")
+            && APP_CSS.contains("url(#krewos-staircase-probe-glow)")
+            && APP_CSS.contains(".staircase-chamber-orbit")
+            && APP_CSS.contains(".souffle__chamber-sheen")
+            && APP_CSS.contains(".souffle__chamber-edge")
+            && APP_CSS.contains("@keyframes mc-staircase-breathe")
+            && APP_CSS.contains("@keyframes mc-staircase-trails")
+            && APP_CSS.contains("translateY(-21px) scale(0.84)")
+            && APP_CSS.contains(".is-typing-pulse")
+            && APP_CSS.contains(".souffle.has-text")
+            && APP_CSS.contains(".souffle.is-launching")
+            && APP_CSS.contains("--souffle-chamber-clearance: 54px")
+            && APP_CSS.contains(".souffle[data-composer-turn-active]"),
+        "APP_CSS must wire Orbital Chamber sheen/edge, hero-scale Staircase ring & 4 phases, and dual-button clearance"
+    );
+    assert!(
+        !APP_CSS.contains("mc-comet-away")
+            && !APP_CSS.contains("meridian__glyph--comet")
+            && !APP_CSS.contains("mc-photon-drift")
+            && !APP_CSS.contains("souffle__photon-wave"),
+        "legacy comet loop and sinusoidal wave CSS must be removed"
     );
 }
 

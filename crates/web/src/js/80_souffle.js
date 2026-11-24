@@ -600,6 +600,7 @@
     if (attachmentIds.length) body.attachment_ids = attachmentIds;
     const pending = previewOwnWords(streamRegion(), message, attachmentIds);
     const draft = composerTakeDraft(form);
+    if (typeof composerTriggerLaunchGlide === "function") composerTriggerLaunchGlide(form);
     composerSetSendInFlight(form, true);
     let reply;
     try {

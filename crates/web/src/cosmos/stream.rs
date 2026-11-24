@@ -19,7 +19,7 @@ use crate::composer::{
 };
 use crate::markdown::render_markdown;
 use crate::meridian::{
-    COMET_GLYPH, COPY_GLYPH, DESCENT_GLYPH, FRAME_GLYPH, STOP_GLYPH, WHISPER_GLYPH, inscription,
+    COPY_GLYPH, DESCENT_GLYPH, FRAME_GLYPH, STAIRCASE_GLYPH, STOP_GLYPH, WHISPER_GLYPH, inscription,
 };
 use crate::sigil::sigil_style_vars;
 
@@ -488,19 +488,27 @@ fn speaker_style(bootstrap: &ShellBootstrap, agent_id: &str) -> String {
 
 /// `form.souffle`: the composer, a real form posting to [`UI_TURNS_PATH`].
 pub fn souffle(bootstrap: &ShellBootstrap) -> Option<impl IntoView + use<>> {
-    let (agent_id, thread_id, kind, label) = match &bootstrap.view {
+    let (agent_id, thread_id, kind, label, souffle_style) = match &bootstrap.view {
         CosmosView::Field => return None,
-        CosmosView::Intimate(agent_id) => (
-            agent_id.clone(),
-            String::new(),
-            "agent",
-            format!("Message to {}", bootstrap.display_name(agent_id)),
-        ),
+        CosmosView::Intimate(agent_id) => {
+            let accent_style = bootstrap.agent(agent_id).map(|agent| {
+                let hue = agent.persona.hue().get();
+                format!("--sigil-hue:{hue};--agent-accent:hsl({hue} 90% 62%);")
+            });
+            (
+                agent_id.clone(),
+                String::new(),
+                "agent",
+                format!("Message to {}", bootstrap.display_name(agent_id)),
+                accent_style,
+            )
+        }
         CosmosView::Circle(thread_id) => (
             String::new(),
             thread_id.clone(),
             "group",
             "Message to the circle".to_string(),
+            None,
         ),
     };
     let rejected_href = bootstrap.view.rejected_href(UiNotice::TurnRejected);
@@ -534,6 +542,7 @@ pub fn souffle(bootstrap: &ShellBootstrap) -> Option<impl IntoView + use<>> {
             data-composer-command-prefix=SKILL_COMMAND_PREFIX
             data-composer-skills-path=GET_SKILLS_API_PATH
             class="souffle"
+            style=souffle_style
         >
             {(!agent_id.is_empty())
                 .then(|| view! { <input type="hidden" name="agent_id" value=agent_id.clone()/> })}
@@ -633,7 +642,7 @@ pub fn souffle(bootstrap: &ShellBootstrap) -> Option<impl IntoView + use<>> {
             <textarea
                 id="souffle-message"
                 name="message"
-                rows="2"
+                rows="1"
                 required
                 placeholder="Breathe a message…"
                 data-composer-message
@@ -656,9 +665,13 @@ pub fn souffle(bootstrap: &ShellBootstrap) -> Option<impl IntoView + use<>> {
                 class="souffle__send"
                 hidden=turn_active
             >
-                <span class="meridian__glyph-slot" inner_html=COMET_GLYPH></span>
+                <span class="meridian__glyph-slot" inner_html=STAIRCASE_GLYPH></span>
                 <span class="sr-only">"Send"</span>
             </button>
+            </div>
+            <div class="souffle__chamber" aria-hidden="true">
+                <span class="souffle__chamber-sheen"></span>
+                <span class="souffle__chamber-edge"></span>
             </div>
             <p
                 class="sr-only"

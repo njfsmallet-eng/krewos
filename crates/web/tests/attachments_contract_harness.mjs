@@ -228,13 +228,29 @@ function createRuntime(js78 = JS78, js80 = JS80, js70 = JS70, options = {}) {
     }
     get classList() {
       const el = this;
+      const tokens = () =>
+        new Set(el.className.split(/\s+/).filter((t) => t.length > 0));
       return {
         add(name) {
-          const parts = new Set(
-            el.className.split(/\s+/).filter((t) => t.length > 0),
-          );
+          const parts = tokens();
           parts.add(name);
           el.className = [...parts].join(" ");
+        },
+        remove(name) {
+          const parts = tokens();
+          parts.delete(name);
+          el.className = [...parts].join(" ");
+        },
+        toggle(name, force) {
+          const parts = tokens();
+          const on = force === undefined ? !parts.has(name) : Boolean(force);
+          if (on) parts.add(name);
+          else parts.delete(name);
+          el.className = [...parts].join(" ");
+          return on;
+        },
+        contains(name) {
+          return tokens().has(name);
         },
       };
     }
@@ -594,9 +610,34 @@ function createRuntime(js78 = JS78, js80 = JS80, js70 = JS70, options = {}) {
     return { ok: raw.ok, status: raw.status, json };
   }
 
+  const useFakeTimers = options.fakeTimers === true;
+  let fakeNow = 0;
+  let fakeTimerId = 0;
+  /** @type {Array<{ id: number, at: number, fn: Function }>} */
+  const fakeTimers = [];
+  const sandboxSetTimeout = useFakeTimers
+    ? (fn, ms = 0) => {
+        const id = ++fakeTimerId;
+        fakeTimers.push({ id, at: fakeNow + Math.max(0, Number(ms) || 0), fn });
+        return id;
+      }
+    : (fn, ms) => {
+        const handle = setTimeout(fn, ms);
+        handle.unref?.();
+        return handle;
+      };
+  const sandboxClearTimeout = useFakeTimers
+    ? (id) => {
+        const idx = fakeTimers.findIndex((t) => t.id === id);
+        if (idx >= 0) fakeTimers.splice(idx, 1);
+      }
+    : (handle) => clearTimeout(handle);
+
   const sandbox = {
     __streamState: streamState,
     requestAnimationFrame: () => 0,
+    setTimeout: sandboxSetTimeout,
+    clearTimeout: sandboxClearTimeout,
     document,
     HTMLElement,
     HTMLFormElement,
@@ -814,6 +855,19 @@ function createRuntime(js78 = JS78, js80 = JS80, js70 = JS70, options = {}) {
     strip,
     skills,
     stream,
+    advanceTimers(ms) {
+      if (!useFakeTimers) throw new Error("advanceTimers requires fakeTimers: true");
+      const target = fakeNow + Math.max(0, Number(ms) || 0);
+      while (true) {
+        fakeTimers.sort((a, b) => a.at - b.at || a.id - b.id);
+        const next = fakeTimers[0];
+        if (!next || next.at > target) break;
+        fakeTimers.shift();
+        fakeNow = next.at;
+        next.fn();
+      }
+      fakeNow = target;
+    },
     setServerMessageIds(ids) {
       streamState.serverMessageIds = [...ids];
     },
@@ -2333,6 +2387,7 @@ async function runSuite(js78, js80 = JS80) {
   await assertMorphedComposerNeedsTheObserver(js78);
   await assertComposerStopAndLivePreemptContracts(js78, js80);
   await assertCometLaunchAnimationLifecycleContracts(js78, js80);
+  await assertStaircaseArmedAndLaunchGlideContracts(js78, js80);
 
   // 6 allowed, 7th refused (pending uploads count toward cap)
   {
@@ -2549,7 +2604,7 @@ async function assertComposerStopAndLivePreemptContracts(js78, js80 = JS80) {
 
   // 2. 1:1 preemption: sending a new message while a 1:1 turn is active stops first then sends
   {
-    const r = createRuntime(js78, js80);
+    const r = createRuntime(js78, js80, JS70, { fakeTimers: true });
     r.form.setAttribute("data-composer-thread-kind", "agent");
     r.form.removeAttribute("data-composer-thread-id");
     r.form.setAttribute("data-composer-agent-id", "nova");
@@ -2566,10 +2621,15 @@ async function assertComposerStopAndLivePreemptContracts(js78, js80 = JS80) {
     const firstTurn = r.api.breathe(r.form);
     await waitForComposerSending(r);
 
-    // Server stream reports agent is now live in 1:1
+    // Server stream reports agent is now live in 1:1; after the 380ms axial glide finishes, Stop replaces Send.
     r.form.setAttribute("data-composer-turn-active", "");
     r.api.syncComposerSendingLock(r.form);
-    assert(!r.stopHidden() && r.submitHidden(), "1:1 live empty: stop shown, send hidden");
+    assert(
+      r.stopHidden() && !r.submitHidden() && r.submit.classList.contains("is-launching"),
+      "1:1 live during 380ms axial glide: Send finishes gliding before Stop swaps in",
+    );
+    r.advanceTimers(380);
+    assert(!r.stopHidden() && r.submitHidden(), "1:1 live empty after glide: stop shown, send hidden");
 
     // User types a follow-up to preempt the 1:1 turn
     r.textarea.value = "actually do this instead";
@@ -2603,11 +2663,10 @@ async function assertComposerStopAndLivePreemptContracts(js78, js80 = JS80) {
 }
 
 async function assertCometLaunchAnimationLifecycleContracts(js78, js80 = JS80) {
-  // 1. Normal 1:1 DM: comet animates ONLY during initial launch, clears once agent takes over,
-  // stays still while user drafts a follow-up, and NEVER re-animates when agent finishes while
-  // POST /api/turns is still returning.
+  // 1. Normal 1:1 DM: launch sets aria-busy only until agent takes over, stays still while
+  // user drafts a follow-up, and never re-animates after agent finishes.
   {
-    const r = createRuntime(js78, js80);
+    const r = createRuntime(js78, js80, JS70, { fakeTimers: true });
     r.form.setAttribute("data-composer-thread-kind", "agent");
     r.form.removeAttribute("data-composer-thread-id");
     r.form.setAttribute("data-composer-agent-id", "nova");
@@ -2631,13 +2690,16 @@ async function assertCometLaunchAnimationLifecycleContracts(js78, js80 = JS80) {
     );
 
     // Agent starts working: /ui/stream reports [data-live-agent="nova"].
+    // aria-busy clears immediately; Send stays visible until the 380ms axial glide finishes,
+    // then hands off cleanly to Stop.
     r.setLiveAgentIds(["nova"]);
     await r.api.refreshStream();
-    assert(!r.stopHidden() && r.submitHidden(), "live agent shows Stop and hides Comet");
     assert(
       r.form.getAttribute("aria-busy") === null,
-      "once agent takes over (Stop shown), aria-busy launch animation must clear immediately",
+      "once agent takes over, aria-busy launch state must clear immediately",
     );
+    r.advanceTimers(380);
+    assert(!r.stopHidden() && r.submitHidden(), "after axial glide finishes, live agent shows Stop and hides Send");
 
     // User drafts a follow-up while agent is still working -> Comet appears next to Stop, NOT animating.
     r.textarea.value = "also add CSS";
@@ -2772,6 +2834,185 @@ async function assertCometLaunchAnimationLifecycleContracts(js78, js80 = JS80) {
 
     resolveSecondTurn();
     await Promise.all([firstTurn, secondTurn]);
+  }
+}
+
+async function assertStaircaseArmedAndLaunchGlideContracts(js78, js80 = JS80) {
+  // 1. Dormant vs Armed (.has-text on form, .is-armed on submit) across text, bare '/',
+  //    image uploads, and live-turn follow-up drafts.
+  {
+    const r = createRuntime(js78, js80, JS70, { fakeTimers: true });
+    assert(!r.form.classList.contains("has-text"), "idle empty form must not carry .has-text");
+    assert(!r.submit.classList.contains("is-armed"), "idle empty submit must not carry .is-armed");
+
+    // Whitespace and bare '/' remain dormant
+    r.textarea.value = "   ";
+    r.textarea.dispatchEvent({ type: "input" });
+    assert(!r.form.classList.contains("has-text"), "whitespace-only must stay dormant");
+    assert(!r.submit.classList.contains("is-armed"), "whitespace-only submit must stay dormant");
+
+    r.textarea.value = "/";
+    r.textarea.dispatchEvent({ type: "input" });
+    assert(!r.form.classList.contains("has-text"), "bare '/' must stay dormant");
+    assert(!r.submit.classList.contains("is-armed"), "bare '/' submit must stay dormant");
+
+    // Non-blank text arms both composer and Staircase send button
+    r.textarea.value = "Audit cluster permissions";
+    r.textarea.dispatchEvent({ type: "input" });
+    assert(r.form.classList.contains("has-text"), "draft text must add .has-text on form");
+    assert(r.submit.classList.contains("is-armed"), "draft text must add .is-armed on submit");
+    assert(!r.submitDisabled(), "armed submit must be enabled");
+
+    // Clearing text returns to dormant
+    r.textarea.value = "";
+    r.textarea.dispatchEvent({ type: "input" });
+    assert(!r.form.classList.contains("has-text"), "clearing text removes .has-text");
+    assert(!r.submit.classList.contains("is-armed"), "clearing text removes .is-armed");
+
+    // Image-only upload: dormant while uploading, armed once uploaded
+    let resolveUpload;
+    r.setAttachmentQueue([
+      () =>
+        new Promise((resolve) => {
+          resolveUpload = () =>
+            resolve({ ok: true, status: 201, json: { id: "att-armed", bytes: 2048 } });
+        }),
+    ]);
+    r.api.composerTryAddFiles(r.form, [r.makePngFile()]);
+    assert(
+      !r.form.classList.contains("has-text") && !r.submit.classList.contains("is-armed"),
+      "uploading image must not arm until upload finishes",
+    );
+    resolveUpload();
+    for (let i = 0; i < 6; i += 1) await Promise.resolve();
+    assert(
+      r.form.classList.contains("has-text") && r.submit.classList.contains("is-armed"),
+      "uploaded image with empty text arms composer and send button",
+    );
+
+    // Live turn empty vs follow-up draft side-by-side with Stop
+    const r2 = createRuntime(js78, js80, JS70, { fakeTimers: true });
+    r2.form.setAttribute("data-composer-turn-active", "");
+    r2.api.syncComposerSendingLock(r2.form);
+    assert(
+      !r2.form.classList.contains("has-text") && !r2.submit.classList.contains("is-armed"),
+      "live turn with empty draft stays dormant",
+    );
+    r2.textarea.value = "Follow-up while streaming";
+    r2.textarea.dispatchEvent({ type: "input" });
+    assert(
+      r2.form.classList.contains("has-text") && r2.submit.classList.contains("is-armed"),
+      "live turn with typed follow-up arms composer and send button",
+    );
+  }
+
+  // 2. Launch glide (.is-launching for 200ms) is non-blocking, clears .has-text/.is-armed,
+  //    resets silently after 200ms, and clears immediately on refusal restoring the draft.
+  {
+    const r = createRuntime(js78, js80, JS70, { fakeTimers: true });
+    r.api.wireSouffle();
+    let resolvePost;
+    r.textarea.value = "Audit cluster permissions";
+    r.textarea.dispatchEvent({ type: "input" });
+    r.setPostJsonQueue([
+      () =>
+        new Promise((resolve) => {
+          resolvePost = () =>
+            resolve({ ok: true, status: 200, json: { user_message_id: "u-glide" } });
+        }),
+    ]);
+
+    const sendPromise = r.api.breathe(r.form);
+    // Network POST starts immediately (not blocked by the 200ms glide)
+    for (let i = 0; i < 4; i += 1) await Promise.resolve();
+    assert(r.calls.postJson.length === 1, "launch glide must not block POST /api/turns");
+    assert(r.form.classList.contains("is-launching"), "submit must add .is-launching on form");
+    assert(
+      r.submit.classList.contains("is-launching"),
+      "submit must add .is-launching on send button",
+    );
+    assert(
+      !r.form.classList.contains("has-text") && !r.submit.classList.contains("is-armed"),
+      "emptied draft during launch clears .has-text and .is-armed",
+    );
+
+    // Still gliding at 300ms, cleared at 380ms
+    r.advanceTimers(300);
+    assert(
+      r.form.classList.contains("is-launching") && r.submit.classList.contains("is-launching"),
+      ".is-launching remains active throughout the 380ms axial glide",
+    );
+    r.advanceTimers(80);
+    assert(
+      !r.form.classList.contains("is-launching") && !r.submit.classList.contains("is-launching"),
+      ".is-launching clears at 380ms",
+    );
+    // Silent reset class clears shortly after
+    r.advanceTimers(200);
+    assert(
+      !r.submit.classList.contains("is-resetting"),
+      ".is-resetting clears cleanly after dormant fade-in",
+    );
+
+    resolvePost();
+    await sendPromise;
+
+    // Keystroke pulse (.is-typing-pulse) fires on typing and settles cleanly
+    r.textarea.value = "Audit";
+    r.textarea.dispatchEvent({ type: "input" });
+    assert(
+      r.form.classList.contains("is-typing-pulse") &&
+        r.submit.classList.contains("is-typing-pulse"),
+      "typing an armed draft pulses photonic tension on form and submit",
+    );
+    r.advanceTimers(220);
+    assert(
+      !r.form.classList.contains("is-typing-pulse") &&
+        !r.submit.classList.contains("is-typing-pulse"),
+      "typing pulse settles back to living Tensioned equilibrium",
+    );
+
+    // Live turn arriving mid-glide (t=30ms) lets Send complete its 380ms glide before Stop swaps in
+    let resolveLiveTurn;
+    r.setPostJsonQueue([
+      () =>
+        new Promise((resolve) => {
+          resolveLiveTurn = () =>
+            resolve({ ok: true, status: 200, json: { user_message_id: "u-handoff" } });
+        }),
+    ]);
+    const liveSend = r.api.breathe(r.form);
+    for (let i = 0; i < 4; i += 1) await Promise.resolve();
+    r.advanceTimers(30);
+    r.form.setAttribute("data-composer-turn-active", "");
+    r.api.syncComposerSendingLock(r.form);
+    assert(
+      !r.submitHidden() && r.submit.classList.contains("is-launching") && r.stopHidden(),
+      "live turn arriving at 30ms must not hide Send before the 380ms axial glide completes",
+    );
+    r.advanceTimers(350);
+    assert(
+      r.submitHidden() && !r.submit.classList.contains("is-launching") && !r.stopHidden(),
+      "once the 380ms axial glide finishes, Send hides and Stop takes over",
+    );
+    r.form.removeAttribute("data-composer-turn-active");
+    r.api.syncComposerSendingLock(r.form);
+    resolveLiveTurn();
+    await liveSend;
+
+    // Immediate refusal during launch clears .is-launching and re-arms restored draft
+    r.textarea.value = "Will be refused";
+    r.textarea.dispatchEvent({ type: "input" });
+    r.setPostJsonQueue([{ ok: false, status: 409, json: { error: "turn_in_progress" } }]);
+    await r.api.breathe(r.form);
+    assert(
+      !r.form.classList.contains("is-launching") && !r.submit.classList.contains("is-launching"),
+      "refusal restoring draft must cancel .is-launching",
+    );
+    assert(
+      r.form.classList.contains("has-text") && r.submit.classList.contains("is-armed"),
+      "restored draft after refusal must immediately re-arm .has-text and .is-armed",
+    );
   }
 }
 

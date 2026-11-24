@@ -77,13 +77,13 @@
   margin-right: 0;
   flex-shrink: 0;
   margin-top: 0.35rem;
-  padding: 0.55rem 0.85rem 0.55rem 1.1rem;
-  border-radius: var(--radius);
-  background: rgb(7 8 12 / 0.88);
+  padding: 0.35rem 0.55rem 0.35rem 0.65rem;
+  border-radius: 15px;
+  background: rgb(8 10 16 / 0.9);
   box-shadow:
-    0 0 0 1px rgb(255 255 255 / 0.08),
+    0 0 0 1px rgb(255 255 255 / 0.09),
     inset 0 1px 0 0 rgb(255 255 255 / 0.04),
-    0 12px 32px -8px rgb(0 0 0 / 0.75);
+    0 10px 28px -10px rgb(0 0 0 / 0.78);
   backdrop-filter: blur(14px);
   transition: box-shadow 220ms var(--ease-out), background 220ms var(--ease-out);
   animation: mc-conv-lane-in 560ms var(--ease-out) 160ms backwards;
@@ -91,11 +91,29 @@
 
 .cosmos[data-view="intimate"] .souffle:focus-within,
 .cosmos[data-view="circle"] .souffle:focus-within {
-  background: rgb(10 12 17 / 0.94);
+  background: rgb(11 14 22 / 0.94);
   box-shadow:
-    0 0 0 1px rgb(255 255 255 / 0.2),
+    0 0 0 1px rgb(255 255 255 / 0.18),
+    inset 0 1px 0 0 rgb(255 255 255 / 0.06),
+    0 14px 36px -10px rgb(0 0 0 / 0.84);
+}
+
+.cosmos[data-view="intimate"] .souffle.has-text,
+.cosmos[data-view="circle"] .souffle.has-text {
+  box-shadow:
+    0 0 0 1px rgb(255 255 255 / 0.14),
+    inset 0 1px 0 0 rgb(255 255 255 / 0.05),
+    0 5px 18px -5px color-mix(in srgb, var(--staircase-accent) 34%, transparent),
+    0 12px 32px -10px rgb(0 0 0 / 0.82);
+}
+
+.cosmos[data-view="intimate"] .souffle.has-text:focus-within,
+.cosmos[data-view="circle"] .souffle.has-text:focus-within {
+  box-shadow:
+    0 0 0 1px rgb(255 255 255 / 0.19),
     inset 0 1px 0 0 rgb(255 255 255 / 0.07),
-    0 16px 40px -8px rgb(0 0 0 / 0.85);
+    0 5px 18px -5px color-mix(in srgb, var(--staircase-accent) 34%, transparent),
+    0 14px 36px -10px rgb(0 0 0 / 0.85);
 }
 
 .cosmos[data-view="intimate"] .genesis,
