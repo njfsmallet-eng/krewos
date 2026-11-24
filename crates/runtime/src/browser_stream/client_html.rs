@@ -13,7 +13,7 @@ pub const BROWSER_STREAM_INDEX_HTML: &str = r##"<!DOCTYPE html>
       padding: 0;
       width: 100%;
       height: 100%;
-      background: #06070a;
+      background: #111114;
       color: #e8ebf7;
       font-family: system-ui, -apple-system, sans-serif;
       overflow: hidden;
@@ -25,13 +25,13 @@ pub const BROWSER_STREAM_INDEX_HTML: &str = r##"<!DOCTYPE html>
       width: 100vw;
       height: 100vh;
       overflow: hidden;
-      background: #06070a;
+      background: #111114;
     }
     #screen {
       display: block;
       width: 100%;
       height: 100%;
-      background: #06070a;
+      background: #111114;
       outline: none;
       touch-action: none;
     }

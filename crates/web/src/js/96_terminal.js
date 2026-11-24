@@ -95,6 +95,7 @@
       this.rows = Math.max(8, rows || 30);
       this.scrollback = [];
       this.maxScrollback = 1500;
+      this.scrollbackTrimmed = 0;
       this.grid = [];
       this.altGrid = [];
       for (let r = 0; r < this.rows; r += 1) {
@@ -161,6 +162,7 @@
       this.scrollBottom = rows - 1;
       this.cursorX = Math.min(this.cursorX, cols - 1);
       this.cursorY = Math.min(this.cursorY, rows - 1);
+      this.scrollOffset = Math.max(0, Math.min(this.maxScrollOffset(), this.scrollOffset));
       return true;
     }
 
@@ -188,6 +190,10 @@
           this.scrollback.push(removed);
           if (this.scrollback.length > this.maxScrollback) {
             this.scrollback.shift();
+            this.scrollbackTrimmed += 1;
+          }
+          if (this.scrollOffset > 0) {
+            this.scrollOffset = Math.min(this.scrollback.length, this.scrollOffset + 1);
           }
         }
         grid.splice(bottom, 0, makeRow(this.cols));
@@ -303,7 +309,9 @@
           grid[r] = makeRow(this.cols);
         }
         if (mode === 3 && !this.useAlt) {
+          this.scrollbackTrimmed += this.scrollback.length;
           this.scrollback = [];
+          this.scrollOffset = 0;
         }
         return;
       }
@@ -365,10 +373,12 @@
               }
               this.cursorX = 0;
               this.cursorY = 0;
+              this.scrollOffset = 0;
             } else if (!setMode && this.useAlt) {
               this.useAlt = false;
               this.cursorX = Math.min(this.cols - 1, this.altSavedX);
               this.cursorY = Math.min(this.rows - 1, this.altSavedY);
+              this.scrollOffset = Math.max(0, Math.min(this.maxScrollOffset(), this.scrollOffset));
             }
           }
         }
@@ -572,7 +582,7 @@
           this.parseState = "ground";
         }
       }
-      this.scrollOffset = 0;
+      this.scrollOffset = Math.max(0, Math.min(this.maxScrollOffset(), this.scrollOffset));
     }
 
     feedBase64(b64) {
@@ -598,12 +608,39 @@
       return this.scrollback.concat(grid);
     }
 
-    visibleRows() {
+    maxScrollOffset() {
+      return Math.max(0, this.allLines().length - this.rows);
+    }
+
+    lineBase() {
+      return this.useAlt ? 0 : this.scrollbackTrimmed;
+    }
+
+    visibleStartIndex() {
       const lines = this.allLines();
       const total = lines.length;
       const maxOffset = Math.max(0, total - this.rows);
       const offset = Math.max(0, Math.min(maxOffset, this.scrollOffset));
-      const start = Math.max(0, total - this.rows - offset);
+      return Math.max(0, total - this.rows - offset);
+    }
+
+    bufferLineForVisibleRow(visRow) {
+      const clamped = Math.max(0, Math.min(this.rows - 1, visRow));
+      return this.lineBase() + this.visibleStartIndex() + clamped;
+    }
+
+    scrollBy(deltaLines) {
+      if (this.useAlt || !deltaLines) return 0;
+      const maxOffset = this.maxScrollOffset();
+      const prev = Math.max(0, Math.min(maxOffset, this.scrollOffset));
+      const next = Math.max(0, Math.min(maxOffset, prev + deltaLines));
+      this.scrollOffset = next;
+      return next - prev;
+    }
+
+    visibleRows() {
+      const lines = this.allLines();
+      const start = this.visibleStartIndex();
       return lines.slice(start, start + this.rows);
     }
 
@@ -626,12 +663,21 @@
   const EXEC_OUTPUT_PIN_SLACK_PX = 24;
   const terminalExecScrollState = new Map();
   const observedExecOutputs = new WeakSet();
+  const TERMINAL_DRAG_SCROLL_TICK_MS = 16;
+  const TERMINAL_DRAG_SCROLL_BASE_LPS = 8;
+  const TERMINAL_DRAG_SCROLL_GAIN_LPS_PER_PX = 1.0;
+  const TERMINAL_DRAG_SCROLL_MAX_LPS = 75;
   let terminalRenderFrame = 0;
   let terminalRefreshSeq = 0;
   let terminalSelection = null;
   let terminalDragging = false;
   let terminalDragOrigin = null;
   let terminalDragStartPx = null;
+  let terminalDragLastPx = null;
+  let terminalDragScrollTimer = 0;
+  let terminalDragScrollDir = 0;
+  let terminalDragScrollLastTs = 0;
+  let terminalDragScrollCarry = 0;
   let terminalObservedViewport = null;
   let terminalResizeObserver = null;
 
@@ -856,43 +902,65 @@
     return -1;
   }
 
-  function cellSelectionContains(rowIdx, colIdx, row) {
-    if (!terminalSelection) return false;
-    const lastContentCol = rowLastContentCol(row);
-    if (lastContentCol < 0 || colIdx > lastContentCol) return false;
+  function selectionMatchesScreen(selection, target, screen) {
+    if (!selection || !target || !screen) return false;
+    return (
+      selection.agentId === target.agentId &&
+      selection.tabId === target.tabId &&
+      selection.useAlt === Boolean(screen.useAlt)
+    );
+  }
+
+  function normalizedTerminalSelection() {
+    if (!terminalSelection) return null;
     const a = terminalSelection.start;
     const b = terminalSelection.end;
-    if (a.row === b.row && a.col === b.col && !terminalSelection.singleCell) return false;
-    const first = a.row < b.row || (a.row === b.row && a.col <= b.col) ? a : b;
+    if (!a || !b) return null;
+    if (a.line === b.line && a.col === b.col && !terminalSelection.singleCell) return null;
+    const first = a.line < b.line || (a.line === b.line && a.col <= b.col) ? a : b;
     const last = first === a ? b : a;
-    if (rowIdx < first.row || rowIdx > last.row) return false;
-    if (first.row === last.row) return colIdx >= first.col && colIdx <= last.col;
-    if (rowIdx === first.row) return colIdx >= first.col;
-    if (rowIdx === last.row) return colIdx <= last.col;
+    return { first, last };
+  }
+
+  function cellSelectionContains(absLine, colIdx, row, precomputedLastCol) {
+    const range = normalizedTerminalSelection();
+    if (!range) return false;
+    const lastContentCol =
+      typeof precomputedLastCol === "number" ? precomputedLastCol : rowLastContentCol(row);
+    if (lastContentCol < 0 || colIdx > lastContentCol) return false;
+    const { first, last } = range;
+    if (absLine < first.line || absLine > last.line) return false;
+    if (first.line === last.line) return colIdx >= first.col && colIdx <= last.col;
+    if (absLine === first.line) return colIdx >= first.col;
+    if (absLine === last.line) return colIdx <= last.col;
     return true;
   }
 
   function selectedTerminalText(screen) {
     if (!terminalSelection || !screen) return "";
-    const a = terminalSelection.start;
-    const b = terminalSelection.end;
-    const first = a.row < b.row || (a.row === b.row && a.col <= b.col) ? a : b;
-    const last = first === a ? b : a;
-    if (first.row === last.row && first.col === last.col && !terminalSelection.singleCell) {
-      return "";
-    }
-    const rows = screen.visibleRows();
+    const target = currentTerminalTarget();
+    if (target && !selectionMatchesScreen(terminalSelection, target, screen)) return "";
+    if (terminalSelection.useAlt !== Boolean(screen.useAlt)) return "";
+    const range = normalizedTerminalSelection();
+    if (!range) return "";
+    const { first, last } = range;
+    const all = screen.allLines();
+    const base = screen.lineBase();
+    const startIdx = Math.max(0, first.line - base);
+    const endIdx = Math.min(all.length - 1, last.line - base);
+    if (startIdx > endIdx) return "";
     const lines = [];
-    for (let r = Math.max(0, first.row); r <= Math.min(rows.length - 1, last.row); r += 1) {
-      const row = rows[r];
+    for (let idx = startIdx; idx <= endIdx; idx += 1) {
+      const row = all[idx];
       if (!row) continue;
+      const absLine = base + idx;
       const lastCol = rowLastContentCol(row);
       if (lastCol < 0) {
-        if (first.row !== last.row) lines.push("");
+        if (first.line !== last.line) lines.push("");
         continue;
       }
-      const cStart = r === first.row ? Math.max(0, first.col) : 0;
-      const cEnd = r === last.row ? Math.min(lastCol, last.col) : lastCol;
+      const cStart = absLine === first.line ? Math.max(0, first.col) : 0;
+      const cEnd = absLine === last.line ? Math.min(lastCol, last.col) : lastCol;
       if (cStart > cEnd) continue;
       let s = "";
       for (let c = cStart; c <= cEnd; c += 1) s += row[c].ch;
@@ -910,16 +978,16 @@
       !color ||
       color === ANSI_PALETTE[0] ||
       color === "#000000" ||
-      color === "#030406" ||
+      color === "#09090b" ||
       color === "#040509" ||
-      color === "#06070a"
+      color === "#111114"
     );
   }
 
   function resolveTerminalCellColors(cell) {
     const defaultFg = "#dce2f2";
-    const defaultBg = "#06070a";
-    const darkHighlightBg = "#14161d";
+    const defaultBg = "#111114";
+    const darkHighlightBg = "#26262b";
     const darkHighlightFg = "#f5f7ff";
     let fg = cell.fg || defaultFg;
     let bg = cell.bg || null;
@@ -964,10 +1032,15 @@
     ctx.clearRect(0, 0, width, height);
 
     const rows = screen.visibleRows();
+    const visStart = screen.visibleStartIndex();
+    const lineBase = screen.lineBase();
+    const selectionActive = selectionMatchesScreen(terminalSelection, target, screen);
 
     ctx.textBaseline = "top";
     for (let r = 0; r < rows.length; r += 1) {
       const row = rows[r];
+      const absLine = lineBase + visStart + r;
+      const lastContentCol = selectionActive ? rowLastContentCol(row) : -1;
       const y = metrics.padY + r * metrics.cellH;
 
       for (let c = 0; c < row.length; c += 1) {
@@ -981,7 +1054,7 @@
           ctx.fillStyle = bg;
           ctx.fillRect(cellX0, y, cellWInt, metrics.cellH);
         }
-        if (cellSelectionContains(r, c, row)) {
+        if (selectionActive && cellSelectionContains(absLine, c, row, lastContentCol)) {
           ctx.fillStyle = `hsla(${hue}, 82%, 62%, 0.28)`;
           ctx.fillRect(cellX0, y, cellWInt, metrics.cellH);
         }
@@ -1214,7 +1287,10 @@
           head.text = head.text.slice(endIdx);
         }
         const screen = getOrSeedScreen(head.agentId, head.tabId);
-        screen.scrollOffset = 0;
+        if (screen.scrollOffset !== 0) {
+          screen.scrollOffset = 0;
+          scheduleTerminalRender();
+        }
         const dataB64 = encodeUtf8Base64(chunk);
         if (!dataB64) continue;
         const reply = await postJson(head.inputPath, { data_b64: dataB64 });
@@ -1294,6 +1370,7 @@
     if (!dialog || !consoleEl) return false;
     const uiPath = dialog.getAttribute("data-terminal-ui-path") || "/ui/terminal";
     const prevAgent = consoleEl.getAttribute("data-terminal-agent") || "";
+    const prevTab = consoleEl.getAttribute("data-terminal-active-tab") || "";
     const agent =
       opts.agent !== undefined
         ? opts.agent
@@ -1304,7 +1381,14 @@
     const tab =
       opts.tab !== undefined
         ? opts.tab
-        : consoleEl.getAttribute("data-terminal-active-tab") || "";
+        : prevTab;
+    if (
+      (opts.agent !== undefined && prevAgent && opts.agent !== prevAgent) ||
+      (opts.tab !== undefined && prevTab && opts.tab !== prevTab)
+    ) {
+      stopTerminalDrag();
+      terminalSelection = null;
+    }
     const notice = opts.notice || "";
 
     if (agent) {
@@ -1398,6 +1482,20 @@
 
   function handleTerminalTabExited(agentId, tabId) {
     if (!agentId || !tabId) return;
+    if (
+      terminalDragOrigin &&
+      terminalDragOrigin.agentId === agentId &&
+      terminalDragOrigin.tabId === tabId
+    ) {
+      stopTerminalDrag();
+    }
+    if (
+      terminalSelection &&
+      terminalSelection.agentId === agentId &&
+      terminalSelection.tabId === tabId
+    ) {
+      terminalSelection = null;
+    }
     terminalScreens.delete(screenKey(agentId, tabId));
     const dialog = terminalDialog();
     const consoleEl = terminalConsole();
@@ -1543,6 +1641,7 @@
 
   function closeTerminalModal(moveFocus = true) {
     clearTerminalEmptyResync();
+    stopTerminalDrag();
     const dialog = terminalDialog();
     if (!dialog || !dialog.open) return;
     if (typeof dialog.close === "function") dialog.close();
@@ -1606,24 +1705,239 @@
     return null;
   }
 
-  function canvasCellCoords(event) {
+  function terminalNowMs() {
+    if (typeof performance !== "undefined" && typeof performance.now === "function") {
+      return performance.now();
+    }
+    return Date.now();
+  }
+
+  function stopTerminalDragAutoScroll() {
+    if (terminalDragScrollTimer && typeof clearInterval === "function") {
+      clearInterval(terminalDragScrollTimer);
+    }
+    terminalDragScrollTimer = 0;
+    terminalDragScrollDir = 0;
+    terminalDragScrollLastTs = 0;
+    terminalDragScrollCarry = 0;
+  }
+
+  function stopTerminalDrag() {
+    stopTerminalDragAutoScroll();
+    terminalDragging = false;
+    terminalDragOrigin = null;
+    terminalDragStartPx = null;
+    terminalDragLastPx = null;
+  }
+
+  function canvasGeometry() {
     const canvas = terminalCanvas();
     const target = currentTerminalTarget();
     if (!canvas || !target) return null;
     const ctx = canvas.getContext("2d");
     if (!ctx) return null;
     const rect = canvas.getBoundingClientRect();
+    if (!rect) return null;
     const metrics = cellMetrics(ctx);
     const screen = getOrSeedScreen(target.agentId, target.tabId);
-    const col = Math.max(
-      0,
-      Math.min(screen.cols - 1, Math.floor((event.clientX - rect.left - metrics.padX) / metrics.cellW)),
+    const left = typeof rect.left === "number" ? rect.left : 0;
+    const top = typeof rect.top === "number" ? rect.top : 0;
+    const height =
+      typeof rect.height === "number"
+        ? rect.height
+        : typeof rect.bottom === "number"
+          ? rect.bottom - top
+          : 0;
+    const bottom = typeof rect.bottom === "number" ? rect.bottom : top + height;
+    const contentTop = top + metrics.padY;
+    const maxContentBottom = bottom - Math.min(metrics.padY, Math.floor(Math.max(0, height) / 4));
+    const contentBottom = Math.max(
+      contentTop + metrics.cellH,
+      Math.min(maxContentBottom, contentTop + screen.rows * metrics.cellH),
     );
-    const row = Math.max(
-      0,
-      Math.min(screen.rows - 1, Math.floor((event.clientY - rect.top - metrics.padY) / metrics.cellH)),
+    const visibleBottomRow = Math.min(
+      screen.rows - 1,
+      Math.max(0, Math.floor((contentBottom - contentTop - 1) / metrics.cellH)),
     );
-    return { row, col };
+    return {
+      canvas,
+      target,
+      screen,
+      rect,
+      metrics,
+      left,
+      top,
+      bottom,
+      contentTop,
+      contentBottom,
+      visibleBottomRow,
+    };
+  }
+
+  function canvasCellCoordsFromPoint(clientX, clientY, clampEdgeCols = false) {
+    const geom = canvasGeometry();
+    if (!geom) return null;
+    const { target, screen, metrics, left, contentTop, contentBottom, visibleBottomRow } = geom;
+    let row;
+    let col;
+    if (clampEdgeCols && clientY < contentTop) {
+      row = 0;
+      col = 0;
+    } else if (clampEdgeCols && clientY >= contentBottom) {
+      row = visibleBottomRow;
+      col = screen.cols - 1;
+    } else {
+      col = Math.max(
+        0,
+        Math.min(screen.cols - 1, Math.floor((clientX - left - metrics.padX) / metrics.cellW)),
+      );
+      row = Math.max(
+        0,
+        Math.min(visibleBottomRow, Math.floor((clientY - contentTop) / metrics.cellH)),
+      );
+    }
+    return {
+      agentId: target.agentId,
+      tabId: target.tabId,
+      useAlt: Boolean(screen.useAlt),
+      row,
+      col,
+      line: screen.bufferLineForVisibleRow(row),
+    };
+  }
+
+  function canvasCellCoords(event) {
+    return canvasCellCoordsFromPoint(event.clientX, event.clientY, false);
+  }
+
+  function terminalDragScrollSpec(geom, clientY) {
+    if (!geom || typeof clientY !== "number" || geom.screen.useAlt) {
+      return { dir: 0, linesPerSec: 0 };
+    }
+    if (clientY < geom.contentTop) {
+      const overshoot = geom.contentTop - clientY;
+      const linesPerSec = Math.min(
+        TERMINAL_DRAG_SCROLL_MAX_LPS,
+        TERMINAL_DRAG_SCROLL_BASE_LPS + overshoot * TERMINAL_DRAG_SCROLL_GAIN_LPS_PER_PX,
+      );
+      return { dir: 1, linesPerSec };
+    }
+    if (clientY >= geom.contentBottom) {
+      const overshoot = clientY - geom.contentBottom + 1;
+      const linesPerSec = Math.min(
+        TERMINAL_DRAG_SCROLL_MAX_LPS,
+        TERMINAL_DRAG_SCROLL_BASE_LPS + overshoot * TERMINAL_DRAG_SCROLL_GAIN_LPS_PER_PX,
+      );
+      return { dir: -1, linesPerSec };
+    }
+    return { dir: 0, linesPerSec: 0 };
+  }
+
+  function canScrollTerminalInDir(screen, dir) {
+    if (!screen || screen.useAlt || !dir) return false;
+    if (dir > 0) return screen.scrollOffset < screen.maxScrollOffset();
+    return screen.scrollOffset > 0;
+  }
+
+  function updateTerminalDragSelection(clientX, clientY) {
+    if (!terminalDragging || !terminalDragOrigin) return false;
+    const coords = canvasCellCoordsFromPoint(clientX, clientY, true);
+    if (!coords) return false;
+    if (
+      coords.agentId !== terminalDragOrigin.agentId ||
+      coords.tabId !== terminalDragOrigin.tabId ||
+      coords.useAlt !== terminalDragOrigin.useAlt
+    ) {
+      stopTerminalDrag();
+      return false;
+    }
+    terminalSelection = {
+      agentId: terminalDragOrigin.agentId,
+      tabId: terminalDragOrigin.tabId,
+      useAlt: terminalDragOrigin.useAlt,
+      start: { line: terminalDragOrigin.line, col: terminalDragOrigin.col },
+      end: { line: coords.line, col: coords.col },
+    };
+    return true;
+  }
+
+  function stepTerminalDragAutoScroll() {
+    const dialog = terminalDialog();
+    if (
+      !terminalDragging ||
+      !terminalDragOrigin ||
+      !terminalDragLastPx ||
+      !dialog ||
+      !dialog.open
+    ) {
+      stopTerminalDrag();
+      return;
+    }
+    const geom = canvasGeometry();
+    if (
+      !geom ||
+      geom.target.agentId !== terminalDragOrigin.agentId ||
+      geom.target.tabId !== terminalDragOrigin.tabId ||
+      Boolean(geom.screen.useAlt) !== terminalDragOrigin.useAlt
+    ) {
+      stopTerminalDrag();
+      return;
+    }
+    const spec = terminalDragScrollSpec(geom, terminalDragLastPx.y);
+    if (!spec.dir || !canScrollTerminalInDir(geom.screen, spec.dir)) {
+      stopTerminalDragAutoScroll();
+      return;
+    }
+    const now = terminalNowMs();
+    const dt =
+      terminalDragScrollLastTs > 0
+        ? Math.min(100, Math.max(1, now - terminalDragScrollLastTs))
+        : TERMINAL_DRAG_SCROLL_TICK_MS;
+    terminalDragScrollLastTs = now;
+    if (spec.dir !== terminalDragScrollDir) {
+      terminalDragScrollDir = spec.dir;
+      terminalDragScrollCarry = 0;
+    }
+    terminalDragScrollCarry += (spec.linesPerSec * dt) / 1000;
+    const wholeLines = Math.floor(terminalDragScrollCarry);
+    if (wholeLines <= 0) return;
+    terminalDragScrollCarry -= wholeLines;
+    const moved = geom.screen.scrollBy(spec.dir * wholeLines);
+    if (moved !== 0) {
+      updateTerminalDragSelection(terminalDragLastPx.x, terminalDragLastPx.y);
+      scheduleTerminalRender();
+    }
+    if (!canScrollTerminalInDir(geom.screen, spec.dir)) {
+      stopTerminalDragAutoScroll();
+    }
+  }
+
+  function syncTerminalDragAutoScroll() {
+    if (!terminalDragging || !terminalDragOrigin || !terminalDragLastPx) {
+      stopTerminalDragAutoScroll();
+      return;
+    }
+    const geom = canvasGeometry();
+    if (!geom) {
+      stopTerminalDragAutoScroll();
+      return;
+    }
+    const spec = terminalDragScrollSpec(geom, terminalDragLastPx.y);
+    if (!spec.dir || !canScrollTerminalInDir(geom.screen, spec.dir)) {
+      stopTerminalDragAutoScroll();
+      return;
+    }
+    if (spec.dir !== terminalDragScrollDir) {
+      terminalDragScrollDir = spec.dir;
+      terminalDragScrollCarry = 0;
+    }
+    if (!terminalDragScrollTimer && typeof setInterval === "function") {
+      terminalDragScrollLastTs = terminalNowMs();
+      terminalDragScrollTimer = setInterval(
+        stepTerminalDragAutoScroll,
+        TERMINAL_DRAG_SCROLL_TICK_MS,
+      );
+    }
   }
 
   function ensureTerminalResizeObserver() {
@@ -1651,6 +1965,7 @@
       "close",
       (event) => {
         if (event.target instanceof Element && event.target.matches("[data-terminal-dialog]")) {
+          stopTerminalDrag();
           $("[data-circles-terminal]")?.removeAttribute("data-tool-open");
           focusComposerMessage();
         }
@@ -1824,33 +2139,41 @@
       if (!target || !target.closest("[data-terminal-viewport]")) return;
       event.preventDefault();
       clearTerminalDomSelection(terminalDialog());
+      stopTerminalDrag();
       const coords = canvasCellCoords(event);
       terminalSelection = null;
       terminalDragging = Boolean(coords);
       terminalDragOrigin = coords;
       terminalDragStartPx = { x: event.clientX, y: event.clientY };
+      terminalDragLastPx = { x: event.clientX, y: event.clientY };
       scheduleTerminalRender();
       focusTerminalSink();
     });
 
     window.addEventListener("mousemove", (event) => {
       if (!terminalDragging || !terminalDragOrigin || !terminalDragStartPx) return;
+      if (typeof event.buttons === "number" && (event.buttons & 1) === 0) {
+        stopTerminalDrag();
+        return;
+      }
+      terminalDragLastPx = { x: event.clientX, y: event.clientY };
       const dist = Math.hypot(
         event.clientX - terminalDragStartPx.x,
         event.clientY - terminalDragStartPx.y,
       );
       if (dist < 4 && !terminalSelection) return;
-      const coords = canvasCellCoords(event);
-      if (coords) {
-        terminalSelection = { start: terminalDragOrigin, end: coords };
+      if (updateTerminalDragSelection(event.clientX, event.clientY)) {
         scheduleTerminalRender();
+        syncTerminalDragAutoScroll();
       }
     });
 
     window.addEventListener("mouseup", () => {
-      terminalDragging = false;
-      terminalDragOrigin = null;
-      terminalDragStartPx = null;
+      stopTerminalDrag();
+    });
+
+    window.addEventListener("blur", () => {
+      stopTerminalDrag();
     });
 
     document.addEventListener(
@@ -1863,11 +2186,11 @@
         const screen = getOrSeedScreen(target.agentId, target.tabId);
         if (screen.useAlt) return;
         const deltaLines = event.deltaY < 0 ? 3 : -3;
-        const maxOffset = Math.max(0, screen.allLines().length - screen.rows);
-        screen.scrollOffset = Math.max(
-          0,
-          Math.min(maxOffset, screen.scrollOffset + deltaLines),
-        );
+        screen.scrollBy(deltaLines);
+        if (terminalDragging && terminalDragOrigin && terminalDragLastPx) {
+          updateTerminalDragSelection(terminalDragLastPx.x, terminalDragLastPx.y);
+          syncTerminalDragAutoScroll();
+        }
         scheduleTerminalRender();
       },
       { passive: true },
@@ -1892,8 +2215,11 @@
               while (startCol > 0 && isWordChar(row[startCol - 1]?.ch)) startCol -= 1;
               while (endCol < lastCol && isWordChar(row[endCol + 1]?.ch)) endCol += 1;
               terminalSelection = {
-                start: { row: coords.row, col: startCol },
-                end: { row: coords.row, col: endCol },
+                agentId: curr.agentId,
+                tabId: curr.tabId,
+                useAlt: Boolean(screen.useAlt),
+                start: { line: coords.line, col: startCol },
+                end: { line: coords.line, col: endCol },
                 singleCell: true,
               };
               scheduleTerminalRender();
@@ -2071,6 +2397,8 @@
 
     function resyncTerminalAfterEventsGap() {
       clearTerminalEmptyResync();
+      stopTerminalDrag();
+      terminalSelection = null;
       terminalScreens.clear();
       const dialog = terminalDialog();
       if (dialog && dialog.open) {

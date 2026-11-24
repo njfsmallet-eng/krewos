@@ -235,13 +235,13 @@ fn browser_transitions_keep_panel_opaque_preserve_live_iframe_and_bridge_clipboa
             && agent_pool.contains("color_scheme2: 2")
             && agent_pool.contains("is_grayscale: true")
             && agent_pool.contains("prefs.browser.custom_chrome_frame = false;")
-            && agent_pool.contains("ROOT_BG_PIXEL = 0x06070an")
+            && agent_pool.contains("ROOT_BG_PIXEL = 0x111114n")
             && agent_pool.contains("--load-extension=")
             && agent_pool.contains("obsidian-theme")
             && agent_pool.contains("dismissStartupThemeInfobar")
             && agent_pool.contains("mode: 0o2770")
             && agent_pool.contains("fs.chmodSync(downloadDir, 0o2770)"),
-        "krewosAgentPool.js must use --remote-debugging-pipe (no TCP CDP port), --disable-gpu-rasterization, multiarch X11 FFI, dynamic X11 window sizing, dark mode flags, obsidian Chromium theme extension (--load-extension) with startup theme-infobar dismissal, --bg-canvas root bg (0x06070a), disabled Chromium CSD window buttons (custom_chrome_frame = false), and 0o2770 group-shared downloadDir permissions"
+        "krewosAgentPool.js must use --remote-debugging-pipe (no TCP CDP port), --disable-gpu-rasterization, multiarch X11 FFI, dynamic X11 window sizing, dark mode flags, obsidian Chromium theme extension (--load-extension) with startup theme-infobar dismissal, --bg-canvas root bg (0x111114), disabled Chromium CSD window buttons (custom_chrome_frame = false), and 0o2770 group-shared downloadDir permissions"
     );
 
     let spawn_body = agent_pool
@@ -269,9 +269,9 @@ fn browser_transitions_keep_panel_opaque_preserve_live_iframe_and_bridge_clipboa
         .expect("deploy/browser/obsidian-theme/manifest.json must exist");
     assert!(
         theme_manifest.contains("\"manifest_version\": 3")
-            && theme_manifest.contains("\"frame\": [6, 7, 10]")
-            && theme_manifest.contains("\"toolbar\": [10, 11, 15]")
-            && theme_manifest.contains("\"omnibox_background\": [3, 4, 6]"),
+            && theme_manifest.contains("\"frame\": [17, 17, 20]")
+            && theme_manifest.contains("\"toolbar\": [26, 26, 30]")
+            && theme_manifest.contains("\"omnibox_background\": [9, 9, 11]"),
         "Chromium obsidian theme manifest must bind frame/toolbar/omnibox to KrewOS --bg-canvas/--bg-surface/--bg-recessed tokens: {theme_manifest}"
     );
 
@@ -303,7 +303,7 @@ fn browser_transitions_keep_panel_opaque_preserve_live_iframe_and_bridge_clipboa
             && viewer_html.contains("krewos:host-clipboard")
             && !viewer_html.contains("readText")
             && viewer_html.contains("krewos:toggle-panel")
-            && viewer_html.contains("#06070a"),
+            && viewer_html.contains("#111114"),
         "container_supervisor.rs must supervise rootless Xorg dummy + krewos --browser-stream, suppress Chromium/GTK window buttons, and serve the 100% lossless Obsidian viewer with CopyRect, clipboard sync, and Ctrl+J / Ctrl+` forwarding"
     );
 

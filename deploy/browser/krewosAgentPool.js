@@ -8,7 +8,7 @@ const PROFILES_ROOT = process.env.KREWOS_BROWSER_PROFILES_DIR || "/var/lib/krewo
 const RUN_DIR = path.join(path.dirname(PROFILES_ROOT), "run");
 const MAX_INSTANCES = Math.max(1, parseInt(process.env.KREWOS_BROWSER_MAX_INSTANCES || "4", 10) || 4);
 const DISPLAY_NAME = process.env.DISPLAY || ":99";
-const ROOT_BG_PIXEL = 0x06070an;
+const ROOT_BG_PIXEL = 0x111114n;
 const THEME_EXTENSION_DIR =
   process.env.KREWOS_BROWSER_THEME_DIR || path.join(__dirname, "obsidian-theme");
 

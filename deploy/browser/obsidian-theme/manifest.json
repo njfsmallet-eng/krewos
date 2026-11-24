@@ -5,25 +5,25 @@
   "description": "Neutral obsidian chrome theme matching KrewOS luminance tokens.",
   "theme": {
     "colors": {
-      "frame": [6, 7, 10],
-      "frame_inactive": [6, 7, 10],
-      "frame_incognito": [6, 7, 10],
-      "frame_incognito_inactive": [6, 7, 10],
-      "toolbar": [10, 11, 15],
-      "background_tab": [6, 7, 10],
-      "background_tab_inactive": [6, 7, 10],
-      "background_tab_incognito": [6, 7, 10],
-      "background_tab_incognito_inactive": [6, 7, 10],
+      "frame": [17, 17, 20],
+      "frame_inactive": [17, 17, 20],
+      "frame_incognito": [17, 17, 20],
+      "frame_incognito_inactive": [17, 17, 20],
+      "toolbar": [26, 26, 30],
+      "background_tab": [17, 17, 20],
+      "background_tab_inactive": [17, 17, 20],
+      "background_tab_incognito": [17, 17, 20],
+      "background_tab_incognito_inactive": [17, 17, 20],
       "tab_text": [232, 235, 247],
       "tab_background_text": [163, 169, 194],
       "tab_background_text_inactive": [122, 128, 152],
       "bookmark_text": [163, 169, 194],
       "toolbar_button_icon": [163, 169, 194],
-      "omnibox_background": [3, 4, 6],
+      "omnibox_background": [9, 9, 11],
       "omnibox_text": [232, 235, 247],
-      "ntp_background": [6, 7, 10],
+      "ntp_background": [17, 17, 20],
       "ntp_text": [232, 235, 247],
-      "ntp_header": [10, 11, 15]
+      "ntp_header": [26, 26, 30]
     }
   }
 }

@@ -1770,7 +1770,7 @@ assert.equal(pidFills.length, 3, "SGR-7 inverse cells must paint background rect
 for (const f of pidFills) {
   assert.notEqual(f.fillStyle, "#dce2f2", "SGR-7 inverse must NOT paint glaring white #dce2f2");
   assert.notEqual(f.fillStyle, "#f5f7ff", "SGR-7 inverse must NOT paint pure white #f5f7ff");
-  assert.equal(f.fillStyle, "#14161d", "SGR-7 inverse must paint --bg-active (#14161d) obsidian Dark UI highlight");
+  assert.equal(f.fillStyle, "#26262b", "SGR-7 inverse must paint --bg-active (#26262b) obsidian Dark UI highlight");
 }
 const pidChars = fillTextCalls.filter((c) => ["P", "I", "D"].includes(c.ch));
 assert.equal(pidChars.length, 3);
@@ -1782,7 +1782,7 @@ for (const t of pidChars) {
 const usrFills = fillRectCalls.filter((c) => c.x >= 12 + 4 * 7 && c.x < 12 + 7 * 7 && c.h === 19);
 assert.equal(usrFills.length, 3);
 for (const f of usrFills) {
-  assert.equal(f.fillStyle, "#14161d", "ANSI 47;30 white header bar must harmonize to --bg-active (#14161d) obsidian Dark UI");
+  assert.equal(f.fillStyle, "#26262b", "ANSI 47;30 white header bar must harmonize to --bg-active (#26262b) obsidian Dark UI");
 }
 
 // 3. Explicit chromatic ANSI colors (green bg and cyan inverse) must stay faithful.
@@ -2973,6 +2973,566 @@ assert.equal(sandbox.__test.getOrSeedScreen("casey", "main").tailText(5), "~ $")
     assert!(
         output.status.success(),
         "empty initial buffer recovery harness failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn terminal_drag_selection_autoscrolls_across_pages_and_copies_full_buffer_range() {
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = r##"
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import vm from "node:vm";
+
+const termSrc = fs.readFileSync(path.join(process.cwd(), "src/js/96_terminal.js"), "utf8");
+
+class MockElement {
+  constructor(tag, attrs = {}, children = []) {
+    this.tagName = tag.toUpperCase();
+    this.attrs = new Map(Object.entries(attrs));
+    this.childNodes = [];
+    for (const c of children) this.append(c);
+  }
+  append(...nodes) {
+    for (const n of nodes) {
+      if (n && typeof n === "object") {
+        n.parentNode = this;
+      }
+      this.childNodes.push(n);
+    }
+  }
+  contains(target) {
+    let cur = target;
+    while (cur) {
+      if (cur === this) return true;
+      cur = cur.parentNode || null;
+    }
+    return false;
+  }
+  closest(sel) {
+    let cur = this;
+    while (cur) {
+      if (cur.matches && cur.matches(sel)) return cur;
+      cur = cur.parentNode || null;
+    }
+    return null;
+  }
+  getAttribute(name) {
+    return this.attrs.has(name) ? String(this.attrs.get(name)) : null;
+  }
+  setAttribute(name, val) {
+    this.attrs.set(name, String(val));
+  }
+  removeAttribute(name) {
+    this.attrs.delete(name);
+  }
+  hasAttribute(name) {
+    return this.attrs.has(name);
+  }
+  matches(sel) {
+    const attrs = sel.match(/\[[^\]]+\]/g);
+    if (!attrs || attrs.join("") !== sel) return false;
+    for (const part of attrs) {
+      const inner = part.slice(1, -1);
+      const eq = inner.indexOf("=");
+      if (eq < 0) {
+        if (!this.hasAttribute(inner)) return false;
+      } else {
+        const key = inner.slice(0, eq);
+        const val = inner.slice(eq + 1).replace(/^"|"$/g, "");
+        if (this.getAttribute(key) !== val) return false;
+      }
+    }
+    return true;
+  }
+  query(sel) {
+    const parts = sel.split(",").map((s) => s.trim());
+    const walk = (node) => {
+      if (!node || typeof node !== "object") return null;
+      for (const p of parts) {
+        if (node.matches && node.matches(p)) return node;
+      }
+      for (const c of node.childNodes || []) {
+        const hit = walk(c);
+        if (hit) return hit;
+      }
+      return null;
+    };
+    return walk(this);
+  }
+}
+
+class MockTextArea extends MockElement {
+  constructor(attrs) {
+    super("textarea", attrs);
+    this.value = "";
+  }
+  focus() {
+    sandbox.document.activeElement = this;
+  }
+}
+
+const fillRectCalls = [];
+const mockCtx = {
+  font: "",
+  fillStyle: "",
+  strokeStyle: "",
+  lineWidth: 1,
+  globalAlpha: 1,
+  textBaseline: "top",
+  save() {},
+  restore() {},
+  scale() {},
+  clearRect() {},
+  measureText() {
+    return { width: 7 };
+  },
+  fillRect(x, y, w, h) {
+    fillRectCalls.push({ fillStyle: this.fillStyle, x, y, w, h });
+  },
+  fillText() {},
+  strokeRect() {},
+};
+
+// Canvas rect: top=50, left=20, width=724 (100 cols * 7 + 24), height=210 (10 rows * 19 + 20)
+// padX=12, padY=10 -> contentTop=60, contentBottom=250, rect.bottom=260.
+const canvasRect = { left: 20, top: 50, width: 724, height: 210, right: 744, bottom: 260 };
+const canvas = new MockElement("canvas", { "data-terminal-canvas": "" });
+canvas.width = 724;
+canvas.height = 210;
+canvas.getContext = () => mockCtx;
+canvas.getBoundingClientRect = () => canvasRect;
+
+const keySink = new MockTextArea({ "data-terminal-key-sink": "" });
+const viewport = new MockElement("div", { "data-terminal-viewport": "" }, [canvas, keySink]);
+viewport.getBoundingClientRect = () => canvasRect;
+
+const consoleEl = new MockElement(
+  "div",
+  {
+    "data-terminal-console": "",
+    "data-terminal-agent": "helios",
+    "data-terminal-hue": "200",
+    "data-terminal-active-tab": "main",
+    "data-terminal-active-input-path": "/api/agents/helios/terminal/tabs/main/input",
+  },
+  [viewport],
+);
+const dialog = new MockElement("dialog", { "data-terminal-dialog": "" }, [consoleEl]);
+dialog.open = true;
+dialog.close = () => {
+  dialog.open = false;
+};
+
+const docListeners = new Map();
+const winListeners = new Map();
+const intervals = new Map();
+let nextIntervalId = 1;
+let fakeNowMs = 1000;
+const copiedTexts = [];
+let sseHandler = null;
+
+function addMapListener(map, type, fn) {
+  if (!map.has(type)) map.set(type, []);
+  map.get(type).push(fn);
+}
+
+function emitDoc(type, event) {
+  for (const fn of docListeners.get(type) || []) {
+    fn(event);
+  }
+}
+
+async function emitDocAsync(type, event) {
+  for (const fn of docListeners.get(type) || []) {
+    await fn(event);
+  }
+}
+
+function emitWin(type, event) {
+  for (const fn of winListeners.get(type) || []) {
+    fn(event);
+  }
+}
+
+function activeIntervals() {
+  return Array.from(intervals.values());
+}
+
+function tickIntervals(stepMs, count = 1) {
+  for (let i = 0; i < count; i += 1) {
+    fakeNowMs += stepMs;
+    for (const entry of Array.from(intervals.values())) {
+      if (intervals.has(entry.id)) {
+        entry.fn();
+      }
+    }
+  }
+}
+
+const sandbox = {
+  Map,
+  Set,
+  WeakSet,
+  Array,
+  Object,
+  Math,
+  Number,
+  String,
+  Boolean,
+  Date,
+  URLSearchParams,
+  Buffer,
+  Uint8Array,
+  TextDecoder,
+  TextEncoder,
+  atob: (s) => Buffer.from(s, "base64").toString("binary"),
+  btoa: (s) => Buffer.from(s, "binary").toString("base64"),
+  Element: MockElement,
+  HTMLTextAreaElement: MockTextArea,
+  performance: { now: () => fakeNowMs },
+  console,
+  requestAnimationFrame: (fn) => {
+    fn();
+    return 1;
+  },
+  setTimeout: () => 1,
+  clearTimeout: () => {},
+  setInterval: (fn, delay) => {
+    const id = nextIntervalId++;
+    intervals.set(id, { id, fn, delay });
+    return id;
+  },
+  clearInterval: (id) => {
+    intervals.delete(id);
+  },
+  navigator: {
+    clipboard: {
+      writeText: async (text) => {
+        copiedTexts.push(text);
+      },
+    },
+  },
+  window: {
+    devicePixelRatio: 1,
+    addEventListener(type, fn) {
+      addMapListener(winListeners, type, fn);
+    },
+    getSelection() {
+      return { isCollapsed: true, toString: () => "" };
+    },
+  },
+  document: {
+    activeElement: keySink,
+    addEventListener(type, fn) {
+      addMapListener(docListeners, type, fn);
+    },
+    fonts: null,
+  },
+  $: (sel, root) => (root ? root.query(sel) : dialog.query(sel)),
+  $$: () => [],
+  cssEscape: (v) => String(v),
+  postJson: async () => ({ ok: true, json: {} }),
+  sendJson: async () => ({ ok: true, json: {} }),
+  onEvent(name, fn) {
+    if (name === "terminal.updated") sseHandler = fn;
+  },
+  syncOrbitPause() {},
+  focusComposerMessage() {},
+};
+
+vm.createContext(sandbox);
+vm.runInContext(
+  `(() => {\n${termSrc}\nwireTerminal();\nglobalThis.__test = { getOrSeedScreen, selectedTerminalText, drawTerminalCanvas, closeTerminalModal, sendPtyInput };\n})();`,
+  sandbox,
+);
+
+// Build a 10-row screen with 40 numbered lines (LINE-01 through LINE-40):
+// scrollback has 30 lines, grid has 10 lines -> total 40 lines, maxOffset = 30.
+const screen = sandbox.__test.getOrSeedScreen("helios", "main");
+screen.seeded = true;
+screen.resize(100, 10);
+const allExpected = [];
+for (let i = 1; i <= 40; i += 1) {
+  const label = `LINE-${String(i).padStart(2, "0")} payload-word-${i}`;
+  allExpected.push(label);
+  screen.feedText(i < 40 ? `${label}\r\n` : label);
+}
+assert.equal(screen.allLines().length, 40);
+assert.equal(screen.scrollOffset, 0);
+
+// Scroll up to the middle of the file: scrollOffset = 20 -> visible rows are LINE-11..LINE-20.
+screen.scrollOffset = 20;
+assert.equal(
+  screen.visibleRows()[0].slice(0, 7).map((c) => c.ch).join(""),
+  "LINE-11",
+);
+
+// 1. Drag DOWN past the bottom edge of the terminal from middle of page (visible row 4 = LINE-15, col 0)
+//    all the way to the end of the file (LINE-40), without moving the mouse further once below bottom edge.
+const row4Y = canvasRect.top + 10 + 4 * 19 + 5; // inside visible row 4 (LINE-15)
+const col0X = canvasRect.left + 12 + 2;          // col 0
+emitDoc("mousedown", {
+  button: 0,
+  target: canvas,
+  clientX: col0X,
+  clientY: row4Y,
+  preventDefault() {},
+});
+
+// Move mouse below contentBottom (250) into bottom padding / outside viewport (clientY = 272 -> overshoot ~23px).
+emitWin("mousemove", {
+  buttons: 1,
+  clientX: col0X + 14, // col 2 horizontally, yet below bottom edge must still cover full end of last line
+  clientY: 272,
+});
+assert.ok(
+  activeIntervals().length === 1,
+  "dragging below the bottom edge while scrolled up must start an auto-scroll interval",
+);
+
+// Hold mouse still below the bottom edge and let auto-scroll advance all the way to the bottom.
+const offsetBefore = screen.scrollOffset;
+tickIntervals(16, 10);
+assert.ok(
+  screen.scrollOffset < offsetBefore,
+  `auto-scroll must decrease scrollOffset while mouse stays below bottom edge (before=${offsetBefore}, after=${screen.scrollOffset})`,
+);
+
+// Keep holding until bottom (scrollOffset === 0); interval must auto-stop at boundary.
+tickIntervals(16, 100);
+assert.equal(screen.scrollOffset, 0, "auto-scroll down must reach scrollOffset === 0 (end of file)");
+assert.equal(
+  activeIntervals().length,
+  0,
+  "auto-scroll interval must stop automatically once bottom of scrollback is reached",
+);
+
+// Release mouse button.
+emitWin("mouseup", { button: 0 });
+assert.equal(activeIntervals().length, 0);
+
+// Selection must span the FULL multi-page buffer range from LINE-15 through LINE-40 (26 lines!),
+// not just the 10 currently visible rows, and must include the full final line regardless of mouse X.
+const copiedDown = sandbox.__test.selectedTerminalText(screen);
+const expectedDown = allExpected.slice(14, 40).join("\n");
+assert.equal(
+  copiedDown,
+  expectedDown,
+  "selectedTerminalText must copy all 26 lines across pages from LINE-15 through full LINE-40",
+);
+
+// Pressing Ctrl+C copies the full multi-page selection to clipboard.
+let copyPrevented = false;
+await emitDocAsync("keydown", {
+  key: "c",
+  ctrlKey: true,
+  altKey: false,
+  shiftKey: false,
+  metaKey: false,
+  defaultPrevented: false,
+  isComposing: false,
+  keyCode: 67,
+  preventDefault() {
+    copyPrevented = true;
+  },
+  getModifierState: () => false,
+});
+assert.equal(copyPrevented, true);
+assert.equal(copiedTexts.length, 1);
+assert.equal(copiedTexts[0], expectedDown);
+
+// 2. Drag UP past the top edge from the bottom (scrollOffset = 0, visible row 5 = LINE-36, col 6)
+//    all the way into older scrollback (top of buffer = LINE-01).
+const row5Y = canvasRect.top + 10 + 5 * 19 + 5; // LINE-36
+const col6X = canvasRect.left + 12 + 6 * 7 + 2; // col 6 ('6' of LINE-36)
+emitDoc("mousedown", {
+  button: 0,
+  target: canvas,
+  clientX: col6X,
+  clientY: row5Y,
+  preventDefault() {},
+});
+// Move slightly above contentTop (60) -> clientY = 55 (small overshoot)
+emitWin("mousemove", { buttons: 1, clientX: col6X, clientY: 55 });
+assert.equal(activeIntervals().length, 1, "dragging above top edge must start auto-scroll up");
+tickIntervals(16, 20);
+const gentleDelta = screen.scrollOffset;
+assert.ok(gentleDelta > 0, "small overshoot above top edge must scroll up into scrollback");
+
+// Pull further above top edge (clientY = 5 -> large overshoot) -> must scroll faster than gentle overshoot.
+const offsetBeforeFast = screen.scrollOffset;
+emitWin("mousemove", { buttons: 1, clientX: col6X, clientY: 5 });
+tickIntervals(16, 10);
+const fastDelta = screen.scrollOffset - offsetBeforeFast;
+assert.ok(
+  fastDelta > gentleDelta / 2,
+  `larger overshoot should scroll faster (fastDelta=${fastDelta}, gentleDelta=${gentleDelta})`,
+);
+
+// Move mouse back INSIDE the viewport (visible row 2) -> auto-scroll must stop immediately!
+const insideRow2Y = canvasRect.top + 10 + 2 * 19 + 5;
+emitWin("mousemove", { buttons: 1, clientX: col0X, clientY: insideRow2Y });
+assert.equal(
+  activeIntervals().length,
+  0,
+  "moving pointer back inside the terminal viewport must immediately stop auto-scroll",
+);
+const pausedOffset = screen.scrollOffset;
+tickIntervals(16, 15);
+assert.equal(screen.scrollOffset, pausedOffset, "viewport must stay stationary once pointer returns inside");
+
+// Drag back above top edge until we hit maxScrollOffset (30 -> LINE-01).
+emitWin("mousemove", { buttons: 1, clientX: col6X, clientY: 10 });
+tickIntervals(16, 100);
+assert.equal(screen.scrollOffset, 30, "auto-scroll up must reach top of scrollback (maxScrollOffset)");
+assert.equal(activeIntervals().length, 0, "auto-scroll up must stop automatically at top boundary");
+emitWin("mouseup", { button: 0 });
+
+const copiedUp = sandbox.__test.selectedTerminalText(screen);
+const expectedUpLines = allExpected.slice(0, 35).concat(["LINE-36"]);
+assert.equal(
+  copiedUp,
+  expectedUpLines.join("\n"),
+  "dragging up past top edge must select from col 0 of LINE-01 through drag origin (LINE-36 col 6)",
+);
+
+// 3. Visual highlight stays anchored to buffer lines when scrolling via mouse wheel after selection!
+// Currently scrolled to top (LINE-01..LINE-10, all selected). Scroll down to bottom (LINE-31..LINE-40):
+// Only LINE-31..LINE-36 (visible rows 0..5) should be highlighted, NOT rows 6..9 (LINE-37..LINE-40).
+screen.scrollOffset = 0;
+fillRectCalls.length = 0;
+sandbox.__test.drawTerminalCanvas();
+const selRects = fillRectCalls.filter((r) => String(r.fillStyle).startsWith("hsla("));
+assert.ok(selRects.length > 0, "selected cells on visible rows 0..5 must be highlighted");
+const maxHighlightedY = Math.max(...selRects.map((r) => r.y));
+const row5TopY = 10 + 5 * 19;
+assert.equal(
+  maxHighlightedY,
+  row5TopY,
+  "buffer-anchored selection must highlight only up to LINE-36 (visible row 5), never bleeding onto LINE-37..40",
+);
+
+// 4. Mouse wheel while holding drag extends selection live to the new buffer line.
+screen.scrollOffset = 20; // visible: LINE-11..LINE-20
+emitDoc("mousedown", {
+  button: 0,
+  target: canvas,
+  clientX: col0X,
+  clientY: canvasRect.top + 10 + 0 * 19 + 5, // LINE-11
+  preventDefault() {},
+});
+emitWin("mousemove", {
+  buttons: 1,
+  clientX: col6X,
+  clientY: canvasRect.top + 10 + 2 * 19 + 5, // LINE-13
+});
+emitDoc("wheel", { target: canvas, deltaY: 120 }); // scroll down 3 lines -> scrollOffset = 17, row 2 is now LINE-16
+emitWin("mouseup", { button: 0 });
+assert.equal(
+  sandbox.__test.selectedTerminalText(screen),
+  allExpected.slice(10, 15).concat(["LINE-16"]).join("\n"),
+  "wheel scrolling during an active drag must extend selection across scrolled lines",
+);
+
+// 5. Window blur and missing primary button (buttons === 0) and modal close cleanly cancel auto-scroll.
+screen.scrollOffset = 20;
+emitDoc("mousedown", { button: 0, target: canvas, clientX: col0X, clientY: row4Y, preventDefault() {} });
+emitWin("mousemove", { buttons: 1, clientX: col0X, clientY: 280 });
+assert.equal(activeIntervals().length, 1);
+emitWin("blur", {});
+assert.equal(activeIntervals().length, 0, "window blur must stop drag auto-scroll");
+
+emitDoc("mousedown", { button: 0, target: canvas, clientX: col0X, clientY: row4Y, preventDefault() {} });
+emitWin("mousemove", { buttons: 1, clientX: col0X, clientY: 280 });
+assert.equal(activeIntervals().length, 1);
+emitWin("mousemove", { buttons: 0, clientX: col0X, clientY: 280 });
+assert.equal(activeIntervals().length, 0, "mousemove with buttons === 0 must cancel stale drag");
+
+emitDoc("mousedown", { button: 0, target: canvas, clientX: col0X, clientY: row4Y, preventDefault() {} });
+emitWin("mousemove", { buttons: 1, clientX: col0X, clientY: 280 });
+assert.equal(activeIntervals().length, 1);
+sandbox.__test.closeTerminalModal(false);
+assert.equal(activeIntervals().length, 0, "closing terminal modal must stop drag auto-scroll");
+dialog.open = true;
+
+// 6. Incoming PTY output while scrolled up preserves scrolled viewport, and typing snaps back to bottom.
+screen.scrollOffset = 15; // visible starts at LINE-16
+const topBeforeOutput = screen.visibleRows()[0].slice(0, 7).map((c) => c.ch).join("");
+assert.equal(topBeforeOutput, "LINE-16");
+sseHandler({
+  agent_id: "helios",
+  status: "pty_output",
+  tab_id: "main",
+  seq: 100,
+  chunk_b64: Buffer.from("\r\nLINE-41 extra", "utf8").toString("base64"),
+});
+assert.equal(
+  screen.visibleRows()[0].slice(0, 7).map((c) => c.ch).join(""),
+  "LINE-16",
+  "incoming pty_output while scrolled up must keep the same lines anchored in view",
+);
+await sandbox.__test.sendPtyInput("a");
+assert.equal(screen.scrollOffset, 0, "typing keyboard input must snap scrollOffset back to 0");
+
+// 7. Double-click word selection stays anchored to its buffer line across wheel scroll.
+// Note: Case 6 appended LINE-41 (41 total lines), so scrollOffset = 21 shows LINE-11 at row 0.
+screen.scrollOffset = 21; // visible row 0 = LINE-11
+emitDoc("dblclick", {
+  target: canvas,
+  clientX: canvasRect.left + 12 + 10 * 7 + 2, // inside "payload-word-11" on LINE-11
+  clientY: canvasRect.top + 10 + 0 * 19 + 5,
+});
+assert.equal(sandbox.__test.selectedTerminalText(screen), "payload-word-11");
+screen.scrollOffset = 0; // scroll away to bottom
+assert.equal(
+  sandbox.__test.selectedTerminalText(screen),
+  "payload-word-11",
+  "double-click selection must remain anchored to LINE-11 even after scrolling away",
+);
+
+// 8. Selection remains anchored to exact text even when older scrollback lines are evicted (scrollbackTrimmed).
+const prevMax = screen.maxScrollback;
+screen.maxScrollback = 31; // currently scrollback has 31 lines (41 total - 10 grid)
+screen.feedText("\r\nLINE-42\r\nLINE-43"); // evicts LINE-01 and LINE-02 from scrollback
+assert.equal(screen.scrollbackTrimmed, 2);
+assert.equal(
+  sandbox.__test.selectedTerminalText(screen),
+  "payload-word-11",
+  "selection must remain anchored to LINE-11 after scrollback eviction shifts array indices",
+);
+screen.maxScrollback = prevMax;
+
+// 9. Alt screen (e.g. vim/less) never starts auto-scroll.
+screen.feedText("\x1b[?1049hALT-SCREEN-LINE-1\r\nALT-SCREEN-LINE-2");
+assert.equal(screen.useAlt, true);
+assert.equal(screen.scrollOffset, 0);
+emitDoc("mousedown", { button: 0, target: canvas, clientX: col0X, clientY: canvasRect.top + 15, preventDefault() {} });
+emitWin("mousemove", { buttons: 1, clientX: col0X, clientY: 280 });
+assert.equal(activeIntervals().length, 0, "alt screen has no scrollback and must not spin auto-scroll timer");
+emitWin("mouseup", { button: 0 });
+"##;
+
+    let output = match Command::new("node")
+        .arg("--input-type=module")
+        .arg("-e")
+        .arg(script)
+        .current_dir(&manifest)
+        .output()
+    {
+        Ok(out) => out,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+        Err(err) => panic!("failed to run node: {err}"),
+    };
+    assert!(
+        output.status.success(),
+        "terminal drag-selection auto-scroll harness failed:\nstdout:\n{}\nstderr:\n{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );

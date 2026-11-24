@@ -462,12 +462,12 @@ fn tool_panels_use_inset_obsidian_panel_while_observatory_rituals_follow_golden_
         "--mc-panel-height: 81.265dvh;",
         "--mc-panel-top: 15.6dvh;",
         "--bg-void: #000000;",
-        "--bg-recessed: #030406;",
-        "--bg-canvas: #06070a;",
-        "--bg-surface: #0a0b0f;",
-        "--bg-active: #14161d;",
-        "--border-subtle: rgb(255 255 255 / 0.06);",
-        "--border-panel: rgb(255 255 255 / 0.07);",
+        "--bg-recessed: #09090b;",
+        "--bg-canvas: #111114;",
+        "--bg-surface: #1a1a1e;",
+        "--bg-active: #26262b;",
+        "--border-subtle: rgb(255 255 255 / 0.08);",
+        "--border-panel: rgb(255 255 255 / 0.09);",
         "--mc-split-gap: 8px;",
         "--mc-split-left:",
         "--mc-split-width:",
@@ -514,10 +514,10 @@ fn tool_panels_use_inset_obsidian_panel_while_observatory_rituals_follow_golden_
     // 5-step neutral obsidian luminance scale locked across all tool consoles.
     for token_decl in [
         "--bg-void: #000000;",
-        "--bg-recessed: #030406;",
-        "--bg-canvas: #06070a;",
-        "--bg-surface: #0a0b0f;",
-        "--bg-active: #14161d;",
+        "--bg-recessed: #09090b;",
+        "--bg-canvas: #111114;",
+        "--bg-surface: #1a1a1e;",
+        "--bg-active: #26262b;",
     ] {
         assert!(
             css.contains(token_decl),
@@ -667,8 +667,8 @@ fn panels_use_airy_borderless_glass_horizon_inputs_and_meridian_pills() {
 
     // Monotonic left -> right luminance gradient across all 2-column views (Terminal, Explorer,
     // Routines, Vault, New/Reshape Agent, New/Reshape Circle):
-    // Meridian (--bg-void #000000) -> left pane (--bg-canvas #06070a) -> right pane (--bg-surface #0a0b0f),
-    // with recessed wells (--bg-recessed #030406) inside the elevated surfaces.
+    // Meridian (--bg-void #000000) -> left pane (--bg-canvas #111114) -> right pane (--bg-surface #1a1a1e),
+    // with recessed wells (--bg-recessed #09090b) inside the elevated surfaces.
     for (selector, expected_bg, expected_divider) in [
         (
             ".genesis__identity {",

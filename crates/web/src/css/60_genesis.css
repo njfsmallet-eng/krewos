@@ -81,7 +81,7 @@
   content: "";
   position: absolute;
   inset: 0;
-  background: rgb(3 4 6 / 0);
+  background: rgb(9 9 11 / 0);
   transition: background-color 420ms var(--ease-out);
   pointer-events: none;
 }
@@ -180,7 +180,7 @@
 
 /* Inset Panel workspace stage: all 7 tool/inspection consoles sit inside a neutral obsidian
  * rounded card floating 8px off the viewport edges over pure `--bg-void` (`#000000`),
- * unified on `--bg-canvas` (`#06070a`) with `--bg-surface` (`#0a0b0f`) chrome/master panes. */
+ * unified on `--bg-canvas` (`#111114`) with `--bg-surface` (`#1a1a1e`) chrome/detail panes. */
 :is(
     .terminal__dialog,
     .workspace__dialog,
@@ -1189,7 +1189,7 @@
 /* The 3D star dims behind the viewport scrim as the pointer lingers on its farewell. */
 .genesis__dialog--edit:has(.genesis__fade-ask:hover) .genesis__viewport::before,
 .genesis__dialog--edit:has(.genesis__fade-confirm:not([hidden])) .genesis__viewport::before {
-  background: rgb(3 4 6 / 0.68);
+  background: rgb(9 9 11 / 0.68);
 }
 
 .genesis__fade-confirm {

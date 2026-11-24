@@ -1600,8 +1600,8 @@ mod tests {
                 && !BROWSER_STREAM_INDEX_HTML.contains("readText")
                 && BROWSER_STREAM_INDEX_HTML.contains("lower === \"j\"")
                 && BROWSER_STREAM_INDEX_HTML.contains("lower === \"`\"")
-                && BROWSER_STREAM_INDEX_HTML.contains("#06070a"),
-            "native lossless viewer must use --bg-canvas (#06070a), connect to /browser/stream with CopyRect + FrameAck (no VideoDecoder), bridge clipboard without readText, and forward Ctrl+J / Ctrl+` toggle shortcuts"
+                && BROWSER_STREAM_INDEX_HTML.contains("#111114"),
+            "native lossless viewer must use --bg-canvas (#111114), connect to /browser/stream with CopyRect + FrameAck (no VideoDecoder), bridge clipboard without readText, and forward Ctrl+J / Ctrl+` toggle shortcuts"
         );
     }
 

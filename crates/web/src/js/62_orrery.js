@@ -5558,7 +5558,7 @@
             );
           }
           if (typeof renderer.setScissorTest === "function") renderer.setScissorTest(true);
-          renderer.setClearColor(0x030406, 1);
+          renderer.setClearColor(0x09090b, 1);
           renderer.render(scene, camera);
         }
         if (typeof renderer.setScissorTest === "function") renderer.setScissorTest(false);

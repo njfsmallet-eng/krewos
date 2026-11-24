@@ -3,14 +3,15 @@
   color-scheme: dark;
   --void: #07080f;
   --void-2: #0e1120;
-  /* 5-step neutral obsidian luminance scale shared across all Inset Panel tool views. */
+  /* 5-step neutral obsidian luminance scale shared across all Inset Panel views:
+   * pure `#000000` cosmos chassis for the Meridian, paired with LCD-legible neutral obsidian steps. */
   --bg-void: #000000;
-  --bg-recessed: #030406;
-  --bg-canvas: #06070a;
-  --bg-surface: #0a0b0f;
-  --bg-active: #14161d;
-  --border-subtle: rgb(255 255 255 / 0.06);
-  --border-panel: rgb(255 255 255 / 0.07);
+  --bg-recessed: #09090b;
+  --bg-canvas: #111114;
+  --bg-surface: #1a1a1e;
+  --bg-active: #26262b;
+  --border-subtle: rgb(255 255 255 / 0.08);
+  --border-panel: rgb(255 255 255 / 0.09);
   --ink: #e8ebf7;
   --ink-dim: #a3a9c2;
   --glow: #8fd3ff;

@@ -1,8 +1,8 @@
 /* Terminal Console (`<dialog data-terminal-dialog>`): Neutral Obsidian Inset Panel over pure
  * `--bg-void` (`#000000`).
- * - Full-height 2-column split: left interactive PTY canvas (`--bg-canvas: #06070a`) + right
- *   full-height "Agent Activity" panel (`--bg-surface: #0a0b0f`) with recessed `--bg-recessed`
- *   (`#030406`) command output wells.
+ * - Full-height 2-column split: left interactive PTY canvas (`--bg-canvas: #111114`) + right
+ *   full-height "Agent Activity" panel (`--bg-surface: #1a1a1e`) with recessed `--bg-recessed`
+ *   (`#09090b`) command output wells.
  * - One unified `2.75rem` top header row across both columns (agents + inline session controls on
  *   the left; monochrome wireframe icon + "Agent Activity" on the right). Zero T-junction. */
 .terminal__dialog:not([open]) {
@@ -62,7 +62,7 @@
   display: none;
 }
 
-/* Left column: neutral obsidian PTY canvas (`#06070a`) topped by the single merged header bar. */
+/* Left column: neutral obsidian PTY canvas (`#111114`) topped by the single merged header bar. */
 .terminal__stage {
   position: relative;
   display: flex;
@@ -76,7 +76,7 @@
   overflow: hidden;
 }
 
-/* Unified single top bar for agent pills and inline PTY session switcher (`#0a0b0f`). */
+/* Unified single top bar for agent pills and inline PTY session switcher (`#1a1a1e`). */
 .terminal__chrome {
   flex: 0 0 auto;
   display: flex;
