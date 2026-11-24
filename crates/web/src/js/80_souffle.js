@@ -601,7 +601,6 @@
     const pending = previewOwnWords(streamRegion(), message, attachmentIds);
     const draft = composerTakeDraft(form);
     composerSetSendInFlight(form, true);
-    form.setAttribute("aria-busy", "true");
     let reply;
     try {
       if (liveTurn && isDirectComposer(form)) {
@@ -610,11 +609,12 @@
         if (stopBody) {
           await postJson(stopPath, stopBody);
         }
+        form.removeAttribute("data-composer-turn-active");
       }
+      composerSetLaunchBusy(form, true);
       reply = await postJson(form.getAttribute("data-composer-post-path") || "", body);
     } finally {
       composerSetSendInFlight(form, false);
-      if (!composerIsSendInFlight(form)) form.removeAttribute("aria-busy");
     }
     const userMessageId = rootUserMessageIdFromTurnWire(reply.json);
     if (userMessageId || reply.ok) {

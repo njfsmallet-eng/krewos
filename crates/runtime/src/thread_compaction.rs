@@ -2,7 +2,9 @@
 
 use crate::agent_loop::{ByokCredentials, OneTurnLlmBackend, StubByokProvider};
 use crate::agent_memory::agent_memory_system_content;
-use crate::compile_turn_messages::{COMPILED_MESSAGES_MAX_CHARS, THREAD_HISTORY_MAX_MESSAGES};
+use crate::compile_turn_messages::{
+    COMPILED_MESSAGES_MAX_CHARS, THREAD_HISTORY_MAX_MESSAGES, thread_summary_system_content,
+};
 use crate::openai_compat::{ChatCompletionMessage, OpenAiCompatError};
 use crate::workspace_agents_md::workspace_agents_md_system_content;
 use std::collections::HashMap;
@@ -42,6 +44,24 @@ pub(crate) fn thread_would_exceed_soft_caps_with_workspace_agents_md(
     thread_history: &[Message],
     current_user_text: &str,
 ) -> bool {
+    thread_would_exceed_soft_caps_with_context(
+        skill_instructions,
+        workspace_agents_md,
+        agent_memory,
+        None,
+        thread_history,
+        current_user_text,
+    )
+}
+
+fn thread_would_exceed_soft_caps_with_context(
+    skill_instructions: Option<&str>,
+    workspace_agents_md: Option<&str>,
+    agent_memory: Option<&str>,
+    prior_summary: Option<&str>,
+    thread_history: &[Message],
+    current_user_text: &str,
+) -> bool {
     let mut transcript: Vec<ChatCompletionMessage> = thread_history
         .iter()
         .filter_map(|row| {
@@ -76,6 +96,10 @@ pub(crate) fn thread_would_exceed_soft_caps_with_workspace_agents_md(
             + agent_memory
                 .filter(|m| !m.trim().is_empty())
                 .map(|m| agent_memory_system_content(m).len())
+                .unwrap_or(0)
+            + prior_summary
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| thread_summary_system_content(s).len())
                 .unwrap_or(0)
             + transcript.iter().map(|m| m.content.len()).sum::<usize>()
             > COMPILED_MESSAGES_MAX_CHARS
@@ -171,6 +195,34 @@ pub(crate) struct TurnCompactionRequest<'a> {
     pub current_user_message_id: &'a str,
 }
 
+/// Returns `true` when both messages exist in `thread_id` and `candidate_id` is at or before
+/// `reference_id` in canonical `(created_at, id)` store order.
+fn message_is_at_or_before(
+    store: &SqliteStore,
+    thread_id: &str,
+    candidate_id: &str,
+    reference_id: &str,
+) -> bool {
+    if candidate_id == reference_id {
+        return true;
+    }
+    let Some(candidate_ts) = store
+        .get_message_created_at_in_thread(thread_id, candidate_id)
+        .ok()
+        .flatten()
+    else {
+        return false;
+    };
+    let Some(reference_ts) = store
+        .get_message_created_at_in_thread(thread_id, reference_id)
+        .ok()
+        .flatten()
+    else {
+        return false;
+    };
+    (candidate_ts.as_str(), candidate_id) <= (reference_ts.as_str(), reference_id)
+}
+
 pub(crate) fn plan_thread_compaction_at_turn_in_store(
     store: &SqliteStore,
     thread_id: &str,
@@ -180,6 +232,11 @@ pub(crate) fn plan_thread_compaction_at_turn_in_store(
     let watermark = (!state.summary.trim().is_empty())
         .then_some(state.summary_through_id.as_deref())
         .flatten();
+    if let Some(wm_id) = watermark
+        && message_is_at_or_before(store, thread_id, input.current_user_message_id, wm_id)
+    {
+        return None;
+    }
     let mut history = store
         .list_messages_for_thread_from_watermark(thread_id, watermark, MAX_LLM_CONTEXT_MESSAGES)
         .ok()?;
@@ -193,18 +250,30 @@ pub(crate) fn plan_thread_compaction_at_turn_in_store(
             .ok()?;
     }
     let causal = history_through_current_user_turn(history.clone(), input.current_user_message_id);
-    let total_messages = store.count_messages_for_thread(thread_id).unwrap_or(0) as usize;
-    let exceeds_caps = (watermark.is_some() && total_messages > THREAD_HISTORY_MAX_MESSAGES)
-        || thread_would_exceed_soft_caps(
-            input.skill_instructions,
-            input.agent_memory,
-            &causal,
-            input.current_user_text,
-        );
+    let causal_state = causal_compaction_state(&causal, state.clone());
+    let causal_watermark = (!causal_state.summary.trim().is_empty())
+        .then_some(causal_state.summary_through_id.as_deref())
+        .flatten();
+    let active_window = messages_after_watermark(&causal, causal_watermark);
+    let prior_summary =
+        (!causal_state.summary.trim().is_empty()).then_some(causal_state.summary.as_str());
+    let exceeds_caps = thread_would_exceed_soft_caps_with_context(
+        input.skill_instructions,
+        None,
+        input.agent_memory,
+        prior_summary,
+        &active_window,
+        input.current_user_text,
+    );
     if !exceeds_caps {
         return None;
     }
     let mut plan = plan_thread_compaction_at_turn(&history, &state, input.current_user_message_id)?;
+    if let Some(wm_id) = watermark
+        && message_is_at_or_before(store, thread_id, &plan.new_summary_through_id, wm_id)
+    {
+        return None;
+    }
     plan.base_summary_through_id = state.summary_through_id;
     plan.speaker_names = group_speaker_names(store, thread_id);
     Some(plan)
@@ -374,15 +443,17 @@ pub(crate) fn plan_thread_compaction_in_store_with_workspace_agents_md(
     let thread_history = store
         .list_messages_for_thread_from_watermark(thread_id, watermark, MAX_LLM_CONTEXT_MESSAGES)
         .unwrap_or_default();
-    let total_messages = store.count_messages_for_thread(thread_id).unwrap_or(0) as usize;
-    let exceeds_caps = (watermark.is_some() && total_messages > THREAD_HISTORY_MAX_MESSAGES)
-        || thread_would_exceed_soft_caps_with_workspace_agents_md(
-            skill_instructions,
-            workspace_agents_md,
-            agent_memory,
-            &thread_history,
-            current_user_text,
-        );
+    let active_window = messages_after_watermark(&thread_history, watermark);
+    let prior_summary =
+        (!compaction.summary.trim().is_empty()).then_some(compaction.summary.as_str());
+    let exceeds_caps = thread_would_exceed_soft_caps_with_context(
+        skill_instructions,
+        workspace_agents_md,
+        agent_memory,
+        prior_summary,
+        &active_window,
+        current_user_text,
+    );
     if !exceeds_caps {
         return None;
     }
@@ -417,6 +488,14 @@ pub fn apply_thread_compaction(
 ) -> bool {
     let current = store.get_thread_compaction(thread_id).unwrap_or_default();
     if current.summary_through_id != plan.base_summary_through_id {
+        return false;
+    }
+    if let Some(existing_id) = current
+        .summary_through_id
+        .as_deref()
+        .filter(|id| !id.trim().is_empty())
+        && message_is_at_or_before(store, thread_id, &plan.new_summary_through_id, existing_id)
+    {
         return false;
     }
     store
@@ -658,5 +737,165 @@ mod speaker_name_tests {
             &history,
             "ping",
         ));
+    }
+
+    #[test]
+    fn already_compacted_long_thread_does_not_recompact_every_turn() {
+        let dir = std::env::temp_dir().join(format!(
+            "krewos-recompact-active-window-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let store = SqliteStore::open(dir.join("store.sqlite")).expect("open");
+        store.migrate().expect("migrate");
+        let agent = store.create_agent("Helios").expect("agent");
+        let thread = store.create_thread(&agent.id).expect("thread");
+        for i in 0..20 {
+            store
+                .append_turn_messages(&thread.id, &format!("user-{i}"), &format!("reply-{i}"))
+                .expect("append");
+        }
+        // First compaction brings active window after watermark down to 16 messages.
+        let initial_plan =
+            plan_thread_compaction_in_store(&store, &thread.id, None, None, "next").expect("plan");
+        assert!(apply_thread_compaction(
+            &store,
+            &thread.id,
+            &initial_plan,
+            "summary-v1"
+        ));
+
+        // Add one more exchange (18 rows after watermark, 42 total > 32).
+        let (u_next, _) = store
+            .append_turn_messages(&thread.id, "follow-up", "done")
+            .expect("append follow-up");
+        assert!(
+            plan_thread_compaction_in_store(&store, &thread.id, None, None, "follow-up").is_none(),
+            "active window (18 msgs) below 32 must not trigger re-compaction on every turn"
+        );
+        assert!(
+            plan_thread_compaction_at_turn_in_store(
+                &store,
+                &thread.id,
+                &TurnCompactionRequest {
+                    skill_instructions: None,
+                    agent_memory: None,
+                    current_user_text: "follow-up",
+                    current_user_message_id: &u_next.id,
+                },
+            )
+            .is_none(),
+            "group active window below 32 must not trigger re-compaction on every turn"
+        );
+
+        // Grow active window past 32 messages again -> re-compaction triggers.
+        for i in 0..9 {
+            store
+                .append_turn_messages(&thread.id, &format!("more-u-{i}"), &format!("more-a-{i}"))
+                .expect("append more");
+        }
+        let next_plan =
+            plan_thread_compaction_in_store(&store, &thread.id, None, None, "trigger-again");
+        assert!(
+            next_plan.is_some(),
+            "once active window after watermark exceeds 32 messages, re-compaction must trigger"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prior_summary_size_counts_toward_recompaction_char_cap() {
+        let dir = std::env::temp_dir().join(format!(
+            "krewos-recompact-summary-chars-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let store = SqliteStore::open(dir.join("store.sqlite")).expect("open");
+        store.migrate().expect("migrate");
+        let agent = store.create_agent("Helios").expect("agent");
+        let thread = store.create_thread(&agent.id).expect("thread");
+        for i in 0..10 {
+            store
+                .append_turn_messages(&thread.id, &format!("u-{i}"), &"x".repeat(1_500))
+                .expect("append");
+        }
+        let history = store.list_messages_for_thread(&thread.id).expect("list");
+        // Set a watermark at message 1 (so 18 rows remain after watermark) with a large summary.
+        store
+            .update_thread_compaction(&thread.id, &"s".repeat(36_000), &history[1].id)
+            .expect("set compaction");
+        assert!(
+            plan_thread_compaction_in_store(&store, &thread.id, None, None, "ping").is_some(),
+            "large prior summary + active tail exceeding char cap must trigger re-compaction"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_turn_compaction_never_plans_or_applies_a_backwards_watermark() {
+        let dir = std::env::temp_dir().join(format!(
+            "krewos-no-backwards-watermark-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let store = SqliteStore::open(dir.join("store.sqlite")).expect("open");
+        store.migrate().expect("migrate");
+        let agent = store.create_agent("Helios").expect("agent");
+        let thread = store.create_thread(&agent.id).expect("thread");
+        for i in 0..22 {
+            store
+                .append_turn_messages(&thread.id, &format!("user-{i}"), &format!("reply-{i}"))
+                .expect("append");
+        }
+        let history = store.list_messages_for_thread(&thread.id).expect("list");
+        // Simulate a newer compaction that already moved the watermark to a later User row (index 36),
+        // while a stale detached group compaction still runs for an earlier User turn (index 34).
+        let stale_turn_user = &history[34];
+        let newer_watermark = &history[36];
+        assert_eq!(stale_turn_user.role, MessageRole::User);
+        assert_eq!(newer_watermark.role, MessageRole::User);
+        store
+            .update_thread_compaction(&thread.id, "newer-summary", &newer_watermark.id)
+            .expect("set newer compaction");
+
+        // 1. Planning for the older turn must return None instead of planning a backwards watermark.
+        let stale_plan = plan_thread_compaction_at_turn_in_store(
+            &store,
+            &thread.id,
+            &TurnCompactionRequest {
+                skill_instructions: None,
+                agent_memory: None,
+                current_user_text: &stale_turn_user.body,
+                current_user_message_id: &stale_turn_user.id,
+            },
+        );
+        assert!(
+            stale_plan.is_none(),
+            "stale turn behind existing watermark must never plan a backwards compaction: {stale_plan:?}"
+        );
+
+        // 2. Defense-in-depth: apply_thread_compaction must also reject any plan whose target
+        // watermark is older than or equal to the currently stored watermark, even with matching base.
+        let backwards_plan = CompactionPlan {
+            new_summary_through_id: history[10].id.clone(),
+            messages_to_summarize: history[..=10].to_vec(),
+            prior_summary: None,
+            base_summary_through_id: Some(newer_watermark.id.clone()),
+            speaker_names: HashMap::new(),
+        };
+        assert!(
+            !apply_thread_compaction(&store, &thread.id, &backwards_plan, "stale-summary"),
+            "apply_thread_compaction must refuse to move watermark backwards"
+        );
+        let stored = store.get_thread_compaction(&thread.id).expect("stored");
+        assert_eq!(stored.summary, "newer-summary");
+        assert_eq!(
+            stored.summary_through_id.as_deref(),
+            Some(newer_watermark.id.as_str())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -26,7 +26,14 @@
     const key = composerConversationKey(form);
     let bucket = composerConversations.get(key);
     if (!bucket) {
-      bucket = { items: [], sending: false, sendingCount: 0, stopping: false };
+      bucket = {
+        items: [],
+        sending: false,
+        sendingCount: 0,
+        stopping: false,
+        launching: false,
+        launchTicket: 0,
+      };
       composerConversations.set(key, bucket);
     }
     return bucket;
@@ -68,6 +75,43 @@
     return composerAttachmentBucket(form)?.sending === true;
   }
 
+  function composerActiveLaunchTicket(form) {
+    const bucket = composerAttachmentBucket(form);
+    return bucket && bucket.launching ? bucket.launchTicket || 0 : 0;
+  }
+
+  function composerIsLaunchBusy(form) {
+    const bucket = composerAttachmentBucket(form);
+    return Boolean(
+      bucket && bucket.launching === true && bucket.sending === true && !composerHasLiveTurn(form),
+    );
+  }
+
+  function composerSetLaunchBusy(form, launching) {
+    const bucket = composerAttachmentBucket(form);
+    if (!bucket) return 0;
+    if (launching) {
+      bucket.launchTicket = (bucket.launchTicket || 0) + 1;
+      bucket.launching = true;
+    } else {
+      bucket.launching = false;
+    }
+    syncComposerSendingLock(form);
+    const live = composerFormFor(composerConversationKey(form));
+    if (live && live !== form) syncComposerSendingLock(live);
+    return bucket.launchTicket;
+  }
+
+  function composerClearLaunchBusy(form, expectedTicket) {
+    const bucket = composerAttachmentBucket(form);
+    if (!bucket || !bucket.launching) return;
+    if (expectedTicket != null && bucket.launchTicket !== expectedTicket) return;
+    bucket.launching = false;
+    syncComposerSendingLock(form);
+    const live = composerFormFor(composerConversationKey(form));
+    if (live && live !== form) syncComposerSendingLock(live);
+  }
+
   function composerSetSendInFlight(form, inFlight) {
     const bucket = composerAttachmentBucket(form);
     if (!bucket) return;
@@ -77,6 +121,7 @@
       bucket.sendingCount = Math.max(0, (bucket.sendingCount || 1) - 1);
     }
     bucket.sending = bucket.sendingCount > 0;
+    if (!bucket.sending) bucket.launching = false;
     syncComposerSendingLock(form);
     const live = composerFormFor(composerConversationKey(form));
     if (live && live !== form) syncComposerSendingLock(live);
@@ -84,12 +129,22 @@
 
   /** While a send is in flight the next message can be typed, but not sent or given images. */
   function syncComposerSendingLock(form) {
+    const bucket = composerAttachmentBucket(form);
+    const liveTurn = composerHasLiveTurn(form);
+    if (bucket && bucket.launching && liveTurn) {
+      bucket.launching = false;
+    }
     const attach = $("[data-composer-attach]", form);
-    const sendLocked = composerIsSendInFlight(form) && !composerHasLiveTurn(form);
+    const sendLocked = composerIsSendInFlight(form) && !liveTurn;
     if (composerIsSendInFlight(form)) {
       form.setAttribute("data-composer-sending", "");
     } else {
       form.removeAttribute("data-composer-sending");
+    }
+    if (composerIsLaunchBusy(form)) {
+      form.setAttribute("aria-busy", "true");
+    } else {
+      form.removeAttribute("aria-busy");
     }
     if (sendLocked) {
       if (attach) attach.setAttribute("disabled", "");

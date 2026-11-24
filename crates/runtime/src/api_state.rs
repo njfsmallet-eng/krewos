@@ -42,6 +42,8 @@ pub struct RuntimeApiState {
     dm_turn_locks: Arc<DmTurnLocks>,
     /// One in-flight detached DM turn per thread (`POST /api/turns` with `thread_id`).
     dm_thread_turn_locks: Arc<DmThreadTurnLocks>,
+    /// At most one detached background post-turn compaction per thread id.
+    thread_compaction_locks: Arc<ThreadCompactionLocks>,
     /// Dream queue plus per-agent turn activity (dreams run only while an agent is idle).
     dream: Arc<DreamRuntime>,
     /// Routine worker wake/completion coordination.
@@ -330,6 +332,27 @@ impl DmThreadTurnLocks {
     }
 }
 
+/// Per-thread deduplication guard for detached background post-turn compaction.
+#[derive(Default)]
+pub(crate) struct ThreadCompactionLocks {
+    active: Mutex<std::collections::HashSet<String>>,
+}
+
+pub(crate) struct ThreadCompactionGuard {
+    locks: Arc<ThreadCompactionLocks>,
+    thread_id: String,
+}
+
+impl Drop for ThreadCompactionGuard {
+    fn drop(&mut self) {
+        self.locks
+            .active
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.thread_id);
+    }
+}
+
 impl RuntimeApiState {
     pub fn new(event_bus: RuntimeEventBus) -> Self {
         let presence = Arc::clone(event_bus.presence_registry());
@@ -353,6 +376,7 @@ impl RuntimeApiState {
             group_turn_queues: Arc::new(GroupTurnQueueHub::new()),
             dm_turn_locks: Arc::default(),
             dm_thread_turn_locks: Arc::default(),
+            thread_compaction_locks: Arc::default(),
             dream,
             routine: Arc::default(),
             offer_routine_tools: false,
@@ -759,6 +783,26 @@ impl RuntimeApiState {
         agent_id: &str,
     ) -> Option<DmThreadTurnGuard> {
         self.dm_thread_turn_locks.try_acquire(thread_id, agent_id)
+    }
+
+    /// Hold while a detached background post-turn compaction runs on `thread_id`; `None` when one
+    /// is already in flight on that thread.
+    pub(crate) fn try_lock_thread_compaction(
+        &self,
+        thread_id: &str,
+    ) -> Option<ThreadCompactionGuard> {
+        let mut active = self
+            .thread_compaction_locks
+            .active
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !active.insert(thread_id.to_string()) {
+            return None;
+        }
+        Some(ThreadCompactionGuard {
+            locks: Arc::clone(&self.thread_compaction_locks),
+            thread_id: thread_id.to_string(),
+        })
     }
 
     /// Wait for the `thread_id` DM turn slot without a deadline; `None` once shutdown begins.

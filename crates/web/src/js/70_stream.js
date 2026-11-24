@@ -1732,14 +1732,29 @@
     }
   }
 
+  function clearComposerLaunchAfterRefresh(refreshPromise, form, launchTicket) {
+    if (!launchTicket || typeof composerClearLaunchBusy !== "function") return;
+    Promise.resolve(refreshPromise).then(() => {
+      const liveForm = document.querySelector("form[data-souffle]") || form;
+      if (liveForm) composerClearLaunchBusy(liveForm, launchTicket);
+    });
+  }
+
   onEvent("message.delta", appendDelta);
   onEvent("turn.completed", (event) => {
     const stream = streamRegion();
+    const form = document.querySelector("form[data-souffle]");
+    const openThread = typeof openThreadId === "function" ? openThreadId(form) : "";
     if (
       new URLSearchParams(viewSearch()).get("circle") === event.thread_id ||
+      (openThread && openThread === event.thread_id) ||
       (stream && Boolean($("[data-live-agent]", stream)))
     ) {
-      refreshStream();
+      const launchTicket =
+        form && typeof composerActiveLaunchTicket === "function"
+          ? composerActiveLaunchTicket(form)
+          : 0;
+      clearComposerLaunchAfterRefresh(refreshStream(), form, launchTicket);
     }
   });
   // A whisper sent in this circle or a workspace edit recorded in this conversation takes its place in the stream immediately.
@@ -1768,6 +1783,13 @@
     const stream = streamRegion();
     if (!stream) return;
     const shown = $(`[data-live-agent="${cssEscape(event.agent_id)}"]`, stream);
-    if (shown || belongsHere(event.agent_id, event.thread_id)) refreshStream();
+    if (shown || belongsHere(event.agent_id, event.thread_id)) {
+      const form = document.querySelector("form[data-souffle]");
+      const launchTicket =
+        form && typeof composerActiveLaunchTicket === "function"
+          ? composerActiveLaunchTicket(form)
+          : 0;
+      clearComposerLaunchAfterRefresh(refreshStream(), form, launchTicket);
+    }
   });
 

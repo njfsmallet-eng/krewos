@@ -1338,17 +1338,6 @@ pub(crate) async fn execute_prepared_group_turn(
     let wake_turns = scheduler.wakes_run();
     let canal_stop = scheduler.stop_reason();
 
-    if !scheduler.is_preempted() {
-        compact_thread_for_turn(
-            state.as_ref(),
-            thread_id,
-            body,
-            skill_instructions.as_deref(),
-            first_member.as_deref(),
-            Some(&prepared.user_message_id),
-        )
-        .await;
-    }
     enqueue_dreams_after_turn(state.as_ref(), woken_members.iter().map(String::as_str)).await;
 
     let user_message_id = prepared.user_message_id.clone();
@@ -1423,6 +1412,19 @@ pub(crate) async fn execute_prepared_group_turn(
         canal_stop,
         turn_end_upstream_detail(http_wire, Some(&http_outcome)).as_str(),
     );
+    if !scheduler.is_preempted() {
+        spawn_post_turn_compaction(
+            state.as_ref(),
+            PostTurnCompactionJob {
+                thread_id: thread_id.to_owned(),
+                body: body.clone(),
+                skill_instructions,
+                agent_id_for_llm: first_member,
+                current_user_message_id: Some(prepared.user_message_id.clone()),
+                skip_if_awaits_resume: false,
+            },
+        );
+    }
 
     TurnIngressResult::Ok(TurnIngressSuccess {
         outcome: http_outcome,
@@ -2090,21 +2092,6 @@ async fn run_dm_turn_task(task: DmTurnTask) -> Result<DmTurnTaskOutput, StoreErr
         }
     };
 
-    if !dm_preempt_watch.is_preempted()
-        && matches!(outcome, OneTurnOutcome::Completed { .. })
-        && let Some(thread_id) = body.thread_id.as_deref()
-        && !thread_awaits_resume_turn(&state, thread_id).await
-    {
-        compact_thread_for_turn(
-            &state,
-            thread_id,
-            &body,
-            skill_instructions.as_deref(),
-            Some(agent_id.as_str()),
-            None,
-        )
-        .await;
-    }
     if persisted_any {
         enqueue_dreams_after_turn(&state, Some(agent_id.as_str())).await;
     }
@@ -2125,6 +2112,22 @@ async fn run_dm_turn_task(task: DmTurnTask) -> Result<DmTurnTaskOutput, StoreErr
         turn_end_upstream_detail(http_wire, Some(&outcome)).as_str(),
     );
     publish_completed(http_wire).await;
+    if !dm_preempt_watch.is_preempted()
+        && matches!(outcome, OneTurnOutcome::Completed { .. })
+        && let Some(thread_id) = body.thread_id.clone()
+    {
+        spawn_post_turn_compaction(
+            &state,
+            PostTurnCompactionJob {
+                thread_id,
+                body,
+                skill_instructions,
+                agent_id_for_llm: Some(agent_id.as_str().to_string()),
+                current_user_message_id: None,
+                skip_if_awaits_resume: true,
+            },
+        );
+    }
     Ok(DmTurnTaskOutput {
         outcome,
         user_message_id,
@@ -2357,6 +2360,55 @@ async fn thread_awaits_resume_turn(state: &RuntimeApiState, thread_id: &str) -> 
         })
         .await
         .unwrap_or(false)
+}
+
+struct PostTurnCompactionJob {
+    thread_id: String,
+    body: PostTurnBody,
+    skill_instructions: Option<String>,
+    agent_id_for_llm: Option<String>,
+    current_user_message_id: Option<String>,
+    skip_if_awaits_resume: bool,
+}
+
+/// Detach post-turn compaction onto a supervised background task so HTTP responses, `turn.completed`,
+/// and group turn queues never wait on a secondary summarization LLM call.
+fn spawn_post_turn_compaction(state: &RuntimeApiState, job: PostTurnCompactionJob) {
+    if !state.has_sqlite_store()
+        || configured_server_byok(state)
+            .filter(|c| !c.api_key().is_empty())
+            .is_none()
+        || state.lifecycle().is_shutting_down()
+    {
+        return;
+    }
+    let Some(compaction_guard) = state.try_lock_thread_compaction(&job.thread_id) else {
+        return;
+    };
+    let state_for_task = state.clone();
+    let in_flight = state.lifecycle().begin_in_flight_work();
+    let task_id = in_flight.task_id();
+    let join = tokio::spawn(async move {
+        let _in_flight = in_flight;
+        let _compaction_guard = compaction_guard;
+        if job.skip_if_awaits_resume
+            && thread_awaits_resume_turn(&state_for_task, &job.thread_id).await
+        {
+            return;
+        }
+        compact_thread_for_turn(
+            &state_for_task,
+            &job.thread_id,
+            &job.body,
+            job.skill_instructions.as_deref(),
+            job.agent_id_for_llm.as_deref(),
+            job.current_user_message_id.as_deref(),
+        )
+        .await;
+    });
+    state
+        .lifecycle()
+        .register_abort_handle_for_task(task_id, join.abort_handle());
 }
 
 /// Plans and applies compaction on the SQLite service while running LLM summarization on the
@@ -4769,15 +4821,6 @@ async fn execute_agent_routine_turn(
                         error: err.to_string(),
                     };
                 }
-                compact_thread_for_turn(
-                    state,
-                    &thread_id,
-                    &body,
-                    skill_instructions.as_deref(),
-                    Some(agent_id.as_str()),
-                    None,
-                )
-                .await;
                 enqueue_dreams_after_turn(state, Some(agent_id.as_str())).await;
                 trace.log_end_agent(HttpTurnOutcome::Completed, "completed", 1, "");
                 publish_turn_completed_with_outbox(
@@ -4787,6 +4830,17 @@ async fn execute_agent_routine_turn(
                     HttpTurnOutcome::Completed,
                 )
                 .await;
+                spawn_post_turn_compaction(
+                    state,
+                    PostTurnCompactionJob {
+                        thread_id,
+                        body,
+                        skill_instructions,
+                        agent_id_for_llm: Some(agent_id.as_str().to_string()),
+                        current_user_message_id: None,
+                        skip_if_awaits_resume: true,
+                    },
+                );
                 RoutineTurnOutcome::Completed {
                     turn_id: Some(turn_id),
                     summary: Some(if routine_ctx.approval_paused {

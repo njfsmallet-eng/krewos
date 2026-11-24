@@ -160,7 +160,7 @@ function createRuntime(js78 = JS78, js80 = JS80, js70 = JS70, options = {}) {
   let getJsonQueue = [];
   let attachmentQueue = [];
   let attachmentIdSeq = 0;
-  const streamState = { serverMessageIds: [] };
+  const streamState = { serverMessageIds: [], liveAgentIds: [], viewSearch: "" };
   const objectUrls = new Map();
   const mutationHooks = { notify() {} };
   const focusState = { active: null };
@@ -621,6 +621,7 @@ function createRuntime(js78 = JS78, js80 = JS80, js70 = JS70, options = {}) {
       return typeof next === "function" ? await next() : next;
     },
     __postAttachmentBytes: postAttachmentBytesImpl,
+    URLSearchParams,
     URL: {
       createObjectURL(file) {
         const url = `blob:mock-${objectUrls.size}`;
@@ -681,10 +682,11 @@ function createRuntime(js78 = JS78, js80 = JS80, js70 = JS70, options = {}) {
   function cssEscape(value) {
     return String(value).replace(/["\\\\]/g, "\\\\$&");
   }
-  function viewSearch() { return ""; }
+  function viewSearch() { return __streamState.viewSearch || ""; }
   function cosmosData() { return ""; }
   function cosmosRoot() { return document.querySelector("[data-cosmos]"); }
   function reducedMotion() { return true; }
+  function pulse() {}
   function coalesced(task) {
     let running = false;
     let again = false;
@@ -711,6 +713,13 @@ function createRuntime(js78 = JS78, js80 = JS80, js70 = JS70, options = {}) {
       p.className = "utterance__text";
       p.textContent = "server";
       article.append(p);
+      inner.append(article);
+    }
+    for (const agentId of __streamState.liveAgentIds || []) {
+      const article = document.createElement("article");
+      article.setAttribute("data-live-agent", agentId);
+      article.setAttribute("aria-busy", "true");
+      article.className = "utterance utterance--agent";
       inner.append(article);
     }
     const outer = document.createElement("div");
@@ -807,6 +816,12 @@ function createRuntime(js78 = JS78, js80 = JS80, js70 = JS70, options = {}) {
     stream,
     setServerMessageIds(ids) {
       streamState.serverMessageIds = [...ids];
+    },
+    setLiveAgentIds(ids) {
+      streamState.liveAgentIds = [...ids];
+    },
+    setViewSearch(qs) {
+      streamState.viewSearch = qs;
     },
     setPostJsonQueue(q) {
       postJsonQueue = [...q];
@@ -2317,6 +2332,7 @@ async function runSuite(js78, js80 = JS80) {
   await assertUploadsAreTakenBackAndWeighed(js78, js80);
   await assertMorphedComposerNeedsTheObserver(js78);
   await assertComposerStopAndLivePreemptContracts(js78, js80);
+  await assertCometLaunchAnimationLifecycleContracts(js78, js80);
 
   // 6 allowed, 7th refused (pending uploads count toward cap)
   {
@@ -2583,6 +2599,179 @@ async function assertComposerStopAndLivePreemptContracts(js78, js80 = JS80) {
         JSON.stringify({ agent_id: "nova", message: "actually do this instead" }),
       `call 2 body: ${JSON.stringify(r.calls.postJson[2].body)}`,
     );
+  }
+}
+
+async function assertCometLaunchAnimationLifecycleContracts(js78, js80 = JS80) {
+  // 1. Normal 1:1 DM: comet animates ONLY during initial launch, clears once agent takes over,
+  // stays still while user drafts a follow-up, and NEVER re-animates when agent finishes while
+  // POST /api/turns is still returning.
+  {
+    const r = createRuntime(js78, js80);
+    r.form.setAttribute("data-composer-thread-kind", "agent");
+    r.form.removeAttribute("data-composer-thread-id");
+    r.form.setAttribute("data-composer-agent-id", "nova");
+    r.setViewSearch("?agent=nova");
+
+    let resolveTurn;
+    r.textarea.value = "create page-bidon.html";
+    r.setPostJsonQueue([
+      () =>
+        new Promise((resolve) => {
+          resolveTurn = () =>
+            resolve({ ok: true, status: 200, json: { user_message_id: "u-1" } });
+        }),
+    ]);
+
+    const sendPromise = r.api.breathe(r.form);
+    await waitForComposerSending(r);
+    assert(
+      r.form.getAttribute("aria-busy") === "true",
+      "during initial launch before agent takes over, form must have aria-busy=true",
+    );
+
+    // Agent starts working: /ui/stream reports [data-live-agent="nova"].
+    r.setLiveAgentIds(["nova"]);
+    await r.api.refreshStream();
+    assert(!r.stopHidden() && r.submitHidden(), "live agent shows Stop and hides Comet");
+    assert(
+      r.form.getAttribute("aria-busy") === null,
+      "once agent takes over (Stop shown), aria-busy launch animation must clear immediately",
+    );
+
+    // User drafts a follow-up while agent is still working -> Comet appears next to Stop, NOT animating.
+    r.textarea.value = "also add CSS";
+    r.textarea.dispatchEvent({ type: "input" });
+    assert(!r.stopHidden() && !r.submitHidden(), "draft while live shows Stop and Comet");
+    assert(
+      r.form.getAttribute("aria-busy") === null,
+      "Comet must not animate while user types a follow-up during an active 1:1 turn",
+    );
+
+    // Clear draft, then agent finishes replying BEFORE POST /api/turns returns HTTP 200.
+    r.textarea.value = "";
+    r.textarea.dispatchEvent({ type: "input" });
+    r.setLiveAgentIds([]);
+    r.api.dispatchBusEvent({
+      type: "presence.changed",
+      agent_id: "nova",
+      thread_id: "dm-nova",
+      presence: "idle",
+    });
+    await r.api.refreshStream();
+    assert(r.stopHidden() && !r.submitHidden(), "after agent finishes, Stop hides and Comet returns");
+    assert(
+      r.form.getAttribute("aria-busy") === null,
+      "Comet must NOT re-animate after agent finishes even while POST /api/turns is still pending",
+    );
+
+    resolveTurn();
+    await sendPromise;
+    assert(r.form.getAttribute("aria-busy") === null, "aria-busy remains cleared after HTTP 200");
+  }
+
+  // 2. Ultra-fast 1:1 completion: presence.changed arrives and stream has no [data-live-agent]
+  // (reply already persisted) while POST /api/turns is still pending -> comet stops immediately.
+  {
+    const r = createRuntime(js78, js80);
+    r.form.setAttribute("data-composer-thread-kind", "agent");
+    r.form.removeAttribute("data-composer-thread-id");
+    r.form.setAttribute("data-composer-agent-id", "nova");
+    r.setViewSearch("?agent=nova");
+
+    let resolveTurn;
+    r.textarea.value = "quick question";
+    r.setPostJsonQueue([
+      () =>
+        new Promise((resolve) => {
+          resolveTurn = () =>
+            resolve({ ok: true, status: 200, json: { user_message_id: "u-fast" } });
+        }),
+    ]);
+
+    const sendPromise = r.api.breathe(r.form);
+    await waitForComposerSending(r);
+    assert(r.form.getAttribute("aria-busy") === "true", "launch starts with aria-busy=true");
+
+    // Server already finished and emitted presence.changed with empty live list.
+    r.setLiveAgentIds([]);
+    r.api.dispatchBusEvent({
+      type: "presence.changed",
+      agent_id: "nova",
+      thread_id: "dm-nova",
+      presence: "idle",
+    });
+    for (let i = 0; i < 8; i += 1) await Promise.resolve();
+    assert(
+      r.form.getAttribute("aria-busy") === null,
+      "presence.changed settling stream with no live agent must clear aria-busy even before POST /api/turns resolves",
+    );
+
+    resolveTurn();
+    await sendPromise;
+  }
+
+  // 3. 1:1 preemption: Turn #1 stop emits presence.changed before Turn #2 launches; Turn #2 still
+  // animates cleanly during its own launch and stops when Turn #2 takes over.
+  {
+    const r = createRuntime(js78, js80);
+    r.form.setAttribute("data-composer-thread-kind", "agent");
+    r.form.removeAttribute("data-composer-thread-id");
+    r.form.setAttribute("data-composer-agent-id", "nova");
+    r.setViewSearch("?agent=nova");
+
+    let resolveFirstTurn;
+    r.textarea.value = "first";
+    r.setPostJsonQueue([
+      () =>
+        new Promise((resolve) => {
+          resolveFirstTurn = () =>
+            resolve({ ok: true, status: 200, json: { user_message_id: "u-p1" } });
+        }),
+    ]);
+    const firstTurn = r.api.breathe(r.form);
+    await waitForComposerSending(r);
+    r.setLiveAgentIds(["nova"]);
+    await r.api.refreshStream();
+    assert(r.form.getAttribute("aria-busy") === null, "Turn #1 active clears launch aria-busy");
+
+    let resolveSecondTurn;
+    r.textarea.value = "second preempting";
+    r.textarea.dispatchEvent({ type: "input" });
+    r.setPostJsonQueue([
+      () => {
+        r.setLiveAgentIds([]);
+        r.api.dispatchBusEvent({
+          type: "presence.changed",
+          agent_id: "nova",
+          thread_id: "dm-nova",
+          presence: "idle",
+        });
+        resolveFirstTurn();
+        return { ok: true, status: 200, json: { stopped: true } };
+      },
+      () =>
+        new Promise((resolve) => {
+          resolveSecondTurn = () =>
+            resolve({ ok: true, status: 200, json: { user_message_id: "u-p2" } });
+        }),
+    ]);
+    const secondTurn = r.api.breathe(r.form);
+    for (let i = 0; i < 8; i += 1) await Promise.resolve();
+    assert(
+      r.form.getAttribute("aria-busy") === "true",
+      "Turn #2 must animate comet during its own launch after /api/turns/stop finishes",
+    );
+
+    r.setLiveAgentIds(["nova"]);
+    await r.api.refreshStream();
+    assert(
+      r.form.getAttribute("aria-busy") === null,
+      "Turn #2 taking over clears launch aria-busy",
+    );
+
+    resolveSecondTurn();
+    await Promise.all([firstTurn, secondTurn]);
   }
 }
 
