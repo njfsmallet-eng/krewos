@@ -261,7 +261,7 @@ All variables below are optional and have production-ready defaults:
 | `KREWOS_LSP_ENABLED` | `1` | Enable zero-conf sandboxed LSP diagnostics and `lsp` workspace tool (`0` to disable) |
 | `KREWOS_SHELL_EXEC_WORKSPACE` | `/workspace` | Root directory for per-agent workspaces (`<workspace>/<agent_id>`) |
 | `KREWOS_SHELL_EXEC_TIMEOUT_SECS` | `600` | Per-command `shell_exec` wall-clock timeout in seconds (`1..=3600`) |
-| `KREWOS_SHELL_EXEC_OUTPUT_MAX_CHARS` | `16000` | Max combined stdout/stderr characters per `shell_exec` call (`256..=200000`) |
+| `KREWOS_SHELL_EXEC_OUTPUT_MAX_CHARS` | `16000` | Max characters per stream (`stdout` and `stderr` separately, keeping head and tail) per `shell_exec` call (`256..=200000`) |
 | `KREWOS_SHELL_EXEC_NPROC_MAX` | `2048` | `RLIMIT_NPROC` per agent sandbox UID (`1..=65536`) |
 | `KREWOS_SHELL_EXEC_UID` / `_GID` | `20001` / `10002` | Base agent sandbox UID and shared browser/workspace GID |
 | `KREWOS_MCP_UID` / `_GID` | `10001` / `10001` | Isolated UID/GID for `stdio` MCP child processes |

@@ -47,7 +47,9 @@ pub const SHELL_EXEC_TOOL_SYSTEM_HINT: &str = concat!(
     homebrew_bin_dir!(),
     "`; when telling the user how to run them from their own shell (e.g. `docker exec`), ",
     "give that full path. Only claim a command ran if you actually called shell_exec. ",
-    "Commands are killed after a timeout and long output is truncated; prefer short, non-interactive commands. ",
+    "Commands are killed after a timeout and stdout/stderr are each truncated (keeping head and tail, default 16,000 chars per stream); ",
+    "prefer short, non-interactive commands and filter verbose output upfront (e.g. `jq`, `--query`, `grep`, `head`/`tail`) ",
+    "to avoid truncation and extra round-trips. ",
     "To create or update a personal workspace skill for `/<slug>`, write `.agents/skills/<slug>/SKILL.md` ",
     "(`slug` matching `[a-zA-Z0-9_-]{1,64}`) starting with mandatory YAML frontmatter ",
     "(`---\\nname: <slug>\\ndescription: <short summary>\\n---`) where `name` exactly equals `<slug>`, ",
@@ -4490,6 +4492,24 @@ mod tests {
             );
         }
         assert!(hint.contains("never suggest"), "{hint}");
+    }
+
+    #[test]
+    fn system_hint_warns_about_per_stream_truncation_and_upfront_filtering() {
+        assert_eq!(
+            SHELL_EXEC_OUTPUT_MAX_CHARS_DEFAULT, 16_000,
+            "update SHELL_EXEC_TOOL_SYSTEM_HINT when changing SHELL_EXEC_OUTPUT_MAX_CHARS_DEFAULT"
+        );
+        let hint = SHELL_EXEC_TOOL_SYSTEM_HINT;
+        assert!(hint.contains("16,000"), "{hint}");
+        assert!(hint.contains("per stream"), "{hint}");
+        assert!(hint.contains("head and tail"), "{hint}");
+        for filter_hint in ["jq", "--query", "grep", "head"] {
+            assert!(
+                hint.contains(filter_hint),
+                "hint must encourage upfront filtering with {filter_hint}: {hint}"
+            );
+        }
     }
 
     #[test]
