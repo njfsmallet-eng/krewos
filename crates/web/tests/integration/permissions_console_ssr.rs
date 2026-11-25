@@ -249,6 +249,7 @@ fn stream_renders_clean_three_button_approval_card_without_global_or_note_field(
         diff_preview: None,
         origin_label: Some("Nyx → Helios".into()),
         suggested_matcher: Some("gh pr *".into()),
+        suggested_matchers: Vec::new(),
     }];
     bootstrap.recent_workspace_edits = vec![WorkspaceEditPillView {
         id: "wedit_12".into(),
@@ -327,6 +328,7 @@ fn stream_renders_clean_three_button_approval_card_without_global_or_note_field(
             diff_preview: None,
             origin_label: None,
             suggested_matcher: unsafe_matcher.map(str::to_string),
+            suggested_matchers: Vec::new(),
         }];
         let unsafe_html = stream_html(&unsafe_boot);
         let grant_idx = unsafe_html
@@ -362,6 +364,7 @@ fn approval_card_shows_impact_description_and_full_command_without_default_noise
             diff_preview: None,
             origin_label: None,
             suggested_matcher: None,
+            suggested_matchers: Vec::new(),
         }];
         stream_html(&boot)
     };
@@ -439,8 +442,86 @@ fn approval_card_shows_impact_description_and_full_command_without_default_noise
 #[test]
 fn web_one_click_grant_matcher_rejects_path_scripts_and_builtins() {
     assert!(is_safe_web_one_click_grant_matcher("kubectl version *"));
+    assert!(is_safe_web_one_click_grant_matcher("command -v *"));
+    assert!(is_safe_web_one_click_grant_matcher("command -V *"));
+    assert!(is_safe_web_one_click_grant_matcher("[ *"));
+    assert!(!is_safe_web_one_click_grant_matcher("command *"));
     assert!(!is_safe_web_one_click_grant_matcher("./deploy_verify.sh *"));
     assert!(!is_safe_web_one_click_grant_matcher("export *"));
+    assert!(!is_safe_web_one_click_grant_matcher("enable *"));
+    assert!(!is_safe_web_one_click_grant_matcher("bind *"));
+    assert!(!is_safe_web_one_click_grant_matcher("fc *"));
+    assert!(!is_safe_web_one_click_grant_matcher(": *"));
+    assert!(!is_safe_web_one_click_grant_matcher("true *"));
+    assert!(!is_safe_web_one_click_grant_matcher("false *"));
+}
+
+#[test]
+fn approval_card_renders_multi_grant_rules_preview_and_hides_when_any_matcher_is_unsafe() {
+    let mut boot = sample_bootstrap(CosmosView::Intimate("helios".into()));
+    boot.active_thread_id = Some("dm_helios".into());
+    boot.pending_approval_requests = vec![PermissionApprovalCardView {
+        id: "preq_multi".into(),
+        agent_id: "helios".into(),
+        thread_id: "dm_helios".into(),
+        tool_name: "shell_exec".into(),
+        vector: "shell".into(),
+        risk_tier: "tier2_external_write".into(),
+        rule_id: "default.ask".into(),
+        reason: "Requires approval by default (* → Ask).".into(),
+        arguments_pretty: "pwd -P; for p in a b; do test -e \"$p\" || exit 2; done; command -v jq"
+            .into(),
+        description: Some("Read-only workspace check".into()),
+        impact: "read_only".into(),
+        diff_preview: None,
+        origin_label: None,
+        suggested_matcher: None,
+        suggested_matchers: vec!["pwd *".into(), "test *".into(), "command -v *".into()],
+    }];
+    let html = stream_html(&boot);
+    assert!(html.contains("Always allow 3 rules"));
+    assert!(html.contains("data-permission-suggested-matchers=\"pwd *\ntest *\ncommand -v *\""));
+    let preview_idx = html
+        .find("data-permission-grant-preview")
+        .expect("grant preview container");
+    let preview_end = html[preview_idx..].find('>').expect("tag end");
+    assert!(
+        !html[preview_idx..preview_idx + preview_end].contains("hidden"),
+        "multi-grant rules preview must be visible for 3 safe matchers"
+    );
+    assert!(html.contains("<code class=\"permissions-card__grant-rule\">pwd *</code>"));
+    assert!(html.contains("<code class=\"permissions-card__grant-rule\">test *</code>"));
+    assert!(html.contains("<code class=\"permissions-card__grant-rule\">command -v *</code>"));
+
+    // Fail-closed: if ANY matcher in the list is unsafe (`bash *`), hide both button and preview!
+    let mut unsafe_boot = sample_bootstrap(CosmosView::Intimate("helios".into()));
+    unsafe_boot.active_thread_id = Some("dm_helios".into());
+    unsafe_boot.pending_approval_requests = vec![PermissionApprovalCardView {
+        id: "preq_multi_unsafe".into(),
+        agent_id: "helios".into(),
+        thread_id: "dm_helios".into(),
+        tool_name: "shell_exec".into(),
+        vector: "shell".into(),
+        risk_tier: "tier2_external_write".into(),
+        rule_id: "default.ask".into(),
+        reason: "Requires approval.".into(),
+        arguments_pretty: "pwd; bash deploy.sh".into(),
+        description: None,
+        impact: "unknown".into(),
+        diff_preview: None,
+        origin_label: None,
+        suggested_matcher: None,
+        suggested_matchers: vec!["pwd *".into(), "bash *".into()],
+    }];
+    let unsafe_html = stream_html(&unsafe_boot);
+    let grant_idx = unsafe_html
+        .find("data-permission-approve-grant")
+        .expect("grant button");
+    let grant_end = unsafe_html[grant_idx..].find('>').expect("tag end");
+    assert!(
+        unsafe_html[grant_idx..grant_idx + grant_end].contains("hidden"),
+        "multi-grant button must stay hidden if any matcher is unsafe"
+    );
 }
 
 #[test]

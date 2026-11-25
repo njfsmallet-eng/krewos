@@ -685,6 +685,41 @@
   color: var(--ink-dim);
 }
 
+.permissions-card__grant-preview {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem 0.45rem;
+  margin-top: 0.2rem;
+}
+
+.permissions-card__grant-preview[hidden] {
+  display: none;
+}
+
+.permissions-card__grant-preview-label {
+  font-size: 0.72rem;
+  color: var(--ink-dim);
+}
+
+.permissions-card__grant-rules {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.3rem;
+}
+
+.permissions-card__grant-rule {
+  padding: 0.08rem 0.42rem;
+  border-radius: calc(var(--radius) * 0.4);
+  border: 1px solid rgb(232 235 247 / 0.1);
+  background: rgb(232 235 247 / 0.05);
+  color: var(--ink);
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  line-height: 1.4;
+}
+
 .permissions-card__args {
   box-sizing: border-box;
   display: block;

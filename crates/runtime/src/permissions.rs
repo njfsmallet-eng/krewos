@@ -468,6 +468,36 @@ pub struct ToolApprovalRequestRow {
     pub updated_at_ms: i64,
 }
 
+impl ToolApprovalRequestRow {
+    /// Returns all deduplicated safe 1-click grant matchers persisted with this approval
+    /// (`checkpoint_json.suggested_matchers`, falling back to legacy `suggested_matcher`).
+    #[must_use]
+    pub fn suggested_matchers(&self) -> Vec<String> {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&self.checkpoint_json)
+            && let Some(arr) = val
+                .get("suggested_matchers")
+                .and_then(serde_json::Value::as_array)
+        {
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr.iter().filter_map(serde_json::Value::as_str) {
+                let trimmed = item.trim();
+                if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
+                    out.push(trimmed.to_string());
+                }
+            }
+            if !out.is_empty() {
+                return out;
+            }
+        }
+        self.suggested_matcher
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| vec![s.to_string()])
+            .unwrap_or_default()
+    }
+}
+
 /// Input to persist a new `pending` approval ticket.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewToolApprovalRequest {

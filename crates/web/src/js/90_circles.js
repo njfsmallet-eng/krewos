@@ -1,9 +1,8 @@
 
   /* ---- circles: form a circle, create menu, inline rename/delete — all without a reload ---- */
 
-  const CIRCLE_ORDER_KEY = "krewos.circle-order.v1";
-  let circleOrder = [];
-  let draggedCircle = null;
+  const LEGACY_CIRCLE_ORDER_KEY = "krewos.circle-order.v1";
+  let pendingScrollCircleId = null;
   let circleSnapTimer = 0;
 
   function snapCircleRowIntoView(list, targetRow) {
@@ -56,41 +55,27 @@
     list.scrollTop = Math.round(clamped / rowHeight) * rowHeight;
   }
 
-  function parseCircleOrder(value) {
-    try {
-      const order = JSON.parse(value);
-      return Array.isArray(order) && order.every((id) => typeof id === "string")
-        ? [...new Set(order)] : null;
-    } catch (_) {
-      return null;
-    }
-  }
-
-  function clearCircleDrop() {
-    for (const row of $$("[data-circle-drop]")) row.removeAttribute("data-circle-drop");
-  }
-
-  function cancelCircleDrag() {
-    if (draggedCircle) draggedCircle.removeAttribute("data-dragging");
-    draggedCircle = null;
-    clearCircleDrop();
-  }
-
-  /** Keep the user's browser preference across server-rendered navigation and refreshes. */
-  function restoreCircleOrder() {
-    cancelCircleDrag();
+  /** Quantize the circle list height and keep the freshly renamed or active circle in view. */
+  function syncCirclesList() {
     const list = $("[data-circles-list]");
-    if (!list) return;
-    const rows = new Map($$("[data-circle-row]", list).map((row) => [row.getAttribute("data-circle-id"), row]));
-    const ordered = [];
-    for (const id of circleOrder) {
-      const row = rows.get(id);
-      if (row) ordered.push(row);
-      rows.delete(id);
+    if (!list) {
+      pendingScrollCircleId = null;
+      return;
     }
-    // Missing IDs are harmless; circles created since the last save join at the end.
-    list.append(...ordered, ...rows.values());
     syncCirclesMagnet();
+    const renamedId = pendingScrollCircleId;
+    pendingScrollCircleId = null;
+    if (renamedId) {
+      const renamedRow = circleRowOf(renamedId);
+      if (
+        renamedRow &&
+        (renamedRow.parentElement === list ||
+          (typeof list.contains === "function" && list.contains(renamedRow)))
+      ) {
+        snapCircleRowIntoView(list, renamedRow);
+        return;
+      }
+    }
     const active = $("[data-circle-link][aria-current=\"page\"]", list);
     const activeRow = active ? active.closest("[data-circle-row]") : null;
     if (activeRow) {
@@ -98,83 +83,12 @@
     }
   }
 
-  function saveCircleOrder(list) {
-    circleOrder = $$("[data-circle-row]", list).map((row) => row.getAttribute("data-circle-id"));
+  function clearLegacyCircleOrder() {
     try {
-      window.localStorage.setItem(CIRCLE_ORDER_KEY, JSON.stringify(circleOrder));
+      window.localStorage.removeItem(LEGACY_CIRCLE_ORDER_KEY);
     } catch (_) {
-      // Storage can be unavailable: retain the preference for this page's lifetime.
+      // Storage can be unavailable in restricted contexts.
     }
-  }
-
-  function circleDropPosition(event) {
-    const target = event.target instanceof Element ? event.target : null;
-    const list = target ? target.closest("[data-circles-list]") : null;
-    if (!draggedCircle || !list || draggedCircle.parentElement !== list) return null;
-    let row = target.closest("[data-circle-row]");
-    if (row === draggedCircle) return null;
-    if (!row) {
-      const rows = $$("[data-circle-row]", list).filter((item) => item !== draggedCircle);
-      row = rows.find((item) => {
-        const box = item.getBoundingClientRect();
-        return event.clientY < box.top + box.height / 2;
-      }) || rows[rows.length - 1];
-    }
-    if (!row) return null;
-    const box = row.getBoundingClientRect();
-    return { list, row, before: event.clientY < box.top + box.height / 2 };
-  }
-
-  function wireCircleOrder() {
-    try {
-      circleOrder = parseCircleOrder(window.localStorage.getItem(CIRCLE_ORDER_KEY)) || [];
-    } catch (_) {
-      circleOrder = [];
-    }
-    restoreCircleOrder();
-    window.addEventListener("storage", (event) => {
-      if (event.key !== CIRCLE_ORDER_KEY && event.key !== null) return;
-      const order = event.newValue === null ? [] : parseCircleOrder(event.newValue);
-      if (order === null) return;
-      circleOrder = order;
-      restoreCircleOrder();
-    });
-    document.addEventListener("dragstart", (event) => {
-      const target = event.target instanceof Element ? event.target : null;
-      const link = target ? target.closest("[data-circle-link]") : null;
-      const row = link ? link.closest("[data-circle-row]") : null;
-      if (!row || !event.dataTransfer) return;
-      if ($("[data-circle-rename-form]:not([hidden])", row)) {
-        event.preventDefault();
-        return;
-      }
-      cancelCircleDrag();
-      draggedCircle = row;
-      row.setAttribute("data-dragging", "");
-      event.dataTransfer.effectAllowed = "move";
-      event.dataTransfer.setData("text/plain", row.getAttribute("data-circle-id"));
-    });
-    document.addEventListener("dragover", (event) => {
-      clearCircleDrop();
-      const position = circleDropPosition(event);
-      if (!position) return;
-      event.preventDefault();
-      if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
-      position.row.setAttribute("data-circle-drop", position.before ? "before" : "after");
-    });
-    document.addEventListener("drop", (event) => {
-      const position = circleDropPosition(event);
-      if (position) {
-        event.preventDefault();
-        position.list.insertBefore(draggedCircle, position.before ? position.row : position.row.nextElementSibling);
-        saveCircleOrder(position.list);
-      }
-      cancelCircleDrag();
-    });
-    document.addEventListener("dragend", cancelCircleDrag);
-    document.addEventListener("dragleave", (event) => {
-      if (!event.relatedTarget) clearCircleDrop();
-    });
   }
 
   function clearCircleFormError(form) {
@@ -785,8 +699,11 @@
     row.removeAttribute("aria-busy");
     delete row.dataset.circleSubmitting;
     if (reply.ok) {
+      const renamedId = row.getAttribute("data-circle-id") || null;
       closeCircleRename(row);
+      pendingScrollCircleId = renamedId;
       await refreshView();
+      if (pendingScrollCircleId === renamedId) pendingScrollCircleId = null;
       return;
     }
     // Refused (too few/many members, too long, forbidden words…): keep what was chosen so it can be fixed.
@@ -1041,7 +958,8 @@
   function wireCircles() {
     lastMeridianToolPanel = loadRememberedMeridianToolPanel();
     syncMeridianShortcutCue();
-    wireCircleOrder();
+    clearLegacyCircleOrder();
+    syncCirclesList();
     document.addEventListener("pointermove", syncMeridianBackdropHover);
     document.addEventListener("pointerleave", clearMeridianBackdropHover);
     window.addEventListener("blur", clearMeridianBackdropHover);
@@ -1123,11 +1041,6 @@
       "keydown",
       (event) => {
         if (event.key !== "Escape" || event.defaultPrevented) return;
-        if (draggedCircle) {
-          event.preventDefault();
-          cancelCircleDrag();
-          return;
-        }
         const target = event.target instanceof Element ? event.target : null;
         const renaming = target ? target.closest("[data-circle-rename-form]") : null;
         const row = renaming ? renaming.closest("[data-circle-row]") : null;

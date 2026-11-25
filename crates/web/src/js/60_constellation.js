@@ -149,7 +149,7 @@
         : "";
     const cullNow = typeof performance !== "undefined" ? performance.now() : 0;
     if (projSig !== "" && projSig === lastPlaceSig && stars[0] === lastStarFirst) {
-      if (cullNow - lastLabelCullStamp >= 120 && mode === "field" && !$("[data-dragging]", field)) {
+      if (cullNow - lastLabelCullStamp >= 120 && mode === "field") {
         lastLabelCullStamp = cullNow;
         cullLabels(stars);
       }
@@ -222,7 +222,7 @@
       lastPlaceSig = projSig;
       lastStarFirst = stars[0];
     }
-    if (cullNow - lastLabelCullStamp >= 120 && mode === "field" && !$("[data-dragging]", field)) {
+    if (cullNow - lastLabelCullStamp >= 120 && mode === "field") {
       lastLabelCullStamp = cullNow;
       cullLabels(stars);
     }
@@ -475,7 +475,7 @@
     orreryView()?.previewCouncil(null);
     orreryView()?.lightCircle(null, false);
     if (typeof syncActiveGenesisPreview === "function") syncActiveGenesisPreview();
-    restoreCircleOrder();
+    syncCirclesList();
     settleCamera();
     markSkyActive();
     wakeOrrery();

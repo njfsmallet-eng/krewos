@@ -1013,6 +1013,8 @@ async fn execute_one_agent_tool(
                     );
                 }
                 let scrubbed_matcher = eval.suggested_matcher.as_deref().map(redact);
+                let scrubbed_matchers: Vec<String> =
+                    eval.suggested_matchers.iter().map(|m| redact(m)).collect();
                 let scrubbed_breakdown: Vec<crate::permissions::engine::SubcommandEvaluation> =
                     eval.subcommand_breakdown
                         .into_iter()
@@ -1027,6 +1029,7 @@ async fn execute_one_agent_tool(
                         .collect();
                 let checkpoint = serde_json::json!({
                     "origin_agent_name": perm_ctx.origin_agent_name.clone(),
+                    "suggested_matchers": scrubbed_matchers,
                     "subcommand_breakdown": scrubbed_breakdown,
                     "prior_batch_tools": perm_ctx.prior_batch_tools,
                     "skipped_batch_tools": perm_ctx.remaining_batch_tools,

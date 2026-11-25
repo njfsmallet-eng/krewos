@@ -219,6 +219,9 @@ pub fn is_safe_web_one_click_grant_matcher(raw: &str) -> bool {
     if norm.is_empty() || norm == "*" {
         return false;
     }
+    if matches!(norm.as_str(), "command -v *" | "command -V *" | "[ *") {
+        return true;
+    }
     let Some(prefix) = norm.strip_suffix(" *") else {
         return false;
     };
@@ -227,9 +230,9 @@ pub fn is_safe_web_one_click_grant_matcher(raw: &str) -> bool {
         || prefix.contains('*')
         || prefix.contains('?')
         || prefix.contains('[')
+        || prefix.contains('{')
         || prefix.contains('$')
-        || prefix.contains('\n')
-        || prefix.contains('\r')
+        || prefix.chars().any(char::is_control)
     {
         return false;
     }
@@ -279,6 +282,31 @@ pub fn is_safe_web_one_click_grant_matcher(raw: &str) -> bool {
             | "nice"
             | "timeout"
             | "watch"
+            | "trap"
+            | "alias"
+            | "enable"
+            | "bind"
+            | "fc"
+            | ":"
+            | "true"
+            | "false"
+            | "exit"
+            | "return"
+            | "break"
+            | "continue"
+            | "shift"
+            | "set"
+            | "shopt"
+            | "local"
+            | "declare"
+            | "typeset"
+            | "readonly"
+            | "unset"
+            | ":redirect"
+            | ":redirect_in"
+            | ":assign"
+            | "(("
+            | "[["
     )
 }
 
@@ -474,18 +502,54 @@ pub fn permission_approval_card(
         .unwrap_or_default();
     let approve_path = permission_approval_approve_api_path(&req.id);
     let reject_path = permission_approval_reject_api_path(&req.id);
-    let safe_matcher = req
-        .suggested_matcher
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .map(normalize_web_cmd_matcher)
-        .filter(|m| is_safe_web_one_click_grant_matcher(m));
-    let has_safe_grant = safe_matcher.is_some();
-    let suggested_matcher_attr = safe_matcher.clone().unwrap_or_default();
-    let always_allow_label = match &safe_matcher {
-        Some(m) => format!("Always allow \"{m}\""),
-        None => "Always allow".to_string(),
+    let raw_grant_candidates: Vec<String> = if !req.suggested_matchers.is_empty() {
+        req.suggested_matchers
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(normalize_web_cmd_matcher)
+            .collect()
+    } else {
+        req.suggested_matcher
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| vec![normalize_web_cmd_matcher(s)])
+            .unwrap_or_default()
     };
+    let mut safe_matchers: Vec<String> = Vec::new();
+    let all_candidates_safe = !raw_grant_candidates.is_empty()
+        && raw_grant_candidates
+            .iter()
+            .all(|m| is_safe_web_one_click_grant_matcher(m));
+    if all_candidates_safe {
+        for m in raw_grant_candidates {
+            if !safe_matchers.contains(&m) {
+                safe_matchers.push(m);
+            }
+        }
+    }
+    let has_safe_grant = !safe_matchers.is_empty();
+    let has_multi_grant = safe_matchers.len() >= 2;
+    let suggested_matcher_attr = if safe_matchers.len() == 1 {
+        safe_matchers[0].clone()
+    } else {
+        String::new()
+    };
+    let suggested_matchers_attr = safe_matchers.join("\n");
+    let always_allow_label = match safe_matchers.as_slice() {
+        [only] => format!("Always allow \"{only}\""),
+        many if many.len() >= 2 => format!("Always allow {} rules", many.len()),
+        _ => "Always allow".to_string(),
+    };
+    let grant_preview_pills = safe_matchers
+        .iter()
+        .map(|matcher| {
+            view! {
+                <code class="permissions-card__grant-rule">{matcher.clone()}</code>
+            }
+        })
+        .collect_view();
     let origin = req.origin_label.clone().unwrap_or_default();
     let has_origin = !origin.is_empty();
     let (impact_token, impact_label) = approval_impact_badge(&req.impact);
@@ -553,6 +617,7 @@ pub fn permission_approval_card(
                 data-permission-approve-path=approve_path
                 data-permission-reject-path=reject_path
                 data-permission-suggested-matcher=suggested_matcher_attr
+                data-permission-suggested-matchers=suggested_matchers_attr
             >
                 <textarea
                     rows="1"
@@ -572,6 +637,17 @@ pub fn permission_approval_card(
                 {specific_reason.map(|why| view! {
                     <p class="permissions-card__reason" data-permission-reason>{why}</p>
                 })}
+
+                <div
+                    class="permissions-card__grant-preview"
+                    data-permission-grant-preview
+                    hidden=!has_multi_grant
+                >
+                    <span class="permissions-card__grant-preview-label">"Rules:"</span>
+                    <div class="permissions-card__grant-rules">
+                        {grant_preview_pills}
+                    </div>
+                </div>
 
                 <div class="permissions-card__controls">
                     <div class="permissions-card__primary-actions">

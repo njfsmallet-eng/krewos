@@ -191,9 +191,18 @@ fn approval_row_to_card_view(
         })
         .unwrap_or_else(|| req.arguments_json.clone());
 
-    let safe_suggested_matcher = req
-        .suggested_matcher
-        .filter(|m| crate::permissions::shell_parser::is_safe_one_click_grant_matcher(m));
+    let raw_matchers = req.suggested_matchers();
+    let safe_suggested_matchers: Vec<String> = if !raw_matchers.is_empty()
+        && raw_matchers
+            .iter()
+            .all(|m| crate::permissions::shell_parser::is_safe_one_click_grant_matcher(m))
+    {
+        raw_matchers
+    } else {
+        Vec::new()
+    };
+    let safe_suggested_matcher =
+        (safe_suggested_matchers.len() == 1).then(|| safe_suggested_matchers[0].clone());
 
     PermissionApprovalCardView {
         id: req.id,
@@ -210,6 +219,7 @@ fn approval_row_to_card_view(
         diff_preview: None,
         origin_label,
         suggested_matcher: safe_suggested_matcher,
+        suggested_matchers: safe_suggested_matchers,
     }
 }
 

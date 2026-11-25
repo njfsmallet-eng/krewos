@@ -4205,3 +4205,183 @@ async fn workspace_journal_entry_api_and_ui_diff_fragment_return_scrubbed_full_d
     assert!(!ui_html.contains("data-diff-context-toggle"));
     assert!(!ui_html.contains("data-diff-wrap-toggle"));
 }
+
+#[tokio::test]
+async fn compound_for_loop_parks_with_multi_grant_and_atomic_approval_unlocks_subsequent_runs() {
+    let (base_state, _clock, dir) = test_state_with_workspace();
+    let casey_id = create_agent_in_store(&base_state, "Casey").await;
+    let agent_ws = dir.path().join("workspace").join(&casey_id);
+    std::fs::create_dir_all(&agent_ws).expect("agent ws");
+
+    // Cross-platform compound `for` loop exercising `for ... in ...; do ... "$p" ... || exit 2; done` + `command -v`.
+    let compound_cmd = "pwd; for p in a b; do test -n \"$p\" || exit 2; done; command -v echo";
+
+    let state = base_state.with_ingress_stub_sequential_replies_and_tools(
+        vec![
+            "Checking workspace health with compound for loop.".into(),
+            "First compound check finished.".into(),
+            String::new(),
+            "Second compound check ran automatically.".into(),
+        ],
+        vec![
+            Some(ToolCallRequest {
+                call_id: "call_for_1".into(),
+                tool_name: SHELL_EXEC_TOOL_NAME.into(),
+                arguments: json!({
+                    "command": compound_cmd,
+                    "description": "Read-only check across paths"
+                }),
+            }),
+            None,
+            Some(ToolCallRequest {
+                call_id: "call_for_2".into(),
+                tool_name: SHELL_EXEC_TOOL_NAME.into(),
+                arguments: json!({
+                    "command": compound_cmd,
+                    "description": "Read-only check across paths"
+                }),
+            }),
+            None,
+        ],
+    );
+    let router = store_api_test_router(state.clone());
+
+    // 1. First turn parks cleanly with `default.ask` (NOT `shell.unparsed_syntax`) and 3 safe matchers!
+    let resp1 = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/turns")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({ "agent_id": casey_id, "message": "Run check 1" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp1.status(), StatusCode::OK);
+
+    let pending = state
+        .call_store(|store| {
+            store.list_tool_approval_requests(None, Some(ToolApprovalStatus::Pending), 10)
+        })
+        .await
+        .unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].rule_id, "default.ask");
+    assert_eq!(pending[0].suggested_matcher, None);
+    assert_eq!(
+        pending[0].suggested_matchers(),
+        vec!["pwd *", "test *", "command -v *"]
+    );
+    let appr_id = pending[0].id.clone();
+
+    // 2. Rejecting an unsafe multi-grant (`bash *`) fails closed (400) and keeps approval pending with 0 rules!
+    let bad_multi = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/permissions/approvals/{appr_id}/approve"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "grants": [
+                            { "matcher": "pwd *", "ttl": "agent_permanent" },
+                            { "matcher": "bash *", "ttl": "agent_permanent" }
+                        ]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_multi.status(), StatusCode::BAD_REQUEST);
+    let still_pending = state
+        .call_store(|store| {
+            store.list_tool_approval_requests(None, Some(ToolApprovalStatus::Pending), 10)
+        })
+        .await
+        .unwrap();
+    assert_eq!(still_pending.len(), 1);
+
+    // 3. Approving with atomic multi-grant saves all 3 rules in one SQLite transaction!
+    let good_multi = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/permissions/approvals/{appr_id}/approve"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "grants": [
+                            { "matcher": "pwd *", "ttl": "agent_permanent" },
+                            { "matcher": "test *", "ttl": "agent_permanent" },
+                            { "matcher": "command -v *", "ttl": "agent_permanent" }
+                        ]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(good_multi.status(), StatusCode::OK);
+
+    let mut saw_first = false;
+    for _ in 0..160 {
+        let msgs = {
+            let id = casey_id.clone();
+            state
+                .call_store(move |store| {
+                    let Some(t) = store.agent_dm_thread(&id)? else {
+                        return Ok(Vec::new());
+                    };
+                    store.list_messages_for_thread(&t.id)
+                })
+                .await
+                .unwrap()
+        };
+        if msgs
+            .iter()
+            .any(|m| m.body.contains("First compound check finished."))
+        {
+            saw_first = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(saw_first, "approved compound check must complete");
+    state.wait_for_dm_turns_idle(None, Some(&casey_id)).await;
+
+    // 4. Second turn running the exact same compound `for` loop executes immediately without parking!
+    let resp2 = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/turns")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({ "agent_id": casey_id, "message": "Run check 2" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp2.status(), StatusCode::OK);
+    let pending_after = state
+        .call_store(|store| {
+            store.list_tool_approval_requests(None, Some(ToolApprovalStatus::Pending), 10)
+        })
+        .await
+        .unwrap();
+    assert!(
+        pending_after.is_empty(),
+        "second compound `for` run must execute automatically without parking: {pending_after:?}"
+    );
+}

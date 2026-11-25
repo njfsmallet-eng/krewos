@@ -278,35 +278,6 @@
   padding-right: 2.15rem;
 }
 
-[data-scripted] .circles__link[draggable="true"] {
-  cursor: grab;
-}
-
-.circles__row[data-dragging] {
-  opacity: 0.4;
-}
-
-.circles__row[data-dragging] .circles__link {
-  cursor: grabbing;
-}
-
-.circles__row[data-circle-drop]::after {
-  content: "";
-  position: absolute;
-  inset-inline: 0.4rem;
-  height: 2px;
-  background: var(--ink);
-  pointer-events: none;
-}
-
-.circles__row[data-circle-drop="before"]::after {
-  top: -2px;
-}
-
-.circles__row[data-circle-drop="after"]::after {
-  bottom: -2px;
-}
-
 /* A meridian station is a flex row: it must still honour `hidden` while the other one shows. */
 .circles__link[hidden],
 .circles__rename-form[hidden] {

@@ -107,6 +107,8 @@ pub struct ApproveToolRequestBody {
     pub edited_arguments: Option<Value>,
     #[serde(default)]
     pub grant: Option<ApprovalGrantBody>,
+    #[serde(default)]
+    pub grants: Vec<ApprovalGrantBody>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -151,6 +153,11 @@ fn scrub_policy_evaluation(
     }
     eval.reason = redactor.redact_text(&eval.reason);
     eval.suggested_matcher = eval.suggested_matcher.map(|m| redactor.redact_text(&m));
+    eval.suggested_matchers = eval
+        .suggested_matchers
+        .into_iter()
+        .map(|m| redactor.redact_text(&m))
+        .collect();
     eval.subcommand_breakdown = eval
         .subcommand_breakdown
         .into_iter()
@@ -736,8 +743,20 @@ pub async fn post_api_approval_approve(
         return api_error(StatusCode::BAD_REQUEST, "hard_deny_violation", safe_reason);
     }
 
+    const MAX_APPROVAL_MULTI_GRANTS: usize = 32;
     let redactor = VaultRedactor::new(&secrets);
-    let optional_grant_rule = if let Some(grant) = payload.grant {
+    let raw_grants: Vec<ApprovalGrantBody> =
+        payload.grant.into_iter().chain(payload.grants).collect();
+    if raw_grants.len() > MAX_APPROVAL_MULTI_GRANTS {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "too_many_approval_grants",
+            format!("at most {MAX_APPROVAL_MULTI_GRANTS} rules may be granted in one approval"),
+        );
+    }
+    let mut grant_rules: Vec<NewPermissionRule> = Vec::with_capacity(raw_grants.len());
+    let mut seen_grant_matchers: BTreeSet<String> = BTreeSet::new();
+    for grant in raw_grants {
         let raw_matcher = grant.matcher.trim();
         if raw_matcher.is_empty() || raw_matcher.starts_with("hard_deny.") {
             return api_error(
@@ -761,6 +780,9 @@ pub async fn post_api_approval_approve(
                 "permission matcher must not contain raw Vault secret material",
             );
         }
+        if !seen_grant_matchers.insert(matcher.clone()) {
+            continue;
+        }
         let (grant_tid, expires_at_ms) = match grant.ttl.as_deref().map(str::trim) {
             Some("thread_1h" | "1h") => (
                 Some(req.thread_id.clone()),
@@ -773,7 +795,7 @@ pub async fn post_api_approval_approve(
             Some("24h") => (None, Some(now_ms.saturating_add(86_400_000))),
             _ => (None, None),
         };
-        Some(NewPermissionRule {
+        grant_rules.push(NewPermissionRule {
             scope: PermissionScope::Agent(req.agent_id.clone()),
             vector: PermissionVector::Shell,
             matcher,
@@ -782,10 +804,8 @@ pub async fn post_api_approval_approve(
             expires_at_ms,
             source: "approval_grant".into(),
             description: None,
-        })
-    } else {
-        None
-    };
+        });
+    }
 
     let scrubbed_args_value = if redactor.is_empty() {
         effective_args.clone()
@@ -805,12 +825,12 @@ pub async fn post_api_approval_approve(
 
     let claimed = state
         .call_store(move |store| {
-            store.resolve_tool_approval_and_optional_rule_with_outbox(
+            store.resolve_tool_approval_and_rules_with_outbox(
                 &appr_id_for_claim,
                 resolution_status,
                 edited_json_scrubbed.as_deref(),
                 None,
-                optional_grant_rule.as_ref(),
+                &grant_rules,
                 now_ms,
             )
         })

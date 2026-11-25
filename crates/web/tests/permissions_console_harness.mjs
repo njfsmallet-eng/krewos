@@ -1484,6 +1484,97 @@ async function main() {
     composerEl,
     "resolving last waiting card via mouse click must return focus to Breathe a message…",
   );
+
+  // --- 6. Multi-grant approval card (`Always allow N rules` + preview hiding on command edit) ---
+  const multiCmd = "pwd -P; test -d /workspace; command -v jq";
+  const multiCard = el(
+    h.docRoot,
+    "article",
+    {
+      class: "utterance utterance--agent vault-card permissions-card",
+      "data-permission-approval-card": true,
+      "data-permission-approval-id": "preq-multi-grant",
+    },
+    [
+      el(
+        h.docRoot,
+        "div",
+        {
+          "data-permission-approve-path": "/api/permissions/approvals/preq-multi-grant/approve",
+          "data-permission-reject-path": "/api/permissions/approvals/preq-multi-grant/reject",
+          "data-permission-suggested-matcher": "",
+          "data-permission-suggested-matchers": "pwd *\ntest *\ncommand -v *",
+        },
+        [
+          el(h.docRoot, "textarea", {
+            "data-permission-approval-args": true,
+            "data-permission-initial-args": multiCmd,
+            value: multiCmd,
+          }),
+          el(h.docRoot, "div", { "data-permission-grant-preview": true }, [
+            el(h.docRoot, "code", { textContent: "pwd *" }),
+            el(h.docRoot, "code", { textContent: "test *" }),
+            el(h.docRoot, "code", { textContent: "command -v *" }),
+          ]),
+          el(h.docRoot, "button", {
+            type: "button",
+            "data-permission-approve-once": true,
+            textContent: "Approve once",
+          }),
+          el(h.docRoot, "button", {
+            type: "button",
+            "data-permission-approve-grant": true,
+            textContent: "Always allow 3 rules",
+          }),
+          el(h.docRoot, "button", {
+            type: "button",
+            "data-permission-reject": true,
+            textContent: "Reject",
+          }),
+        ],
+      ),
+    ],
+  );
+  h.streamEl.appendChild(multiCard);
+  h.notifyAddedNode(multiCard);
+
+  const multiArgs = multiCard.querySelector("[data-permission-approval-args]");
+  const multiGrantBtn = multiCard.querySelector("button[data-permission-approve-grant]");
+  const multiPreview = multiCard.querySelector("[data-permission-grant-preview]");
+  assert.equal(multiGrantBtn.hidden, false);
+  assert.equal(multiPreview.hidden, false);
+
+  // Editing the command invalidates all pre-computed grants and hides both button + preview pills:
+  multiArgs.value = `${multiCmd}; whoami`;
+  await h.dispatchDoc("input", { target: multiArgs });
+  assert.equal(multiGrantBtn.hidden, true, "editing command must hide Always allow N rules");
+  assert.equal(multiPreview.hidden, true, "editing command must hide rule preview pills");
+
+  // Reverting the edit restores both button + preview pills:
+  multiArgs.value = multiCmd;
+  await h.dispatchDoc("input", { target: multiArgs });
+  assert.equal(multiGrantBtn.hidden, false, "reverting edit must restore Always allow N rules");
+  assert.equal(multiPreview.hidden, false, "reverting edit must restore rule preview pills");
+
+  // Clicking `Always allow 3 rules` submits atomic `grants` array (and `grant: null`):
+  let capturedGrantBody = null;
+  let capturedGrantUrl = null;
+  h.onNextPost(async (url, payload) => {
+    capturedGrantUrl = url;
+    capturedGrantBody = payload;
+    return { ok: true, status: 200, json: { ok: true } };
+  });
+  await h.dispatchDoc("click", { target: multiGrantBtn, button: 0 });
+  assert.equal(capturedGrantUrl, "/api/permissions/approvals/preq-multi-grant/approve");
+  assert.deepEqual(JSON.parse(JSON.stringify(capturedGrantBody)), {
+    edited_command: null,
+    grant: null,
+    grants: [
+      { matcher: "pwd *", ttl: "agent_permanent" },
+      { matcher: "test *", ttl: "agent_permanent" },
+      { matcher: "command -v *", ttl: "agent_permanent" },
+    ],
+  });
 }
 
 await main();

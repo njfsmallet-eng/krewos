@@ -620,6 +620,7 @@ fn new_agent_entry() -> AnyView {
             href="#genesis-ritual"
             class="circles__create-item meridian__station"
             data-circles-create-agent
+            draggable="false"
         >
             <span class="meridian__glyph-slot" inner_html=SPARK_GLYPH></span>
             {inscription("New agent".to_string())}
@@ -713,8 +714,8 @@ fn circle_council_slot(
 pub fn circles_nav(bootstrap: &ShellBootstrap) -> impl IntoView + use<> {
     let field_current = bootstrap.view == CosmosView::Field;
     let rows = bootstrap
-        .circles
-        .iter()
+        .sorted_circles()
+        .into_iter()
         .map(|circle| circle_row(bootstrap, circle))
         .collect_view();
     let members = bootstrap
@@ -758,6 +759,7 @@ pub fn circles_nav(bootstrap: &ShellBootstrap) -> impl IntoView + use<> {
                     href="/"
                     class="circles__field meridian__station"
                     data-view-link="field"
+                    draggable="false"
                     aria-current=field_current.then_some("page")
                 >
                     <span class="meridian__glyph-slot" inner_html=POLE_GLYPH></span>
@@ -777,6 +779,7 @@ pub fn circles_nav(bootstrap: &ShellBootstrap) -> impl IntoView + use<> {
                             href="#circle-form"
                             class="circles__create-item meridian__station"
                             data-circles-create-circle
+                            draggable="false"
                         >
                             <span class="meridian__glyph-slot" inner_html=SEED_GLYPH></span>
                             {inscription("New circle".to_string())}
@@ -1082,7 +1085,7 @@ fn circle_row(bootstrap: &ShellBootstrap, circle: &CircleSummary) -> impl IntoVi
             <a
                 href=circle_href(&circle.id)
                 data-circle-link
-                draggable="true"
+                draggable="false"
                 aria-current=current.then_some("page")
                 class="circles__link meridian__station"
             >

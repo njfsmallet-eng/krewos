@@ -61,6 +61,7 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 unicode-normalization = "0.1"
 deunicode = "1"
 regex = "1"
+brush-parser = "0.4"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 
 [target.'cfg(unix)'.dependencies]

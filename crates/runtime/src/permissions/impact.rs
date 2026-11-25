@@ -189,13 +189,19 @@ const READ_ONLY_PROGRAMS: &[&str] = &[
     "jobs",
     "local",
     "declare",
+    "typeset",
+    "readonly",
     "read",
     "export",
     "set",
+    "shopt",
     "unset",
     "shift",
     "return",
     "exit",
+    "break",
+    "continue",
+    ":",
     "ldd",
     "envsubst",
     "top",
@@ -307,10 +313,10 @@ fn classify_subcommand(sub: &ParsedSubcommand) -> SubImpact {
     }
     let program = sub.program.as_str();
     match program {
-        ":assign" | ":redirect" | ":redirect_in" => return SubImpact::Neutral,
+        ":assign" | ":redirect" | ":redirect_in" | "((" => return SubImpact::Neutral,
         _ => {}
     }
-    if program.contains(['$', '`', '*', '?']) {
+    if sub.has_dynamic_command_name || program.contains(['$', '`', '*', '?']) {
         return SubImpact::Unknown;
     }
     if program.contains('/') && !is_system_bin_path(program) {
@@ -937,6 +943,15 @@ mod tests {
                 "cd sub && ls",
                 "jq '.items[]' data.json",
                 "gzip -dc logs.gz | tail",
+                "for c in a b; do echo $c; done",
+                "for (( i=0; i<3; i++ )); do echo \"$i\"; done",
+                "select item in a b; do echo \"$item\"; break; done",
+                "case \"$x\" in a|b) pwd ;; *) date ;; esac",
+                "[[ -d src && ! -L src ]] && ls -la",
+                "(( count += 1 )); echo ok",
+                "check_dir() { test -d \"$1\"; }; check_dir src",
+                "for p in a b; do echo \"$p\"; done 2>/dev/null",
+                r#"pwd -P; date -u +%Y%m%dT%H%M%SZ; ps -eo pid,ppid,lstart,comm | grep -E 'gitlab_work|(^| )git( |$)|cargo|PID'; for p in /workspace /workspace/casey /workspace/casey/tooling; do test ! -L "$p" && test ! -e "$p/.git" || exit 2; done; test ! -e ./.git && test ! -e /workspace/.git; test -x /workspace/casey/target/debug/gitlab_workspace_sync; command -v flock; command -v jq"#,
             ],
         );
     }
@@ -984,6 +999,9 @@ mod tests {
                 "kubectl get pods | xargs kubectl delete pod",
                 "bash -c 'mkdir -p out'",
                 "mkdir -p out",
+                "for c in a b; do echo $c; done > out.txt",
+                "case \"$x\" in a) rm -rf build ;; *) ls ;; esac",
+                "deploy() { mkdir -p \"$1\"; }; deploy dist",
             ],
         );
     }
@@ -1001,7 +1019,6 @@ mod tests {
                 "make build",
                 "kubectl exec -it api-0 -- sh",
                 "$CMD --flag",
-                "for c in a b; do echo $c; done",
                 "FOO=1",
                 "awk '{ system(\"rm x\") }'",
                 "cargo test",

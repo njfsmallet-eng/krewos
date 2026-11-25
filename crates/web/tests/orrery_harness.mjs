@@ -2343,7 +2343,7 @@ if (craftPersonaSeed("#123", "sun", 0.5, null, null, 0) !== "#123") {
     }),
     syncMeridianToolStations: () => {},
     syncActiveGenesisPreview: () => {},
-    restoreCircleOrder: () => {},
+    syncCirclesList: () => {},
     clearLitRings: () => {},
     wakeOrrery: () => {},
     pinStream: () => {},

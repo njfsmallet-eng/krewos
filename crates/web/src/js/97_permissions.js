@@ -721,27 +721,43 @@
     }
   }
 
+  function readSuggestedGrantMatchers(formBox) {
+    if (!formBox) return [];
+    const rawList = (formBox.getAttribute("data-permission-suggested-matchers") || "").trim();
+    if (rawList) {
+      const seen = new Set();
+      const out = [];
+      for (const line of rawList.split("\n")) {
+        const m = line.trim();
+        if (!m || m === "*" || seen.has(m)) continue;
+        seen.add(m);
+        out.push(m);
+      }
+      return out;
+    }
+    const single = (formBox.getAttribute("data-permission-suggested-matcher") || "").trim();
+    if (!single || single === "*") return [];
+    return [single];
+  }
+
   function syncApprovalGrantButtonVisibility(card) {
     if (!card) return;
     const formBox = $("[data-permission-approve-path]", card);
     if (!formBox) return;
     const grantBtn = $("[data-permission-approve-grant]", formBox);
-    if (!grantBtn) return;
-    const suggestedMatcher = (
-      formBox.getAttribute("data-permission-suggested-matcher") || ""
-    ).trim();
-    if (!suggestedMatcher || suggestedMatcher === "*") {
-      grantBtn.hidden = true;
+    const previewEl = $("[data-permission-grant-preview]", formBox);
+    const matchers = readSuggestedGrantMatchers(formBox);
+    if (matchers.length === 0) {
+      if (grantBtn) grantBtn.hidden = true;
+      if (previewEl) previewEl.hidden = true;
       return;
     }
     const argsEl = $("[data-permission-approval-args]", formBox);
-    if (!argsEl) {
-      grantBtn.hidden = false;
-      return;
-    }
-    const initialCmd = (argsEl.getAttribute("data-permission-initial-args") || "").trim();
-    const currentCmd = argsEl.value.trim();
-    grantBtn.hidden = currentCmd !== initialCmd;
+    const edited = argsEl
+      ? argsEl.value.trim() !== (argsEl.getAttribute("data-permission-initial-args") || "").trim()
+      : false;
+    if (grantBtn) grantBtn.hidden = edited;
+    if (previewEl) previewEl.hidden = edited || matchers.length < 2;
   }
 
   async function resolveApprovalCard(button, actionKind) {
@@ -753,9 +769,7 @@
 
     const approvePath = formBox.getAttribute("data-permission-approve-path") || "";
     const rejectPath = formBox.getAttribute("data-permission-reject-path") || "";
-    const suggestedMatcher = (
-      formBox.getAttribute("data-permission-suggested-matcher") || ""
-    ).trim();
+    const suggestedMatchers = readSuggestedGrantMatchers(formBox);
     const argsEl = $("[data-permission-approval-args]", formBox);
     const alertEl = $("[data-permission-approval-error]", formBox);
     const transientEl = $("[data-permission-approval-transient-error]", formBox);
@@ -805,25 +819,32 @@
     }
     const editedCommand = rawCmd !== initialCmd ? rawCmd : null;
 
-    let grant = null;
+    const body = {
+      edited_command: editedCommand,
+      grant: null,
+    };
     if (actionKind === "grant") {
-      if (!suggestedMatcher || suggestedMatcher === "*" || editedCommand !== null) {
+      if (suggestedMatchers.length === 0 || editedCommand !== null) {
         syncApprovalGrantButtonVisibility(card);
         return;
       }
-      grant = {
-        matcher: suggestedMatcher,
-        ttl: "agent_permanent",
-      };
+      if (suggestedMatchers.length === 1) {
+        body.grant = {
+          matcher: suggestedMatchers[0],
+          ttl: "agent_permanent",
+        };
+      } else {
+        body.grants = suggestedMatchers.map((matcher) => ({
+          matcher,
+          ttl: "agent_permanent",
+        }));
+      }
     }
 
     card.setAttribute("data-pending", "");
     card.hidden = true;
     try {
-      const reply = await postJson(approvePath, {
-        edited_command: editedCommand,
-        grant,
-      });
+      const reply = await postJson(approvePath, body);
       if (reply.ok || reply.status === 409) {
         card.remove();
         if (

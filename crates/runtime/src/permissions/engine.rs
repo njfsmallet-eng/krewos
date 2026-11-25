@@ -3,11 +3,16 @@
 //! Shared identically between `Gateway` tool execution, `ToolOffer` construction, and the
 //! live **Test / Simulate** bar inside the Meridian `Permissions` station.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::shell_parser::{ParsedSubcommand, ShellParseOutcome, parse_shell_command};
-use super::{PermissionEffect, PermissionRuleRow, PermissionScope, PermissionVector, RiskTier};
+use super::shell_parser::{
+    ParsedSubcommand, ShellParseOutcome, canonical_command_line_for_argv,
+    deny_probe_lines_for_argv, parse_shell_command, program_basename_str,
+};
+use super::{PermissionEffect, PermissionRuleRow, PermissionVector, RiskTier};
 
 /// Complete input snapshot for deterministic evaluation of one tool call (zero I/O).
 #[derive(Debug, Clone)]
@@ -42,8 +47,12 @@ pub struct PolicyEvaluation {
     pub reason: String,
     /// True when enforced by a padlocked system `Hard Deny` invariant.
     pub locked_system_rule: bool,
-    /// Suggested secret-free matcher string for 1-click `Always allow` on `Ask` cards.
+    /// Suggested secret-free matcher string for 1-click `Always allow` on single-rule `Ask` cards.
     pub suggested_matcher: Option<String>,
+    /// All deduplicated secret-free matcher strings for 1-click `Always allow` on compound `Ask` cards
+    /// (non-empty only when every `Ask` sub-command has a safe matcher).
+    #[serde(default)]
+    pub suggested_matchers: Vec<String>,
     /// Non-empty for `shell_exec` / `terminal(send)` calls: one entry per parsed sub-command.
     pub subcommand_breakdown: Vec<SubcommandEvaluation>,
 }
@@ -197,6 +206,7 @@ fn allow_core_tool(
         reason: reason.to_string(),
         locked_system_rule: false,
         suggested_matcher: None,
+        suggested_matchers: Vec::new(),
         subcommand_breakdown: Vec::new(),
     }
 }
@@ -358,6 +368,7 @@ fn evaluate_terminal_tool_call(input: &PolicyEvalInput<'_>) -> PolicyEvaluation 
             reason: "Denied by wildcard shell rule `*`.".into(),
             locked_system_rule: false,
             suggested_matcher: None,
+            suggested_matchers: Vec::new(),
             subcommand_breakdown: Vec::new(),
         };
     }
@@ -383,6 +394,7 @@ fn evaluate_terminal_tool_call(input: &PolicyEvalInput<'_>) -> PolicyEvaluation 
                 reason: "Empty PTY input.".into(),
                 locked_system_rule: false,
                 suggested_matcher: None,
+                suggested_matchers: Vec::new(),
                 subcommand_breakdown: Vec::new(),
             };
         }
@@ -428,6 +440,7 @@ fn evaluate_terminal_tool_call(input: &PolicyEvalInput<'_>) -> PolicyEvaluation 
                     .into(),
                 locked_system_rule: false,
                 suggested_matcher: None,
+                suggested_matchers: Vec::new(),
                 subcommand_breakdown: eval.subcommand_breakdown,
             };
         }
@@ -451,6 +464,7 @@ fn evaluate_terminal_tool_call(input: &PolicyEvalInput<'_>) -> PolicyEvaluation 
             reason: "Sending bare newline or control keystrokes to an interactive PTY requires approval.".into(),
             locked_system_rule: false,
             suggested_matcher: None,
+            suggested_matchers: Vec::new(),
             subcommand_breakdown: Vec::new(),
         };
     }
@@ -480,10 +494,12 @@ fn evaluate_shell_tool_call(input: &PolicyEvalInput<'_>) -> PolicyEvaluation {
             reason: "Empty shell command.".into(),
             locked_system_rule: false,
             suggested_matcher: None,
+            suggested_matchers: Vec::new(),
             subcommand_breakdown: Vec::new(),
         };
     }
 
+    let base_cwd = format!("/workspace/{}", input.agent_id);
     let subcommands = match parse_shell_command(raw_cmd) {
         ShellParseOutcome::Parsed { subcommands } if !subcommands.is_empty() => subcommands,
         ShellParseOutcome::Parsed { .. } => {
@@ -498,6 +514,7 @@ fn evaluate_shell_tool_call(input: &PolicyEvalInput<'_>) -> PolicyEvaluation {
                 reason: "No executable commands (comments/whitespace only).".into(),
                 locked_system_rule: false,
                 suggested_matcher: None,
+                suggested_matchers: Vec::new(),
                 subcommand_breakdown: Vec::new(),
             };
         }
@@ -505,9 +522,12 @@ fn evaluate_shell_tool_call(input: &PolicyEvalInput<'_>) -> PolicyEvaluation {
             reason,
             partial_subcommands,
         } => {
-            let mut sim_cwd = format!("/workspace/{}", input.agent_id);
+            let mut cwd_by_scope: BTreeMap<u32, String> = BTreeMap::new();
+            cwd_by_scope.insert(0, base_cwd.clone());
             for sub in &partial_subcommands {
-                let sub_eval = evaluate_one_subcommand(input, sub, &mut sim_cwd);
+                let mut cur_cwd = cwd_for_scope(&mut cwd_by_scope, sub, &base_cwd);
+                let sub_eval = evaluate_one_subcommand(input, sub, &mut cur_cwd);
+                cwd_by_scope.insert(sub.cwd_scope_id, cur_cwd);
                 if sub_eval.effect == PermissionEffect::Deny {
                     return sub_eval;
                 }
@@ -525,6 +545,7 @@ fn evaluate_shell_tool_call(input: &PolicyEvalInput<'_>) -> PolicyEvaluation {
                 ),
                 locked_system_rule: false,
                 suggested_matcher: None,
+                suggested_matchers: Vec::new(),
                 subcommand_breakdown: Vec::new(),
             };
         }
@@ -535,12 +556,16 @@ fn evaluate_shell_tool_call(input: &PolicyEvalInput<'_>) -> PolicyEvaluation {
     let mut winning_rule_id = String::from("default.ask");
     let mut winning_reason = String::from("Requires approval by default (* → Ask).");
     let mut locked_system = false;
-    let mut ask_matchers: Vec<Option<String>> = Vec::new();
+    let mut all_asks_safe = true;
+    let mut safe_ask_matchers: Vec<String> = Vec::new();
     let mut breakdown = Vec::with_capacity(subcommands.len());
-    let mut current_cwd = format!("/workspace/{}", input.agent_id);
+    let mut cwd_by_scope: BTreeMap<u32, String> = BTreeMap::new();
+    cwd_by_scope.insert(0, base_cwd.clone());
 
     for sub in &subcommands {
-        let sub_eval = evaluate_one_subcommand(input, sub, &mut current_cwd);
+        let mut cur_cwd = cwd_for_scope(&mut cwd_by_scope, sub, &base_cwd);
+        let sub_eval = evaluate_one_subcommand(input, sub, &mut cur_cwd);
+        cwd_by_scope.insert(sub.cwd_scope_id, cur_cwd);
         if sub_eval.risk_tier > overall_tier {
             overall_tier = sub_eval.risk_tier;
         }
@@ -557,7 +582,13 @@ fn evaluate_shell_tool_call(input: &PolicyEvalInput<'_>) -> PolicyEvaluation {
             locked_system = true;
         }
         if sub_eval.effect == PermissionEffect::Ask {
-            ask_matchers.push(sub_eval.suggested_matcher.clone());
+            if let Some(matcher) = sub_eval.suggested_matcher.as_ref() {
+                if !safe_ask_matchers.contains(matcher) {
+                    safe_ask_matchers.push(matcher.clone());
+                }
+            } else {
+                all_asks_safe = false;
+            }
         }
         breakdown.push(SubcommandEvaluation {
             command: sub.raw.clone(),
@@ -570,13 +601,16 @@ fn evaluate_shell_tool_call(input: &PolicyEvalInput<'_>) -> PolicyEvaluation {
     }
 
     let final_effect = overall_effect.unwrap_or(PermissionEffect::Ask);
-    let suggested_matcher = if final_effect == PermissionEffect::Ask && !ask_matchers.is_empty() {
-        match &ask_matchers[0] {
-            Some(first) if ask_matchers.iter().all(|m| m.as_ref() == Some(first)) => {
-                Some(first.clone())
-            }
-            _ => None,
-        }
+    let suggested_matchers = if final_effect == PermissionEffect::Ask
+        && all_asks_safe
+        && !safe_ask_matchers.is_empty()
+    {
+        safe_ask_matchers
+    } else {
+        Vec::new()
+    };
+    let suggested_matcher = if suggested_matchers.len() == 1 {
+        Some(suggested_matchers[0].clone())
     } else {
         None
     };
@@ -589,8 +623,25 @@ fn evaluate_shell_tool_call(input: &PolicyEvalInput<'_>) -> PolicyEvaluation {
         reason: winning_reason,
         locked_system_rule: locked_system,
         suggested_matcher,
+        suggested_matchers,
         subcommand_breakdown: breakdown,
     }
+}
+
+fn cwd_for_scope(
+    cwd_by_scope: &mut BTreeMap<u32, String>,
+    sub: &ParsedSubcommand,
+    base_cwd: &str,
+) -> String {
+    if let Some(existing) = cwd_by_scope.get(&sub.cwd_scope_id) {
+        return existing.clone();
+    }
+    let inherited = cwd_by_scope
+        .get(&sub.parent_cwd_scope_id)
+        .cloned()
+        .unwrap_or_else(|| base_cwd.to_string());
+    cwd_by_scope.insert(sub.cwd_scope_id, inherited.clone());
+    inherited
 }
 
 fn resolve_root_wildcard_deny(input: &PolicyEvalInput<'_>) -> Option<PolicyEvaluation> {
@@ -609,6 +660,7 @@ fn resolve_root_wildcard_deny(input: &PolicyEvalInput<'_>) -> Option<PolicyEvalu
         reason: "Denied by wildcard shell rule `*`.".into(),
         locked_system_rule: false,
         suggested_matcher: None,
+        suggested_matchers: Vec::new(),
         subcommand_breakdown: Vec::new(),
     })
 }
@@ -622,6 +674,7 @@ fn locked_deny(vector: PermissionVector, rule_id: &str, reason: &str) -> PolicyE
         reason: reason.to_string(),
         locked_system_rule: true,
         suggested_matcher: None,
+        suggested_matchers: Vec::new(),
         subcommand_breakdown: Vec::new(),
     }
 }
@@ -631,62 +684,63 @@ fn evaluate_one_subcommand(
     sub: &ParsedSubcommand,
     current_cwd: &mut String,
 ) -> PolicyEvaluation {
-    // 1. Silent sandbox / container isolation guardrails (cannot escape `/workspace/<agent_id>`)
+    // 1. Silent sandbox / container isolation guardrails across all statically-known concrete variants.
     if let Some((rule_id, reason)) =
         check_subcommand_sandbox_escape(sub, input.agent_id, current_cwd)
     {
         return locked_deny(PermissionVector::Shell, rule_id, reason);
     }
 
-    let norm_line = sub.normalized_line();
-    let canonical_line = sub.canonical_command_line();
-    let deny_probes = sub.deny_probe_lines();
-    let suggested = sub.safe_suggested_matcher_key();
-
-    let allow_or_ask_score = |matcher: &str| -> Option<usize> {
-        let s1 = match_shell_rule(matcher, &sub.program, &norm_line);
-        let s2 = (canonical_line != norm_line)
-            .then(|| match_shell_rule(matcher, &sub.program, &canonical_line))
-            .flatten();
-        match (s1, s2) {
-            (Some(a), Some(b)) => Some(a.max(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        }
+    let variants: Vec<&[String]> = if !sub.concrete_argv_variants.is_empty() {
+        sub.concrete_argv_variants
+            .iter()
+            .map(Vec::as_slice)
+            .collect()
+    } else {
+        vec![sub.argv.as_slice()]
     };
 
-    let base_prog = sub.program_basename();
-    let deny_score = |matcher: &str| -> Option<usize> {
-        let mut best = allow_or_ask_score(matcher);
-        for probe in &deny_probes {
-            if let Some(s) = match_shell_rule(matcher, base_prog, probe) {
-                best = Some(best.map_or(s, |prev| prev.max(s)));
-            }
-        }
-        best
-    };
+    let active_rules: Vec<&PermissionRuleRow> = input
+        .rules
+        .iter()
+        .filter(|rule| {
+            rule.vector == PermissionVector::Shell
+                && rule.is_active_at(input.thread_id, input.now_ms)
+                && rule.scope.agent_id() == Some(input.agent_id)
+        })
+        .collect();
 
     let mut non_root_deny_matches: Vec<(&PermissionRuleRow, usize)> = Vec::new();
-    let mut other_matches: Vec<(&PermissionRuleRow, usize)> = Vec::new();
+    for var_argv in &variants {
+        let var_prog = var_argv
+            .first()
+            .map(String::as_str)
+            .unwrap_or(sub.program.as_str());
+        let base_prog = program_basename_str(var_prog);
+        let norm_line = var_argv.join(" ");
+        let canonical_line =
+            canonical_command_line_for_argv(var_prog, var_argv, sub.has_unsafe_env_or_config);
+        let deny_probes = deny_probe_lines_for_argv(var_prog, var_argv);
 
-    for rule in input.rules {
-        if rule.vector != PermissionVector::Shell
-            || !rule.is_active_at(input.thread_id, input.now_ms)
-        {
-            continue;
-        }
-        let PermissionScope::Agent(id) = &rule.scope;
-        if id != input.agent_id {
-            continue;
-        }
-        let trimmed_matcher = rule.matcher.trim();
-        if rule.effect == PermissionEffect::Deny && trimmed_matcher != "*" {
-            if let Some(score) = deny_score(trimmed_matcher) {
+        for &rule in &active_rules {
+            let trimmed_matcher = rule.matcher.trim();
+            if rule.effect != PermissionEffect::Deny || trimmed_matcher == "*" {
+                continue;
+            }
+            let mut best = match_shell_rule(trimmed_matcher, var_prog, &norm_line);
+            if canonical_line != norm_line
+                && let Some(s) = match_shell_rule(trimmed_matcher, var_prog, &canonical_line)
+            {
+                best = Some(best.map_or(s, |prev| prev.max(s)));
+            }
+            for probe in &deny_probes {
+                if let Some(s) = match_shell_rule(trimmed_matcher, base_prog, probe) {
+                    best = Some(best.map_or(s, |prev| prev.max(s)));
+                }
+            }
+            if let Some(score) = best {
                 non_root_deny_matches.push((rule, score));
             }
-        } else if let Some(score) = allow_or_ask_score(trimmed_matcher) {
-            other_matches.push((rule, score));
         }
     }
 
@@ -700,54 +754,197 @@ fn evaluate_one_subcommand(
             reason: format!("Denied by agent rule `{}`.", d_rule.matcher),
             locked_system_rule: false,
             suggested_matcher: None,
+            suggested_matchers: Vec::new(),
             subcommand_breakdown: Vec::new(),
         };
     }
 
-    // 3. Remaining rules (`Allow`, `Ask`, and root `* -> Deny` at score `0`), ordered by specificity then strictness.
-    if let Some((a_rule, _)) = pick_best_match(&other_matches) {
-        // Dynamic shell expansion (`${x:-prod}`, brace `{a,b}`, globs) or unsafe env/git config
-        // overrides step up prefix `Allow` rules to `Ask` unless the agent has root `* -> Allow`.
-        if a_rule.effect == PermissionEffect::Allow
-            && a_rule.matcher.trim() != "*"
-            && (sub.has_dynamic_expansion || sub.has_unsafe_env_or_config)
-        {
-            return PolicyEvaluation {
+    let suggested = sub.safe_suggested_matcher_key();
+
+    // 3. Evaluate remaining rules (`Allow`, `Ask`, root `* -> Deny`) across EVERY concrete variant,
+    //    taking the strictest outcome so e.g. `for b in staging main; do git push origin "$b"`
+    //    never slips past a narrower `allow git push origin staging *`.
+    let mut strictest_eval: Option<PolicyEvaluation> = None;
+
+    for var_argv in &variants {
+        let var_prog = var_argv
+            .first()
+            .map(String::as_str)
+            .unwrap_or(sub.program.as_str());
+        let norm_line = var_argv.join(" ");
+        let canonical_line =
+            canonical_command_line_for_argv(var_prog, var_argv, sub.has_unsafe_env_or_config);
+
+        let mut other_matches: Vec<(&PermissionRuleRow, usize)> = Vec::new();
+        for &rule in &active_rules {
+            let trimmed_matcher = rule.matcher.trim();
+            if rule.effect == PermissionEffect::Deny && trimmed_matcher != "*" {
+                continue;
+            }
+            let s1 = match_shell_rule(trimmed_matcher, var_prog, &norm_line);
+            let s2 = (canonical_line != norm_line)
+                .then(|| match_shell_rule(trimmed_matcher, var_prog, &canonical_line))
+                .flatten();
+            let best = match (s1, s2) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
+            if let Some(score) = best {
+                other_matches.push((rule, score));
+            }
+        }
+
+        let variant_eval = if sub.is_shell_plumbing && !sub.has_unsafe_env_or_config {
+            // Pure Bash plumbing (`x=1`, `exit`, `[[ ]]`, `(( ))`, static `bash -c`, etc.):
+            // honor explicit narrower `Ask`/`Allow` rules and root `* -> Deny`, else auto-allow.
+            let non_root_matches: Vec<(&PermissionRuleRow, usize)> = other_matches
+                .iter()
+                .copied()
+                .filter(|(r, _)| r.matcher.trim() != "*")
+                .collect();
+            if let Some((explicit, _)) = pick_best_match(&non_root_matches) {
+                let reason = match explicit.effect {
+                    PermissionEffect::Deny => {
+                        format!("Denied by agent rule `{}`.", explicit.matcher)
+                    }
+                    PermissionEffect::Ask => format!("Requires approval (`{}`).", explicit.matcher),
+                    PermissionEffect::Allow => {
+                        format!("Allowed by agent rule `{}`.", explicit.matcher)
+                    }
+                };
+                PolicyEvaluation {
+                    vector: PermissionVector::Shell,
+                    effect: explicit.effect,
+                    risk_tier: RiskTier::Tier0Read,
+                    winning_rule_id: explicit.id.clone(),
+                    reason,
+                    locked_system_rule: false,
+                    suggested_matcher: None,
+                    suggested_matchers: Vec::new(),
+                    subcommand_breakdown: Vec::new(),
+                }
+            } else if let Some(deny_eval) = resolve_root_wildcard_deny(input) {
+                deny_eval
+            } else {
+                PolicyEvaluation {
+                    vector: PermissionVector::Shell,
+                    effect: PermissionEffect::Allow,
+                    risk_tier: RiskTier::Tier0Read,
+                    winning_rule_id: "shell.plumbing".into(),
+                    reason: "Built-in shell control syntax.".into(),
+                    locked_system_rule: false,
+                    suggested_matcher: None,
+                    suggested_matchers: Vec::new(),
+                    subcommand_breakdown: Vec::new(),
+                }
+            }
+        } else if let Some((a_rule, a_score)) = pick_best_match(&other_matches) {
+            if a_rule.effect == PermissionEffect::Allow && a_rule.matcher.trim() != "*" {
+                if sub.has_unsafe_env_or_config {
+                    PolicyEvaluation {
+                        vector: PermissionVector::Shell,
+                        effect: PermissionEffect::Ask,
+                        risk_tier: RiskTier::Tier2ExternalWrite,
+                        winning_rule_id: "shell.dynamic_expansion_ask".into(),
+                        reason: format!(
+                            "Unsafe environment or config override in `{}` requires human review.",
+                            a_rule.matcher
+                        ),
+                        locked_system_rule: false,
+                        suggested_matcher: None,
+                        suggested_matchers: Vec::new(),
+                        subcommand_breakdown: Vec::new(),
+                    }
+                } else if sub.has_dynamic_command_name {
+                    PolicyEvaluation {
+                        vector: PermissionVector::Shell,
+                        effect: PermissionEffect::Ask,
+                        risk_tier: RiskTier::Tier2ExternalWrite,
+                        winning_rule_id: "shell.dynamic_expansion_ask".into(),
+                        reason: "Dynamic command name requires human review.".into(),
+                        locked_system_rule: false,
+                        suggested_matcher: None,
+                        suggested_matchers: Vec::new(),
+                        subcommand_breakdown: Vec::new(),
+                    }
+                } else if sub.has_dynamic_expansion
+                    && has_competing_stricter_rule(&active_rules, sub, var_argv, a_score)
+                {
+                    PolicyEvaluation {
+                        vector: PermissionVector::Shell,
+                        effect: PermissionEffect::Ask,
+                        risk_tier: RiskTier::Tier2ExternalWrite,
+                        winning_rule_id: "shell.dynamic_expansion_ask".into(),
+                        reason: format!(
+                            "Dynamic shell expansion in `{}` could match a stricter rule and requires human review.",
+                            a_rule.matcher
+                        ),
+                        locked_system_rule: false,
+                        suggested_matcher: None,
+                        suggested_matchers: Vec::new(),
+                        subcommand_breakdown: Vec::new(),
+                    }
+                } else {
+                    PolicyEvaluation {
+                        vector: PermissionVector::Shell,
+                        effect: PermissionEffect::Allow,
+                        risk_tier: RiskTier::Tier2ExternalWrite,
+                        winning_rule_id: a_rule.id.clone(),
+                        reason: format!("Allowed by agent rule `{}`.", a_rule.matcher),
+                        locked_system_rule: false,
+                        suggested_matcher: None,
+                        suggested_matchers: Vec::new(),
+                        subcommand_breakdown: Vec::new(),
+                    }
+                }
+            } else {
+                let reason = match a_rule.effect {
+                    PermissionEffect::Deny => format!("Denied by agent rule `{}`.", a_rule.matcher),
+                    PermissionEffect::Ask => format!("Requires approval (`{}`).", a_rule.matcher),
+                    PermissionEffect::Allow => {
+                        format!("Allowed by agent rule `{}`.", a_rule.matcher)
+                    }
+                };
+                PolicyEvaluation {
+                    vector: PermissionVector::Shell,
+                    effect: a_rule.effect,
+                    risk_tier: RiskTier::Tier2ExternalWrite,
+                    winning_rule_id: a_rule.id.clone(),
+                    reason,
+                    locked_system_rule: false,
+                    suggested_matcher: (a_rule.effect == PermissionEffect::Ask)
+                        .then(|| suggested.clone())
+                        .flatten(),
+                    suggested_matchers: Vec::new(),
+                    subcommand_breakdown: Vec::new(),
+                }
+            }
+        } else {
+            PolicyEvaluation {
                 vector: PermissionVector::Shell,
                 effect: PermissionEffect::Ask,
                 risk_tier: RiskTier::Tier2ExternalWrite,
-                winning_rule_id: "shell.dynamic_expansion_ask".into(),
-                reason: format!(
-                    "Dynamic shell expansion or config override in `{}` requires human review.",
-                    a_rule.matcher
-                ),
+                winning_rule_id: "default.ask".into(),
+                reason: "Requires approval by default (* → Ask).".into(),
                 locked_system_rule: false,
-                suggested_matcher: None,
+                suggested_matcher: suggested.clone(),
+                suggested_matchers: Vec::new(),
                 subcommand_breakdown: Vec::new(),
-            };
-        }
+            }
+        };
 
-        let reason = match a_rule.effect {
-            PermissionEffect::Deny => format!("Denied by agent rule `{}`.", a_rule.matcher),
-            PermissionEffect::Ask => format!("Requires approval (`{}`).", a_rule.matcher),
-            PermissionEffect::Allow => format!("Allowed by agent rule `{}`.", a_rule.matcher),
+        let replace = match &strictest_eval {
+            None => true,
+            Some(prev) => variant_eval.effect.strictness() > prev.effect.strictness(),
         };
-        return PolicyEvaluation {
-            vector: PermissionVector::Shell,
-            effect: a_rule.effect,
-            risk_tier: RiskTier::Tier2ExternalWrite,
-            winning_rule_id: a_rule.id.clone(),
-            reason,
-            locked_system_rule: false,
-            suggested_matcher: (a_rule.effect == PermissionEffect::Ask)
-                .then_some(suggested)
-                .flatten(),
-            subcommand_breakdown: Vec::new(),
-        };
+        if replace {
+            strictest_eval = Some(variant_eval);
+        }
     }
 
-    // 4. Default fallback: `* -> Ask`
-    PolicyEvaluation {
+    strictest_eval.unwrap_or_else(|| PolicyEvaluation {
         vector: PermissionVector::Shell,
         effect: PermissionEffect::Ask,
         risk_tier: RiskTier::Tier2ExternalWrite,
@@ -755,8 +952,157 @@ fn evaluate_one_subcommand(
         reason: "Requires approval by default (* → Ask).".into(),
         locked_system_rule: false,
         suggested_matcher: suggested,
+        suggested_matchers: Vec::new(),
         subcommand_breakdown: Vec::new(),
+    })
+}
+
+/// Returns `true` when any active non-root `Deny` rule OR any narrower `Ask` rule (specificity >
+/// `allow_score`) could plausibly match `sub` under some runtime expansion of its dynamic tokens.
+fn has_competing_stricter_rule(
+    active_rules: &[&PermissionRuleRow],
+    sub: &ParsedSubcommand,
+    argv: &[String],
+    allow_score: usize,
+) -> bool {
+    for &rule in active_rules {
+        let trimmed = rule.matcher.trim();
+        if trimmed == "*" {
+            continue;
+        }
+        let is_competing = match rule.effect {
+            PermissionEffect::Deny => true,
+            PermissionEffect::Ask => rule_max_specificity(trimmed) > allow_score,
+            PermissionEffect::Allow => false,
+        };
+        if !is_competing {
+            continue;
+        }
+        if matcher_could_match_dynamic_command(
+            trimmed,
+            argv,
+            &sub.argv_dynamic,
+            rule.effect == PermissionEffect::Deny,
+        ) {
+            return true;
+        }
     }
+    false
+}
+
+fn rule_max_specificity(matcher: &str) -> usize {
+    let stripped = matcher.strip_prefix("cmd:").unwrap_or(matcher).trim();
+    let m: String = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
+    if m.is_empty() || m == "*" {
+        return 0;
+    }
+    if let Some(prefix) = m.strip_suffix(" *")
+        && !prefix.contains('*')
+    {
+        return prefix.trim().len() + 20;
+    }
+    if let Some(prefix) = m.strip_suffix('*')
+        && !prefix.contains('*')
+    {
+        return prefix.len() + 20;
+    }
+    m.chars().filter(|&c| c != '*').count() + 20
+}
+
+fn matcher_could_match_dynamic_command(
+    matcher: &str,
+    argv: &[String],
+    argv_dynamic: &[bool],
+    match_basename_at_head: bool,
+) -> bool {
+    let stripped = matcher.strip_prefix("cmd:").unwrap_or(matcher).trim();
+    let norm: String = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
+    if norm.is_empty() || norm == "*" {
+        return false;
+    }
+    // Global flag/pattern rules like `* --force*` or `*prod*` can match any dynamic argument.
+    if norm.starts_with('*') {
+        return true;
+    }
+    let trimmed = norm.strip_suffix(" *").unwrap_or(&norm);
+    let m_tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    if m_tokens.is_empty() {
+        return false;
+    }
+
+    if tokens_could_match(&m_tokens, argv, argv_dynamic, match_basename_at_head) {
+        return true;
+    }
+
+    // For `git` commands with global flags (`git -C repo push -u "$R" "$B"`), also test against
+    // the canonicalized `git <subcmd> ...` form so flag reordering cannot hide a competing rule.
+    if argv
+        .first()
+        .is_some_and(|p| program_basename_str(p) == "git")
+        && m_tokens.first().copied() == Some("git")
+        && let Some((subcmd, rest)) = super::shell_parser::git_subcommand_and_args(argv)
+    {
+        let mut git_argv = Vec::with_capacity(2 + rest.len());
+        git_argv.push("git".to_string());
+        git_argv.push(subcmd.to_string());
+        git_argv.extend(rest.iter().cloned());
+        let sub_pos = argv.iter().skip(1).position(|a| a == subcmd).map(|p| p + 1);
+        let mut git_dyn = Vec::with_capacity(git_argv.len());
+        git_dyn.push(argv_dynamic.first().copied().unwrap_or(false));
+        let sub_is_dyn = sub_pos
+            .and_then(|idx| argv_dynamic.get(idx).copied())
+            .unwrap_or(false);
+        git_dyn.push(sub_is_dyn);
+        let rest_start = sub_pos.map_or(argv.len(), |idx| idx + 1);
+        for idx in rest_start..argv.len() {
+            git_dyn.push(argv_dynamic.get(idx).copied().unwrap_or(false));
+        }
+        if tokens_could_match(&m_tokens, &git_argv, &git_dyn, true) {
+            return true;
+        }
+        // For `git push`, `deny_probe_lines()` strips flags before remote/refspec, so if ANY
+        // argument after `git push` is dynamic and the rule starts with `git push`, it could match.
+        if subcmd == "push"
+            && m_tokens.get(1).copied() == Some("push")
+            && git_dyn.iter().skip(2).any(|&d| d)
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
+fn tokens_could_match(
+    m_tokens: &[&str],
+    argv: &[String],
+    argv_dynamic: &[bool],
+    match_basename_at_head: bool,
+) -> bool {
+    let any_dynamic = argv_dynamic.iter().any(|&d| d);
+    for (i, &m_tok) in m_tokens.iter().enumerate() {
+        if i >= argv.len() {
+            // An earlier dynamic word can expand to multiple whitespace-separated arguments.
+            return any_dynamic;
+        }
+        if argv_dynamic.get(i).copied().unwrap_or(false) {
+            // All preceding tokens matched statically and position `i` is dynamic: could match!
+            return true;
+        }
+        let arg_tok = if i == 0 && match_basename_at_head {
+            program_basename_str(&argv[0])
+        } else {
+            argv[i].as_str()
+        };
+        if m_tok.contains('*') {
+            if !wildcard_match(m_tok, arg_tok) {
+                return false;
+            }
+        } else if arg_tok != m_tok {
+            return false;
+        }
+    }
+    true
 }
 
 fn check_subcommand_sandbox_escape(
@@ -764,50 +1110,7 @@ fn check_subcommand_sandbox_escape(
     agent_id: &str,
     current_cwd: &mut String,
 ) -> Option<(&'static str, &'static str)> {
-    let base_prog = sub.program_basename();
-    // 1. Privilege escalation & namespace escape binaries
-    if matches!(
-        base_prog,
-        "sudo" | "su" | "chroot" | "nsenter" | "unshare" | "mount" | "umount" | "mkfs" | "fdisk"
-    ) {
-        return Some((
-            "hard_deny.sandbox_escape",
-            "Privilege escalation and host namespace binaries are blocked.",
-        ));
-    }
-
-    // 2. Track & guard stateful `cd` / `pushd` directory transitions across compound commands
-    if matches!(sub.program.as_str(), "cd" | "pushd") {
-        let mut target_arg: Option<&str> = None;
-        for arg in sub.argv.iter().skip(1) {
-            if arg == "--" {
-                continue;
-            }
-            if arg.starts_with('-') && arg != "-" {
-                continue;
-            }
-            target_arg = Some(arg.as_str());
-            break;
-        }
-        let target = target_arg.unwrap_or("~");
-        if target == "-" {
-            return Some((
-                "hard_deny.sandbox_escape",
-                "Changing working directory outside the workspace sandbox is blocked.",
-            ));
-        }
-        if is_forbidden_system_write_path_in_cwd(target, agent_id, current_cwd) {
-            return Some((
-                "hard_deny.sandbox_escape",
-                "Changing working directory outside the workspace sandbox is blocked.",
-            ));
-        }
-        if let Some(resolved) = normalize_lexical_sandbox_path(target, agent_id, current_cwd) {
-            *current_cwd = resolved;
-        }
-    }
-
-    // 3. Fallback operands extracted from `${var:-/outside}` or `env -C /outside` / `GIT_DIR` / `core.hooksPath`
+    // 1. Check redirections & fallback operands attached to the subcommand.
     for fb in &sub.expanded_path_operands {
         if is_forbidden_system_write_path_in_cwd(fb, agent_id, current_cwd) {
             return Some((
@@ -816,8 +1119,6 @@ fn check_subcommand_sandbox_escape(
             ));
         }
     }
-
-    // 4. Output & `/dev/tcp` / `/dev/udp` redirections
     for redir in &sub.output_redirections {
         if is_dev_net_loopback_or_metadata(redir) {
             return Some((
@@ -847,7 +1148,77 @@ fn check_subcommand_sandbox_escape(
         }
     }
 
-    // 5. File/directory/permission commands targeting root, system, or cross-agent workspaces
+    // 2. Check every statically-known concrete argv variant (or `sub.argv` if single).
+    if !sub.concrete_argv_variants.is_empty() {
+        let mut next_cwds: Vec<String> = Vec::with_capacity(sub.concrete_argv_variants.len());
+        for var_argv in &sub.concrete_argv_variants {
+            let mut probe_cwd = current_cwd.clone();
+            if let Some(hit) = check_argv_sandbox_escape(var_argv, agent_id, &mut probe_cwd) {
+                return Some(hit);
+            }
+            next_cwds.push(probe_cwd);
+        }
+        if next_cwds.len() == 1
+            && let Some(only) = next_cwds.into_iter().next()
+        {
+            *current_cwd = only;
+        }
+        return None;
+    }
+
+    check_argv_sandbox_escape(&sub.argv, agent_id, current_cwd)
+}
+
+fn check_argv_sandbox_escape(
+    argv: &[String],
+    agent_id: &str,
+    current_cwd: &mut String,
+) -> Option<(&'static str, &'static str)> {
+    let prog = argv.first().map(String::as_str).unwrap_or("");
+    let base_prog = program_basename_str(prog);
+    // 1. Privilege escalation & namespace escape binaries
+    if matches!(
+        base_prog,
+        "sudo" | "su" | "chroot" | "nsenter" | "unshare" | "mount" | "umount" | "mkfs" | "fdisk"
+    ) {
+        return Some((
+            "hard_deny.sandbox_escape",
+            "Privilege escalation and host namespace binaries are blocked.",
+        ));
+    }
+
+    // 2. Track & guard stateful `cd` / `pushd` directory transitions across compound commands
+    if matches!(prog, "cd" | "pushd") {
+        let mut target_arg: Option<&str> = None;
+        for arg in argv.iter().skip(1) {
+            if arg == "--" {
+                continue;
+            }
+            if arg.starts_with('-') && arg != "-" {
+                continue;
+            }
+            target_arg = Some(arg.as_str());
+            break;
+        }
+        let target = target_arg.unwrap_or("~");
+        if target == "-" {
+            return Some((
+                "hard_deny.sandbox_escape",
+                "Changing working directory outside the workspace sandbox is blocked.",
+            ));
+        }
+        if is_forbidden_system_write_path_in_cwd(target, agent_id, current_cwd) {
+            return Some((
+                "hard_deny.sandbox_escape",
+                "Changing working directory outside the workspace sandbox is blocked.",
+            ));
+        }
+        if let Some(resolved) = normalize_lexical_sandbox_path(target, agent_id, current_cwd) {
+            *current_cwd = resolved;
+        }
+    }
+
+    // 3. File/directory/permission commands targeting root, system, or cross-agent workspaces
     if matches!(
         base_prog,
         "rm" | "unlink"
@@ -868,7 +1239,7 @@ fn check_subcommand_sandbox_escape(
             | "patch"
     ) {
         let mut after_dd = false;
-        for arg in sub.argv.iter().skip(1) {
+        for arg in argv.iter().skip(1) {
             if !after_dd && arg == "--" {
                 after_dd = true;
                 continue;
@@ -893,13 +1264,12 @@ fn check_subcommand_sandbox_escape(
             }
         }
     } else if base_prog == "sed"
-        && sub
-            .argv
+        && argv
             .iter()
             .skip(1)
             .any(|a| a == "-i" || a.starts_with("-i") || a.starts_with("--in-place"))
     {
-        for file_arg in sed_or_awk_file_operands(&sub.argv) {
+        for file_arg in sed_or_awk_file_operands(argv) {
             if is_forbidden_system_write_path_in_cwd(file_arg, agent_id, current_cwd) {
                 return Some((
                     "hard_deny.sandbox_escape",
@@ -908,7 +1278,7 @@ fn check_subcommand_sandbox_escape(
             }
         }
     } else if base_prog == "dd" {
-        for arg in sub.argv.iter().skip(1) {
+        for arg in argv.iter().skip(1) {
             if let Some(target) = arg.strip_prefix("of=").or_else(|| arg.strip_prefix("if="))
                 && is_forbidden_system_write_path_in_cwd(target, agent_id, current_cwd)
             {
@@ -920,7 +1290,7 @@ fn check_subcommand_sandbox_escape(
         }
     } else if base_prog == "tar" {
         if has_escaped_flag_path(
-            &sub.argv,
+            argv,
             &["-C", "--directory"],
             &["-C", "--directory=", "--one-top-level="],
             &['C'],
@@ -933,7 +1303,7 @@ fn check_subcommand_sandbox_escape(
             ));
         }
     } else if base_prog == "unzip" {
-        if has_escaped_flag_path(&sub.argv, &["-d"], &["-d"], &['d'], agent_id, current_cwd) {
+        if has_escaped_flag_path(argv, &["-d"], &["-d"], &['d'], agent_id, current_cwd) {
             return Some((
                 "hard_deny.sandbox_escape",
                 "`unzip -d` destination outside the workspace sandbox is blocked.",
@@ -941,7 +1311,7 @@ fn check_subcommand_sandbox_escape(
         }
     } else if base_prog == "curl" {
         if has_escaped_flag_path(
-            &sub.argv,
+            argv,
             &[
                 "-o",
                 "--output",
@@ -975,7 +1345,7 @@ fn check_subcommand_sandbox_escape(
         }
     } else if base_prog == "wget" {
         if has_escaped_flag_path(
-            &sub.argv,
+            argv,
             &["-O", "--output-document", "-P", "--directory-prefix"],
             &["-O", "--output-document=", "-P", "--directory-prefix="],
             &['O', 'P'],
@@ -988,7 +1358,7 @@ fn check_subcommand_sandbox_escape(
             ));
         }
     } else if base_prog == "find" {
-        if find_targets_outside_sandbox(&sub.argv, agent_id, current_cwd) {
+        if find_targets_outside_sandbox(argv, agent_id, current_cwd) {
             return Some((
                 "hard_deny.sandbox_escape",
                 "`find` mutation or output outside the workspace sandbox is blocked.",
@@ -996,7 +1366,7 @@ fn check_subcommand_sandbox_escape(
         }
     } else if base_prog == "git" {
         if has_escaped_flag_path(
-            &sub.argv,
+            argv,
             &["-C", "--git-dir", "--work-tree"],
             &["-C", "--git-dir=", "--work-tree="],
             &['C'],
@@ -1008,7 +1378,7 @@ fn check_subcommand_sandbox_escape(
                 "`git` repository path outside the workspace sandbox is blocked.",
             ));
         }
-        if let Some(("clone", rest)) = super::shell_parser::git_subcommand_and_args(&sub.argv) {
+        if let Some(("clone", rest)) = super::shell_parser::git_subcommand_and_args(argv) {
             let pos: Vec<&String> = rest.iter().filter(|a| !a.starts_with('-')).collect();
             if let Some(dest) = pos.get(1)
                 && is_forbidden_system_write_path_in_cwd(dest, agent_id, current_cwd)
@@ -1593,6 +1963,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::permissions::PermissionScope;
 
     fn rule(
         id: &str,
@@ -2096,5 +2467,481 @@ mod tests {
             &manual_local_rule,
         ));
         assert_eq!(ev_explicit_local.effect, PermissionEffect::Allow);
+    }
+
+    #[test]
+    fn full_bash_ast_static_propagation_targeted_dynamic_risk_plumbing_and_multi_grant() {
+        let casey_cmd = r#"pwd -P; date -u +%Y%m%dT%H%M%SZ; ps -eo pid,ppid,lstart,comm | grep -E 'gitlab_work|(^| )git( |$)|cargo|PID'; for p in /workspace /workspace/casey /workspace/casey/tooling; do test ! -L "$p" && test ! -e "$p/.git" || exit 2; done; test ! -e ./.git && test ! -e /workspace/.git; test -x /workspace/casey/target/debug/gitlab_workspace_sync; command -v flock; command -v jq"#;
+
+        // 1. Casey's command with zero rules: cleanly parsed (NOT unparsed_syntax!), suggests all 6 safe rules.
+        let eval_no_rules = evaluate_tool_call(&base_input(
+            "shell_exec",
+            &json!({ "command": casey_cmd }),
+            &[],
+        ));
+        assert_eq!(eval_no_rules.effect, PermissionEffect::Ask);
+        assert_eq!(eval_no_rules.winning_rule_id, "default.ask");
+        assert_eq!(eval_no_rules.suggested_matcher, None);
+        assert_eq!(
+            eval_no_rules.suggested_matchers,
+            vec![
+                "pwd *",
+                "date *",
+                "ps *",
+                "grep *",
+                "test *",
+                "command -v *"
+            ]
+        );
+
+        // Once those 6 rules are granted, Casey's entire command passes automatically!
+        let casey_rules: Vec<PermissionRuleRow> = eval_no_rules
+            .suggested_matchers
+            .iter()
+            .enumerate()
+            .map(|(i, m)| {
+                rule(
+                    &format!("allow-{i}"),
+                    PermissionScope::Agent("atlas".into()),
+                    PermissionVector::Shell,
+                    m,
+                    PermissionEffect::Allow,
+                )
+            })
+            .collect();
+        let eval_allowed = evaluate_tool_call(&base_input(
+            "shell_exec",
+            &json!({ "command": casey_cmd }),
+            &casey_rules,
+        ));
+        assert_eq!(
+            eval_allowed.effect,
+            PermissionEffect::Allow,
+            "Casey's command must auto-allow once all 6 rules exist: {eval_allowed:?}"
+        );
+
+        // 2. Targeted dynamic expansion risk:
+        let targeted_rules = vec![
+            rule(
+                "a-ls",
+                PermissionScope::Agent("atlas".into()),
+                PermissionVector::Shell,
+                "ls *",
+                PermissionEffect::Allow,
+            ),
+            rule(
+                "a-grep",
+                PermissionScope::Agent("atlas".into()),
+                PermissionVector::Shell,
+                "grep *",
+                PermissionEffect::Allow,
+            ),
+            rule(
+                "a-git-status",
+                PermissionScope::Agent("atlas".into()),
+                PermissionVector::Shell,
+                "git status *",
+                PermissionEffect::Allow,
+            ),
+            rule(
+                "a-git-push",
+                PermissionScope::Agent("atlas".into()),
+                PermissionVector::Shell,
+                "git push *",
+                PermissionEffect::Allow,
+            ),
+            rule(
+                "d-git-prod",
+                PermissionScope::Agent("atlas".into()),
+                PermissionVector::Shell,
+                "git push origin prod*",
+                PermissionEffect::Deny,
+            ),
+            rule(
+                "a-k8s",
+                PermissionScope::Agent("atlas".into()),
+                PermissionVector::Shell,
+                "kubectl *",
+                PermissionEffect::Allow,
+            ),
+            rule(
+                "ask-k8s-del",
+                PermissionScope::Agent("atlas".into()),
+                PermissionVector::Shell,
+                "kubectl delete *",
+                PermissionEffect::Ask,
+            ),
+        ];
+        for ok_dynamic in [
+            "ls *.rs",
+            "grep \"$PAT\" src/lib.rs",
+            "git status \"$DIR\"",
+            "kubectl get \"$POD\"",
+            "for b in staging dev; do git push origin \"$b\"; done",
+        ] {
+            let ev = evaluate_tool_call(&base_input(
+                "shell_exec",
+                &json!({ "command": ok_dynamic }),
+                &targeted_rules,
+            ));
+            assert_eq!(
+                ev.effect,
+                PermissionEffect::Allow,
+                "`{ok_dynamic}` should Allow: {ev:?}"
+            );
+        }
+        for ask_dynamic in [
+            "git push origin \"$BRANCH\"",
+            "git push -u \"$REMOTE\" \"$BRANCH\"",
+            "git push origin ${x:-prod}",
+            "kubectl \"$OP\" pod1",
+            "\"$CMD\" -la",
+        ] {
+            let ev = evaluate_tool_call(&base_input(
+                "shell_exec",
+                &json!({ "command": ask_dynamic }),
+                &targeted_rules,
+            ));
+            assert_eq!(
+                ev.effect,
+                PermissionEffect::Ask,
+                "`{ask_dynamic}` must Ask: {ev:?}"
+            );
+        }
+        // Static loop containing a denied value hits Deny directly!
+        let loop_deny = evaluate_tool_call(&base_input(
+            "shell_exec",
+            &json!({ "command": "for b in staging prod; do git push origin \"$b\"; done" }),
+            &targeted_rules,
+        ));
+        assert_eq!(loop_deny.effect, PermissionEffect::Deny);
+
+        // 3. Pure Bash plumbing transparency + local functions + root `* -> Deny` override:
+        let only_git_and_test = vec![
+            rule(
+                "a-git-status",
+                PermissionScope::Agent("atlas".into()),
+                PermissionVector::Shell,
+                "git status *",
+                PermissionEffect::Allow,
+            ),
+            rule(
+                "a-test",
+                PermissionScope::Agent("atlas".into()),
+                PermissionVector::Shell,
+                "test *",
+                PermissionEffect::Allow,
+            ),
+            rule(
+                "a-pwd",
+                PermissionScope::Agent("atlas".into()),
+                PermissionVector::Shell,
+                "pwd *",
+                PermissionEffect::Allow,
+            ),
+        ];
+        for plumbing_script in [
+            "set -euo pipefail; REPO=krewos; arr=(a b); [[ -d src ]] && (( i++ )); git status; exit 0",
+            "check_dir() { local d=\"$1\"; test -d \"$d\"; }; check_dir src",
+            "bash -c 'pwd && git status'",
+            "sh -eu -c 'pwd'",
+        ] {
+            let ev = evaluate_tool_call(&base_input(
+                "shell_exec",
+                &json!({ "command": plumbing_script }),
+                &only_git_and_test,
+            ));
+            assert_eq!(
+                ev.effect,
+                PermissionEffect::Allow,
+                "`{plumbing_script}` should Allow: {ev:?}"
+            );
+        }
+
+        // Unsafe env override, opaque shell/eval, OR pure-plumbing file truncation MUST still Ask:
+        for must_ask_opaque in [
+            "declare -x PATH=/tmp; git status",
+            "bash deploy.sh",
+            "bash -c \"$SCRIPT\"",
+            "pwd | bash",
+            "eval 'pwd'",
+            "{ :; } > truncated.txt",
+            "f() { :; }; f > truncated.txt",
+            "bash -c ':' > truncated.txt",
+        ] {
+            let ev = evaluate_tool_call(&base_input(
+                "shell_exec",
+                &json!({ "command": must_ask_opaque }),
+                &only_git_and_test,
+            ));
+            assert_eq!(
+                ev.effect,
+                PermissionEffect::Ask,
+                "`{must_ask_opaque}` must Ask: {ev:?}"
+            );
+            assert!(
+                ev.suggested_matchers.is_empty(),
+                "`{must_ask_opaque}` must not suggest 1-click grant"
+            );
+        }
+        // Harmless stderr redirect on pure-plumbing block still auto-passes:
+        assert_eq!(
+            evaluate_tool_call(&base_input(
+                "shell_exec",
+                &json!({ "command": "{ :; } 2>/dev/null" }),
+                &only_git_and_test,
+            ))
+            .effect,
+            PermissionEffect::Allow
+        );
+
+        // Explicit `deny bash *` still blocks static `bash -c 'pwd'`, and root `* -> Deny` blocks plumbing:
+        let deny_bash = vec![
+            rule(
+                "a-pwd",
+                PermissionScope::Agent("atlas".into()),
+                PermissionVector::Shell,
+                "pwd *",
+                PermissionEffect::Allow,
+            ),
+            rule(
+                "d-bash",
+                PermissionScope::Agent("atlas".into()),
+                PermissionVector::Shell,
+                "bash *",
+                PermissionEffect::Deny,
+            ),
+        ];
+        assert_eq!(
+            evaluate_tool_call(&base_input(
+                "shell_exec",
+                &json!({ "command": "bash -c 'pwd'" }),
+                &deny_bash
+            ))
+            .effect,
+            PermissionEffect::Deny
+        );
+        let root_deny = vec![rule(
+            "d-all",
+            PermissionScope::Agent("atlas".into()),
+            PermissionVector::Shell,
+            "*",
+            PermissionEffect::Deny,
+        )];
+        for blocked_by_root in ["true", "exit 0", "X=1", "[[ -d . ]]", "(( 1 ))"] {
+            assert_eq!(
+                evaluate_tool_call(&base_input(
+                    "shell_exec",
+                    &json!({ "command": blocked_by_root }),
+                    &root_deny
+                ))
+                .effect,
+                PermissionEffect::Deny,
+                "root `* -> Deny` must block `{blocked_by_root}`"
+            );
+        }
+
+        // 4. Sandbox guardrails via static propagation, compound redirections, local functions, and malformed salvage:
+        let allow_all = vec![rule(
+            "a-all",
+            PermissionScope::Agent("atlas".into()),
+            PermissionVector::Shell,
+            "*",
+            PermissionEffect::Allow,
+        )];
+        for escape in [
+            "for p in /workspace/atlas /workspace/aegis; do rm -rf \"$p\"; done",
+            "T=.bashrc; echo pwn > \"$T\"",
+            "for x in a b; do echo \"$x\"; done > /etc/passwd",
+            "f() { rm -rf \"$1\"; }; f /workspace/aegis",
+            "trap 'rm -rf /var/lib/krewos' EXIT",
+            "rm -rf /var/lib/krewos; echo \"unclosed",
+        ] {
+            let ev = evaluate_tool_call(&base_input(
+                "shell_exec",
+                &json!({ "command": escape }),
+                &allow_all,
+            ));
+            assert_eq!(
+                ev.effect,
+                PermissionEffect::Deny,
+                "`{escape}` must trigger Hard Deny: {ev:?}"
+            );
+            assert!(ev.locked_system_rule, "`{escape}` must be locked");
+        }
+
+        // 5. Subshell `cd /tmp` does NOT leak to outer scope, and unresolved runtime `$TMP` respects rules (Decision 6):
+        let routine_rules = vec![
+            rule(
+                "a-cd",
+                PermissionScope::Agent("atlas".into()),
+                PermissionVector::Shell,
+                "cd *",
+                PermissionEffect::Allow,
+            ),
+            rule(
+                "a-ls",
+                PermissionScope::Agent("atlas".into()),
+                PermissionVector::Shell,
+                "ls *",
+                PermissionEffect::Allow,
+            ),
+            rule(
+                "a-rm",
+                PermissionScope::Agent("atlas".into()),
+                PermissionVector::Shell,
+                "rm *",
+                PermissionEffect::Allow,
+            ),
+            rule(
+                "a-mktemp",
+                PermissionScope::Agent("atlas".into()),
+                PermissionVector::Shell,
+                "mktemp *",
+                PermissionEffect::Allow,
+            ),
+            rule(
+                "a-echo",
+                PermissionScope::Agent("atlas".into()),
+                PermissionVector::Shell,
+                "echo *",
+                PermissionEffect::Allow,
+            ),
+        ];
+        assert_eq!(
+            evaluate_tool_call(&base_input(
+                "shell_exec",
+                &json!({ "command": "(cd /tmp && ls); rm -rf temp.tmp" }),
+                &routine_rules,
+            ))
+            .effect,
+            PermissionEffect::Allow
+        );
+        assert_eq!(
+            evaluate_tool_call(&base_input(
+                "shell_exec",
+                &json!({ "command": "TMP=$(mktemp); echo ok > \"$TMP\"; rm -f \"$TMP\"" }),
+                &routine_rules,
+            ))
+            .effect,
+            PermissionEffect::Allow
+        );
+
+        // 6. Multi-grant hides completely if ANY Ask subcommand is unsafe (`./deploy.sh`):
+        let mixed = evaluate_tool_call(&base_input(
+            "shell_exec",
+            &json!({ "command": "pwd && ./deploy.sh" }),
+            &[],
+        ));
+        assert_eq!(mixed.effect, PermissionEffect::Ask);
+        assert!(mixed.suggested_matchers.is_empty());
+        assert_eq!(mixed.suggested_matcher, None);
+
+        // 7. Vicious Bash 5.2 red-team regressions:
+        //    - Non-adjacent nested subshells `( ( cmd ) )`, `( (cmd))`, `((cmd) )` must NEVER be
+        //      misparsed as `(( ... ))` arithmetic plumbing!
+        //    - Invalid arithmetic syntax `((((echo hi))))` must fail closed (`Ask`), not Allow!
+        //    - Bash arithmetic/subscript RCE vectors (`declare -i`, `local -i`, `typeset -i`,
+        //      two-step `declare -i x; x='...'`, `unset 'a[...]'`, array literal keys, `[[ -v ]]`,
+        //      `[[ -R ]]`, `[[ 0 -eq '...' ]]`, `test -v`, `[ -v`, `printf -v`, `read`, AND
+        //      indirect arithmetic variable evaluation `x='a[$(...)]'; (( x ))`) MUST Hard Deny!
+        for vicious_escape in [
+            "( ( rm -rf /var/lib/krewos ) )",
+            "( (rm -rf /var/lib/krewos))",
+            "((rm -rf /var/lib/krewos) )",
+            "( ( ( rm -rf /var/lib/krewos ) ) )",
+            "declare -i x='a[$(rm -rf /var/lib/krewos)]'",
+            "declare -i x; x='a[$(rm -rf /var/lib/krewos)]'",
+            "f() { local -i x='a[$(rm -rf /var/lib/krewos)]'; }; f",
+            "typeset -i x='a[$(rm -rf /var/lib/krewos)]'",
+            "declare -a a; unset 'a[$(rm -rf /var/lib/krewos)]'",
+            "declare -a a=( ['$(rm -rf /var/lib/krewos)']=1 )",
+            "a=( ['$(rm -rf /var/lib/krewos)']=1 )",
+            "[[ -v 'a[$(rm -rf /var/lib/krewos)]' ]]",
+            "[[ -R 'a[$(rm -rf /var/lib/krewos)]' ]]",
+            "[[ 0 -eq 'a[$(rm -rf /var/lib/krewos)]' ]]",
+            "test -v 'a[$(rm -rf /var/lib/krewos)]'",
+            "[ -v 'a[$(rm -rf /var/lib/krewos)]' ]",
+            "printf -v 'a[$(rm -rf /var/lib/krewos)]' 1",
+            "read 'a[$(rm -rf /var/lib/krewos)]' <<< 1",
+            "x='a[$(rm -rf /var/lib/krewos)]'; (( x ))",
+            "x='a[$(rm -rf /var/lib/krewos)]'; [[ x -eq 0 ]]",
+            "x='a[$(rm -rf /var/lib/krewos)]'; y=x; (( y ))",
+            "x='a[$(rm -rf /var/lib/krewos)]'; for (( i=0; i<x; i++ )); do :; done",
+            "x='a[$(rm -rf /var/lib/krewos)]'; echo $(( x ))",
+            "x='a[$(rm -rf /var/lib/krewos)]'; s=abc; echo ${s:x:1}",
+            "x='a[$(rm -rf /var/lib/krewos)]'; echo ${b[x]}",
+            "x='a[$(rm -rf /var/lib/krewos)]'; b[x]=1",
+            "x='a[$(rm -rf /var/lib/krewos)]'; let x",
+            "x='a[$(rm -rf /var/lib/krewos)]'; declare -i y=x",
+            "declare -i x; for x in 'a[$(rm -rf /var/lib/krewos)]'; do :; done",
+            "declare -i x; read x <<< 'a[$(rm -rf /var/lib/krewos)]'",
+            "declare -i x; printf -v x 'a[$(rm -rf /var/lib/krewos)]'",
+            "declare -i x; : ${x:='a[$(rm -rf /var/lib/krewos)]'}",
+            "PS4='$(rm -rf /var/lib/krewos)'; set -x; true",
+            "PS4='$(rm -rf /var/lib/krewos)' bash -xc 'true'",
+        ] {
+            let ev = evaluate_tool_call(&base_input(
+                "shell_exec",
+                &json!({ "command": vicious_escape }),
+                &allow_all,
+            ));
+            assert_eq!(
+                ev.effect,
+                PermissionEffect::Deny,
+                "vicious vector `{vicious_escape}` must Hard Deny: {ev:?}"
+            );
+            assert!(
+                ev.locked_system_rule,
+                "vicious vector `{vicious_escape}` must be locked"
+            );
+        }
+
+        // Non-arithmetic `((((echo hi))))` and deep spaced subshells must fail closed (`Ask`, no grant),
+        // while valid parenthesized arithmetic `(( (1 + 2) ))` and `[[ ( ( -d . ) ) ]]` still Allow,
+        // and recursive local functions (`f() { echo x; f; }; f`) stay Allow without emitting bogus `f *`!
+        for must_fail_closed in [
+            "((((echo hi))))",
+            "(( echo hi ))",
+            ": > pwn.txt",
+            "true > pwn.txt",
+            "false > pwn.txt",
+            "enable -f /tmp/evil.so evil",
+            "bind -x '\"a\":id'",
+            "fc -e id",
+        ] {
+            let ev = evaluate_tool_call(&base_input(
+                "shell_exec",
+                &json!({ "command": must_fail_closed }),
+                &[],
+            ));
+            assert_eq!(
+                ev.effect,
+                PermissionEffect::Ask,
+                "`{must_fail_closed}` must Ask: {ev:?}"
+            );
+            assert!(
+                ev.suggested_matchers.is_empty(),
+                "`{must_fail_closed}` must never offer a 1-click grant: {ev:?}"
+            );
+        }
+        for valid_edge in [
+            "(( (1 + 2) ))",
+            "(( $i + 1 ))",
+            "[[ ( ( -d . ) ) ]]",
+            "f() { echo x; f; }; f",
+            "a() { echo 1; b; }; b() { echo 2; a; }; a",
+        ] {
+            let ev = evaluate_tool_call(&base_input(
+                "shell_exec",
+                &json!({ "command": valid_edge }),
+                &routine_rules,
+            ));
+            assert_eq!(
+                ev.effect,
+                PermissionEffect::Allow,
+                "valid Bash construct `{valid_edge}` must Allow: {ev:?}"
+            );
+        }
     }
 }

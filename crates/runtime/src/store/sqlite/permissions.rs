@@ -1314,15 +1314,15 @@ impl SqliteStore {
     }
 
     /// Atomically transition a `pending` approval ticket (`approved | edited | rejected`) AND
-    /// optionally upsert a companion grant/deny rule in a single `IMMEDIATE` transaction so a rule
-    /// validation failure never leaves the approval orphaned in a resolved state.
-    pub fn resolve_tool_approval_and_optional_rule_with_outbox(
+    /// upsert zero or more companion grant/deny rules in a single `IMMEDIATE` transaction so any
+    /// rule validation failure never leaves the approval orphaned in a resolved state.
+    pub fn resolve_tool_approval_and_rules_with_outbox(
         &self,
         approval_id: &str,
         new_status: ToolApprovalStatus,
         edited_arguments_json: Option<&str>,
         steer_note: Option<&str>,
-        optional_rule: Option<&NewPermissionRule>,
+        rules: &[NewPermissionRule],
         now_ms: i64,
     ) -> Result<(ToolApprovalRequestRow, Vec<OutboxEvent>), StoreError> {
         self.fail_closed_if_database_not_writable()?;
@@ -1338,7 +1338,7 @@ impl SqliteStore {
                 });
             }
         };
-        if let Some(rule) = optional_rule {
+        for rule in rules {
             let _ = validate_matcher(&rule.matcher)?;
         }
         let bounded_edited =
@@ -1364,12 +1364,12 @@ impl SqliteStore {
                 detail: "approval_already_resolved".into(),
             });
         }
-        if let Some(rule) = optional_rule
-            && rule.scope.agent_id() != Some(existing.agent_id.as_str())
-        {
-            return Err(StoreError::BadRequest {
-                detail: "approval rule scope must match approval agent".into(),
-            });
+        for rule in rules {
+            if rule.scope.agent_id() != Some(existing.agent_id.as_str()) {
+                return Err(StoreError::BadRequest {
+                    detail: "approval rule scope must match approval agent".into(),
+                });
+            }
         }
 
         txn.execute(
@@ -1395,7 +1395,7 @@ impl SqliteStore {
             )
             .map_err(map_sqlite_error)?;
 
-        let mut outboxes = Vec::with_capacity(2);
+        let mut outboxes = Vec::with_capacity(1 + rules.len());
         outboxes.push(Self::insert_outbox_event_in_txn(
             &txn,
             RuntimeEvent::PermissionsUpdated(PermissionsUpdated {
@@ -1406,7 +1406,7 @@ impl SqliteStore {
             }),
         )?);
 
-        if let Some(rule) = optional_rule {
+        for rule in rules {
             let (_, rule_outbox) = Self::upsert_permission_rule_in_txn(&txn, None, rule, now_ms)?;
             outboxes.push(rule_outbox);
         }
@@ -1431,6 +1431,29 @@ impl SqliteStore {
 
         txn.commit().map_err(map_sqlite_write_error)?;
         Ok((updated, outboxes))
+    }
+
+    /// Atomically transition a `pending` approval ticket (`approved | edited | rejected`) AND
+    /// optionally upsert a companion grant/deny rule in a single `IMMEDIATE` transaction so a rule
+    /// validation failure never leaves the approval orphaned in a resolved state.
+    pub fn resolve_tool_approval_and_optional_rule_with_outbox(
+        &self,
+        approval_id: &str,
+        new_status: ToolApprovalStatus,
+        edited_arguments_json: Option<&str>,
+        steer_note: Option<&str>,
+        optional_rule: Option<&NewPermissionRule>,
+        now_ms: i64,
+    ) -> Result<(ToolApprovalRequestRow, Vec<OutboxEvent>), StoreError> {
+        let rules = optional_rule.map(std::slice::from_ref).unwrap_or(&[]);
+        self.resolve_tool_approval_and_rules_with_outbox(
+            approval_id,
+            new_status,
+            edited_arguments_json,
+            steer_note,
+            rules,
+            now_ms,
+        )
     }
 
     /// Atomically transition a `pending` approval ticket to `approved | edited | rejected` and emit outbox event.

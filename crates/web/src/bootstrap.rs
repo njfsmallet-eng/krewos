@@ -295,6 +295,7 @@ pub struct PermissionApprovalCardView {
     pub diff_preview: Option<String>,
     pub origin_label: Option<String>,
     pub suggested_matcher: Option<String>,
+    pub suggested_matchers: Vec<String>,
 }
 
 /// Compact workspace file mutation pill rendered in the conversation stream with 1-click atomic revert.
@@ -635,6 +636,115 @@ impl ShellBootstrap {
             .collect::<Vec<_>>()
             .join(" · ")
     }
+
+    /// Circles in Meridian display order: natural, case-insensitive, diacritic-folded alphabetical
+    /// order over [`Self::circle_label`], with deterministic exact-label and ID tie-breakers.
+    pub fn sorted_circles(&self) -> Vec<&CircleSummary> {
+        let mut keyed: Vec<(&CircleSummary, String)> = self
+            .circles
+            .iter()
+            .map(|circle| (circle, self.circle_label(circle)))
+            .collect();
+        keyed.sort_by(|(a, a_label), (b, b_label)| {
+            compare_circle_labels(a_label, &a.id, b_label, &b.id)
+        });
+        keyed.into_iter().map(|(circle, _)| circle).collect()
+    }
+}
+
+/// Compare two Meridian circle display labels in natural, case-insensitive, diacritic-folded
+/// alphabetical order, breaking ties deterministically by exact label then circle ID.
+pub fn compare_circle_labels(
+    a_label: &str,
+    a_id: &str,
+    b_label: &str,
+    b_id: &str,
+) -> std::cmp::Ordering {
+    let a_folded = fold_for_alphabetical_sort(a_label);
+    let b_folded = fold_for_alphabetical_sort(b_label);
+    compare_natural_folded(&a_folded, &b_folded)
+        .then_with(|| a_label.cmp(b_label))
+        .then_with(|| a_id.cmp(b_id))
+}
+
+fn fold_for_alphabetical_sort(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        for lower in ch.to_lowercase() {
+            match lower {
+                '\u{0300}'..='\u{036F}' => {}
+                'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'ă' | 'ą' => out.push('a'),
+                'æ' => out.push_str("ae"),
+                'ç' | 'ć' | 'ĉ' | 'ċ' | 'č' => out.push('c'),
+                'ď' | 'đ' => out.push('d'),
+                'è' | 'é' | 'ê' | 'ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' => out.push('e'),
+                'ĝ' | 'ğ' | 'ġ' | 'ģ' => out.push('g'),
+                'ĥ' | 'ħ' => out.push('h'),
+                'ì' | 'í' | 'î' | 'ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' => out.push('i'),
+                'ĵ' => out.push('j'),
+                'ķ' => out.push('k'),
+                'ĺ' | 'ļ' | 'ľ' | 'ŀ' | 'ł' => out.push('l'),
+                'ñ' | 'ń' | 'ņ' | 'ň' => out.push('n'),
+                'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' | 'ŏ' | 'ő' => out.push('o'),
+                'œ' => out.push_str("oe"),
+                'ŕ' | 'ŗ' | 'ř' => out.push('r'),
+                'ś' | 'ŝ' | 'ş' | 'š' => out.push('s'),
+                'ß' => out.push_str("ss"),
+                'ţ' | 'ť' | 'ŧ' => out.push('t'),
+                'ù' | 'ú' | 'û' | 'ü' | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' => {
+                    out.push('u')
+                }
+                'ŵ' => out.push('w'),
+                'ý' | 'ÿ' | 'ŷ' => out.push('y'),
+                'ź' | 'ż' | 'ž' => out.push('z'),
+                other => out.push(other),
+            }
+        }
+    }
+    out
+}
+
+/// Natural comparison over already-folded strings.
+///
+/// Isomorphic to lexicographic order over elements where each maximal ASCII digit run is a single
+/// canonical unsigned integer ordered between chars `< '0'` and chars `> '9'`, guaranteeing a
+/// strict total order with no integer-overflow edge cases.
+fn compare_natural_folded(a: &str, b: &str) -> std::cmp::Ordering {
+    let mut ai = 0;
+    let mut bi = 0;
+    while ai < a.len() && bi < b.len() {
+        let a_rest = &a[ai..];
+        let b_rest = &b[bi..];
+        let (Some(ca), Some(cb)) = (a_rest.chars().next(), b_rest.chars().next()) else {
+            break;
+        };
+        if ca.is_ascii_digit() && cb.is_ascii_digit() {
+            let a_len = a_rest
+                .bytes()
+                .take_while(|byte| byte.is_ascii_digit())
+                .count();
+            let b_len = b_rest
+                .bytes()
+                .take_while(|byte| byte.is_ascii_digit())
+                .count();
+            let a_num = a_rest[..a_len].trim_start_matches('0');
+            let b_num = b_rest[..b_len].trim_start_matches('0');
+            let ord = a_num.len().cmp(&b_num.len()).then_with(|| a_num.cmp(b_num));
+            if ord != std::cmp::Ordering::Equal {
+                return ord;
+            }
+            ai += a_len;
+            bi += b_len;
+        } else {
+            let ord = ca.cmp(&cb);
+            if ord != std::cmp::Ordering::Equal {
+                return ord;
+            }
+            ai += ca.len_utf8();
+            bi += cb.len_utf8();
+        }
+    }
+    (a.len() - ai).cmp(&(b.len() - bi))
 }
 
 #[cfg(test)]
@@ -713,5 +823,56 @@ mod tests {
             html.contains(EXPECTED),
             "SSR banner for ?error=upstream-rejected-images must show notice text"
         );
+    }
+
+    #[test]
+    fn compare_circle_labels_is_a_natural_diacritic_folded_strict_total_order() {
+        let samples = [
+            ("a ", "1"),
+            ("a!", "1"),
+            ("a01", "1"),
+            ("a1", "1"),
+            ("a2", "1"),
+            ("a10", "1"),
+            ("a999999999999999999999999999999", "1"),
+            ("a1000000000000000000000000000000", "1"),
+            ("aa", "1"),
+            ("Alpha", "c-a"),
+            ("Alpha", "c-b"),
+            ("Coder", "1"),
+            ("coder", "1"),
+            ("CursorHacked", "1"),
+            ("Equipe", "1"),
+            ("Équipe", "1"),
+            ("e\u{0301}tude", "1"),
+            ("Java4Shell", "1"),
+            ("Kubecost", "1"),
+            ("Lab02", "1"),
+            ("Lab2", "1"),
+            ("Lab10", "1"),
+            ("Nginx2Root", "1"),
+            ("Oeuvre", "1"),
+            ("Œuvre", "1"),
+        ];
+
+        // Verify strict total order axioms (reflexivity, antisymmetry, transitivity) across all triples.
+        for (i, &(la, ia)) in samples.iter().enumerate() {
+            assert_eq!(
+                compare_circle_labels(la, ia, la, ia),
+                std::cmp::Ordering::Equal
+            );
+            for (j, &(lb, ib)) in samples.iter().enumerate() {
+                let ab = compare_circle_labels(la, ia, lb, ib);
+                let ba = compare_circle_labels(lb, ib, la, ia);
+                assert_eq!(ab, ba.reverse(), "antisymmetry failed for ({la}, {lb})");
+                if i < j {
+                    assert_eq!(
+                        ab,
+                        std::cmp::Ordering::Less,
+                        "expected `{la}` ({ia}) < `{lb}` ({ib})"
+                    );
+                }
+            }
+        }
     }
 }
