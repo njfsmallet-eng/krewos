@@ -161,8 +161,8 @@ fn the_send_button_is_project_staircase_with_a_spoken_name() {
     );
     assert!(button.contains("class=\"staircase-glide\""), "{button}");
     assert!(
-        button.contains("class=\"staircase-breathe\""),
-        "dedicated breathe layer isolates equilibrium float from glide and rig unfurl: {button}"
+        !button.contains("class=\"staircase-breathe\""),
+        "steady Tensioned state must not carry a continuous breathing wrapper: {button}"
     );
     assert!(button.contains("class=\"staircase-rig\""), "{button}");
     assert_eq!(
@@ -290,22 +290,23 @@ fn the_souffle_renders_orbital_chamber_and_staircase_css_contract() {
             && APP_CSS.contains(".staircase-chamber-orbit")
             && APP_CSS.contains(".souffle__chamber-sheen")
             && APP_CSS.contains(".souffle__chamber-edge")
-            && APP_CSS.contains("@keyframes mc-staircase-breathe")
             && APP_CSS.contains("@keyframes mc-staircase-trails")
             && APP_CSS.contains("translateY(-21px) scale(0.84)")
-            && APP_CSS.contains(".is-typing-pulse")
             && APP_CSS.contains(".souffle.has-text")
             && APP_CSS.contains(".souffle.is-launching")
             && APP_CSS.contains("--souffle-chamber-clearance: 54px")
             && APP_CSS.contains(".souffle[data-composer-turn-active]"),
-        "APP_CSS must wire Orbital Chamber sheen/edge, hero-scale Staircase ring & 4 phases, and dual-button clearance"
+        "APP_CSS must wire Orbital Chamber sheen/edge, hero-scale Staircase ring, hover, launch glide, and dual-button clearance"
     );
     assert!(
         !APP_CSS.contains("mc-comet-away")
             && !APP_CSS.contains("meridian__glyph--comet")
             && !APP_CSS.contains("mc-photon-drift")
-            && !APP_CSS.contains("souffle__photon-wave"),
-        "legacy comet loop and sinusoidal wave CSS must be removed"
+            && !APP_CSS.contains("souffle__photon-wave")
+            && !APP_CSS.contains("mc-staircase-breathe")
+            && !APP_CSS.contains("mc-staircase-probe-pulse")
+            && !APP_CSS.contains(".is-typing-pulse"),
+        "legacy comet loop, sinusoidal wave, keystroke pulse, and idle breathing animations must stay absent"
     );
 }
 

@@ -97,8 +97,8 @@ pub const SEED_GLYPH: &str = concat!(
 
 /// Project Staircase (send): a 3-sided concave catenary solar sail tethered by 3 gossamer
 /// nanofibers to a radial-glow micro-probe, oriented 45° up-right inside a static `<g>` frame
-/// framed by an elliptical Orbital Chamber launch ring, with dual cross-fade canopy layers,
-/// an isolated equilibrium breathe layer, and 3 laminar slip-stream trails.
+/// framed by an elliptical Orbital Chamber launch ring, with dual cross-fade canopy layers
+/// and 3 laminar slip-stream trails.
 pub const STAIRCASE_GLYPH: &str = concat!(
     "<svg class=\"meridian__glyph meridian__glyph--staircase staircase-icon\" ",
     "xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 28 28\" width=\"40\" height=\"40\" ",
@@ -130,7 +130,6 @@ pub const STAIRCASE_GLYPH: &str = concat!(
     "<line class=\"staircase-trail staircase-trail--wing\" x1=\"9.0\" y1=\"-13.2\" x2=\"9.0\" y2=\"-26.2\" vector-effect=\"non-scaling-stroke\"/>",
     "</g>",
     "<g class=\"staircase-glide\">",
-    "<g class=\"staircase-breathe\">",
     "<g class=\"staircase-rig\">",
     "<line class=\"staircase-fiber\" x1=\"0\" y1=\"0\" x2=\"-9.2\" y2=\"-13.2\" vector-effect=\"non-scaling-stroke\"/>",
     "<line class=\"staircase-fiber\" x1=\"0\" y1=\"0\" x2=\"9.2\" y2=\"-13.2\" vector-effect=\"non-scaling-stroke\"/>",
@@ -143,7 +142,6 @@ pub const STAIRCASE_GLYPH: &str = concat!(
     "</g>",
     "<circle class=\"staircase-probe-halo\" cx=\"0\" cy=\"0\" r=\"4.8\"/>",
     "<circle class=\"staircase-probe\" cx=\"0\" cy=\"0\" r=\"1.3\"/>",
-    "</g>",
     "</g>",
     "</g>",
     "</svg>"

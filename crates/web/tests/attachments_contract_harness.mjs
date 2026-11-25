@@ -2957,19 +2957,17 @@ async function assertStaircaseArmedAndLaunchGlideContracts(js78, js80 = JS80) {
     resolvePost();
     await sendPromise;
 
-    // Keystroke pulse (.is-typing-pulse) fires on typing and settles cleanly
+    // Continued typing keeps the composer calmly armed without any keystroke pulse class
     r.textarea.value = "Audit";
     r.textarea.dispatchEvent({ type: "input" });
+    r.textarea.value = "Audit cluster";
+    r.textarea.dispatchEvent({ type: "input" });
     assert(
-      r.form.classList.contains("is-typing-pulse") &&
-        r.submit.classList.contains("is-typing-pulse"),
-      "typing an armed draft pulses photonic tension on form and submit",
-    );
-    r.advanceTimers(220);
-    assert(
-      !r.form.classList.contains("is-typing-pulse") &&
+      r.form.classList.contains("has-text") &&
+        r.submit.classList.contains("is-armed") &&
+        !r.form.classList.contains("is-typing-pulse") &&
         !r.submit.classList.contains("is-typing-pulse"),
-      "typing pulse settles back to living Tensioned equilibrium",
+      "typing stays calmly armed with zero keystroke pulse classes",
     );
 
     // Live turn arriving mid-glide (t=30ms) lets Send complete its 380ms glide before Stop swaps in

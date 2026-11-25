@@ -23,7 +23,6 @@
 
   const COMPOSER_LAUNCH_GLIDE_MS = 380;
   const COMPOSER_LAUNCH_RESET_MS = 180;
-  const COMPOSER_TYPING_PULSE_MS = 200;
 
   function composerToggleClass(el, name, active) {
     if (!el) return;
@@ -62,8 +61,6 @@
         glideTimer: 0,
         resetting: false,
         resetTimer: 0,
-        typingPulsing: false,
-        typingPulseTimer: 0,
       };
       composerConversations.set(key, bucket);
     }
@@ -76,44 +73,6 @@
     composerToggleClass(form, "is-launching", bucket.gliding === true);
     composerToggleClass(submit, "is-launching", bucket.gliding === true);
     composerToggleClass(submit, "is-resetting", bucket.resetting === true);
-    composerToggleClass(form, "is-typing-pulse", bucket.typingPulsing === true);
-    composerToggleClass(submit, "is-typing-pulse", bucket.typingPulsing === true);
-  }
-
-  function composerClearTypingPulse(form) {
-    const bucket = composerAttachmentBucket(form);
-    if (!bucket) return;
-    if (bucket.typingPulseTimer && typeof clearTimeout === "function") {
-      clearTimeout(bucket.typingPulseTimer);
-    }
-    bucket.typingPulseTimer = 0;
-    if (!bucket.typingPulsing) return;
-    bucket.typingPulsing = false;
-    composerApplyGlideClasses(form, bucket);
-    const live = composerFormFor(composerConversationKey(form));
-    if (live && live !== form) composerApplyGlideClasses(live, bucket);
-  }
-
-  function composerTriggerTypingPulse(form) {
-    const bucket = composerAttachmentBucket(form);
-    if (!bucket || bucket.gliding) return;
-    if (!composerHasClass(form, "has-text")) {
-      composerClearTypingPulse(form);
-      return;
-    }
-    if (bucket.typingPulseTimer && typeof clearTimeout === "function") {
-      clearTimeout(bucket.typingPulseTimer);
-      bucket.typingPulseTimer = 0;
-    }
-    bucket.typingPulsing = true;
-    composerApplyGlideClasses(form, bucket);
-    const live = composerFormFor(composerConversationKey(form));
-    if (live && live !== form) composerApplyGlideClasses(live, bucket);
-    if (typeof setTimeout === "function") {
-      bucket.typingPulseTimer = setTimeout(() => {
-        composerClearTypingPulse(form);
-      }, COMPOSER_TYPING_PULSE_MS);
-    }
   }
 
   function composerClearLaunchReset(form) {
@@ -169,15 +128,10 @@
       clearTimeout(bucket.resetTimer);
       bucket.resetTimer = 0;
     }
-    if (bucket.typingPulseTimer && typeof clearTimeout === "function") {
-      clearTimeout(bucket.typingPulseTimer);
-      bucket.typingPulseTimer = 0;
-    }
     bucket.glideToken = (bucket.glideToken || 0) + 1;
     const token = bucket.glideToken;
     bucket.gliding = true;
     bucket.resetting = false;
-    bucket.typingPulsing = false;
     composerApplyGlideClasses(form, bucket);
     syncComposerSubmitState(form);
     const live = composerFormFor(composerConversationKey(form));
@@ -548,7 +502,6 @@
       submit.setAttribute("disabled", "");
       composerToggleClass(form, "has-text", false);
       composerToggleClass(submit, "is-armed", false);
-      if (bucket && bucket.typingPulsing) composerClearTypingPulse(form);
       return;
     }
     submit.removeAttribute("hidden");
@@ -563,8 +516,6 @@
     if (isArmed) {
       if (bucket && bucket.gliding) composerClearLaunchGlide(form, null, false);
       else if (bucket && bucket.resetting) composerClearLaunchReset(form);
-    } else if (bucket && bucket.typingPulsing) {
-      composerClearTypingPulse(form);
     }
   }
 
@@ -713,10 +664,7 @@
       event.preventDefault();
       composerTryAddFiles(form, files);
     });
-    field?.addEventListener("input", () => {
-      syncComposerSubmitState(form);
-      composerTriggerTypingPulse(form);
-    });
+    field?.addEventListener("input", () => syncComposerSubmitState(form));
     field?.addEventListener("change", () => syncComposerSubmitState(form));
     wireComposerDrop(form);
     // A re-rendered composer picks up its conversation's staged images and send lock.
