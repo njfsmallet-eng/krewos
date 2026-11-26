@@ -1,8 +1,8 @@
 //! Immutable migration IDs and atomic legacy adoption, including safe parent-table rebuilds.
 use super::{SqliteStore, StoreError, map_sqlite_error, map_sqlite_write_error};
 
-pub const LATEST_SCHEMA_VERSION: u32 = 11;
-const MIGRATIONS: [&str; 11] = [
+pub const LATEST_SCHEMA_VERSION: u32 = 12;
+const MIGRATIONS: [&str; 12] = [
     "conversation_ledger_and_legacy_adoption",
     "application_authentication_sessions",
     "durable_turns_and_idempotency",
@@ -14,6 +14,7 @@ const MIGRATIONS: [&str; 11] = [
     "vault_secrets_and_requests",
     "permissions_approvals_and_edit_journal",
     "agents_diacritic_folded_names",
+    "tool_audit_result_summary_and_thread_index",
 ];
 
 fn history_error(detail: &str) -> StoreError {
@@ -160,6 +161,7 @@ impl SqliteStore {
                     9 => self.migrate_vault_secrets()?,
                     10 => self.migrate_permissions_and_governance()?,
                     11 => self.migrate_agents_name_normalized()?,
+                    12 => self.migrate_tool_audit_result_summary()?,
                     _ => return Err(history_error("unregistered migration")),
                 }
                 #[cfg(test)]

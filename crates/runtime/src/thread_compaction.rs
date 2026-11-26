@@ -3,7 +3,8 @@
 use crate::agent_loop::{ByokCredentials, OneTurnLlmBackend, StubByokProvider};
 use crate::agent_memory::agent_memory_system_content;
 use crate::compile_turn_messages::{
-    COMPILED_MESSAGES_MAX_CHARS, THREAD_HISTORY_MAX_MESSAGES, thread_summary_system_content,
+    COMPILED_MESSAGES_MAX_CHARS, THREAD_HISTORY_MAX_MESSAGES, is_internal_system_continuation_row,
+    thread_summary_system_content,
 };
 use crate::openai_compat::{ChatCompletionMessage, OpenAiCompatError};
 use crate::workspace_agents_md::workspace_agents_md_system_content;
@@ -64,6 +65,7 @@ fn thread_would_exceed_soft_caps_with_context(
 ) -> bool {
     let mut transcript: Vec<ChatCompletionMessage> = thread_history
         .iter()
+        .filter(|row| !is_internal_system_continuation_row(row))
         .filter_map(|row| {
             let body = row.body.trim();
             if body.is_empty() {
@@ -280,14 +282,33 @@ pub(crate) fn plan_thread_compaction_at_turn_in_store(
 }
 
 /// Build a compaction plan when soft caps would be exceeded and a prefix can be summarized.
+///
+/// Internal `[Permissions: ...]` / `[Vault: ...]` continuation rows never count toward the
+/// [`THREAD_COMPACTION_TAIL_MESSAGES`] conversation tail, and the compaction watermark never
+/// advances to or past the most recent human `MessageRole::User` row so an active multi-step
+/// approval task can never evict the human prompt that started it.
 pub fn plan_thread_compaction(
     thread_history: &[Message],
     compaction: &ThreadCompactionState,
 ) -> Option<CompactionPlan> {
-    if thread_history.len() <= THREAD_COMPACTION_TAIL_MESSAGES {
+    let real_indices: Vec<usize> = thread_history
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, m)| (!is_internal_system_continuation_row(m)).then_some(idx))
+        .collect();
+    if real_indices.len() <= THREAD_COMPACTION_TAIL_MESSAGES {
         return None;
     }
-    let tail_start = thread_history.len() - THREAD_COMPACTION_TAIL_MESSAGES;
+    let mut tail_start = real_indices[real_indices.len() - THREAD_COMPACTION_TAIL_MESSAGES];
+    if let Some(last_human_idx) = thread_history
+        .iter()
+        .rposition(|m| m.role == MessageRole::User)
+    {
+        tail_start = tail_start.min(last_human_idx);
+    }
+    if tail_start == 0 {
+        return None;
+    }
     let new_through_id = thread_history[tail_start - 1].id.clone();
 
     let after_watermark =
@@ -328,6 +349,9 @@ fn format_messages_for_summary(
 ) -> String {
     let mut out = String::new();
     for msg in messages {
+        if is_internal_system_continuation_row(msg) {
+            continue;
+        }
         let speaker = msg.agent_id.as_ref().and_then(|id| speaker_names.get(id));
         let label = match (msg.role, speaker) {
             (MessageRole::User, _) if !speaker_names.is_empty() => GROUP_CANAL_USER_SPEAKER_LABEL,
@@ -897,5 +921,37 @@ mod speaker_name_tests {
             Some(newer_watermark.id.as_str())
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn system_continuations_do_not_trigger_compaction_or_enter_summary_text() {
+        let mut history = vec![row(MessageRole::User, None, "ANCHOR-SPEC-7391")];
+        for i in 1..=25 {
+            history.push(row(
+                MessageRole::System,
+                None,
+                &format!(
+                    "[Permissions: operator approved `shell_exec` with arguments {{\"command\":\"step-{i}\"}}. Execution succeeded: {{\"stdout\":\"{}\"}}.]",
+                    "x".repeat(2_400)
+                ),
+            ));
+        }
+        assert!(
+            !thread_would_exceed_soft_caps_with_workspace_agents_md(
+                None,
+                None,
+                None,
+                &history,
+                "follow-up"
+            ),
+            "internal system continuations must not inflate soft-cap detection"
+        );
+        assert!(
+            plan_thread_compaction(&history, &ThreadCompactionState::default()).is_none(),
+            "thread with 1 human row and 25 system continuations must not plan compaction"
+        );
+        let summary_input = format_messages_for_summary(&history, &HashMap::new());
+        assert!(summary_input.contains("ANCHOR-SPEC-7391"));
+        assert!(!summary_input.contains("[Permissions: operator approved"));
     }
 }

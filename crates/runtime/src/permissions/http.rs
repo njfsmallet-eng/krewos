@@ -869,7 +869,7 @@ pub async fn post_api_approval_approve(
     exec_scope.publish(RuntimeEvent::ToolStart(ToolStart {
         call_id: updated_req.call_id.clone(),
         tool_name: updated_req.tool_name.clone(),
-        arguments: scrubbed_args_value,
+        arguments: scrubbed_args_value.clone(),
         agent_id: Some(updated_req.agent_id.clone()),
         thread_id: Some(updated_req.thread_id.clone()),
     }));
@@ -884,6 +884,7 @@ pub async fn post_api_approval_approve(
     let state_for_bg = state.clone();
     let state_for_abort = state.clone();
     let bg_req = updated_req.clone();
+    let scrubbed_args_for_audit = scrubbed_args_value.clone();
     let join = tokio::spawn(async move {
         let _in_flight = in_flight;
         let mut preempt_watch = cancel_guard.preempt_watch();
@@ -895,6 +896,7 @@ pub async fn post_api_approval_approve(
             &bg_req.call_id,
             &bg_req.tool_name,
             &effective_args,
+            &scrubbed_args_for_audit,
             secrets,
             &redactor,
         );
@@ -905,7 +907,7 @@ pub async fn post_api_approval_approve(
             res = exec_fut => Some(res),
         };
 
-        let Some((exec_ok, exec_summary)) = outcome else {
+        let Some((exec_ok, exec_summary, audit_summary)) = outcome else {
             state_for_bg
                 .terminal_manager()
                 .abort_running_exec_runs_for_agent(&bg_req.agent_id);
@@ -940,9 +942,18 @@ pub async fn post_api_approval_approve(
             } else {
                 ToolAuditOutcome::Failed
             };
+            let edited_args_for_audit = is_edited.then_some(scrubbed_args_for_audit);
             let _ = state_for_bg
                 .call_store(move |store| {
-                    store.finish_tool_audit(seq, audit_outcome, Some(exec_ok), None, None)
+                    store.finish_tool_audit_with_details(
+                        seq,
+                        audit_outcome,
+                        Some(exec_ok),
+                        None,
+                        None,
+                        Some(&audit_summary),
+                        edited_args_for_audit.as_ref(),
+                    )
                 })
                 .await;
         }
@@ -1089,11 +1100,14 @@ pub async fn post_api_approval_reject(
             )?;
             if let Some(seq) = updated.audit_seq {
                 let reason = scrubbed_steer.as_deref().unwrap_or("rejected_by_operator");
-                let _ = store.finish_tool_audit(
+                let summary = format!("rejected by operator: {reason}");
+                let _ = store.finish_tool_audit_with_details(
                     seq,
                     ToolAuditOutcome::RejectedByUser,
                     Some(false),
                     Some(reason),
+                    None,
+                    Some(&summary),
                     None,
                 );
             }
@@ -1154,9 +1168,10 @@ async fn execute_approved_tool_call(
     call_id: &str,
     tool_name: &str,
     arguments: &Value,
+    scrubbed_arguments: &Value,
     secrets: Vec<crate::vault::ResolvedVaultSecret>,
     redactor: &VaultRedactor,
-) -> (bool, String) {
+) -> (bool, String, String) {
     let _permit = state.tool_call_permits().clone().acquire_owned().await.ok();
     let timeout_secs = state
         .turn_limits()
@@ -1286,18 +1301,16 @@ async fn execute_approved_tool_call(
             }
         };
 
-    let scrubbed = if redactor.is_empty() {
-        raw_val.to_string()
-    } else {
-        redactor.redact_json_value(&raw_val).to_string()
-    };
-    let bounded: String = if scrubbed.chars().count() > 2_400 {
-        let head: String = scrubbed.chars().take(2_400).collect();
-        format!("{head}…[truncated]")
-    } else {
-        scrubbed
-    };
-    (ok, bounded)
+    let bounded =
+        crate::tool_context_ledger::format_bounded_approved_tool_result(&raw_val, redactor);
+    let audit_summary = crate::tool_context_ledger::summarize_tool_execution_for_audit(
+        tool_name,
+        scrubbed_arguments,
+        ok,
+        &raw_val,
+        redactor,
+    );
+    (ok, bounded, audit_summary)
 }
 
 #[derive(Debug, Clone)]

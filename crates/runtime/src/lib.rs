@@ -67,6 +67,7 @@ mod threads_create;
 mod threads_mutate;
 mod tool_bus;
 mod tool_call_bus;
+pub mod tool_context_ledger;
 pub mod tool_policy;
 pub mod tool_worker;
 mod turn_limits;
@@ -217,6 +218,12 @@ pub use thread_compaction::{
     summarize_for_compaction, thread_would_exceed_soft_caps, try_compact_thread_in_store,
 };
 pub use tool_bus::RuntimeEventBus;
+pub use tool_context_ledger::{
+    APPROVED_TOOL_RESULT_MAX_CHARS, APPROVED_TOOL_STREAM_MAX_CHARS, MAX_TOOL_LEDGER_ENTRIES,
+    TOOL_LEDGER_MAX_CHARS, VERIFIED_TOOL_LEDGER_SYSTEM_PREFIX, cap_head_tail_with_metadata,
+    coalesce_active_system_continuations, format_bounded_approved_tool_result,
+    render_verified_tool_ledger, summarize_tool_execution_for_audit,
+};
 pub use turns::{
     FORBIDDEN_INGRESS_TITLE_SUBSTRINGS, INGRESS_PARENT_MESSAGE_ID, INGRESS_THREAD_TITLE_MAX_LEN,
     PostTurnBody, PostTurnStopBody, TurnStopOutcome, ingress_thread_title_from_user_message,

@@ -85,6 +85,8 @@ mod agent_tools_with_shared_mcp;
 mod api_agent_persona;
 #[path = "integration/api_error_response_bodies.rs"]
 mod api_error_response_bodies;
+#[path = "integration/approval_context_and_tool_ledger.rs"]
+mod approval_context_and_tool_ledger;
 #[path = "integration/attachments_api.rs"]
 mod attachments_api;
 #[path = "integration/attachments_provider.rs"]

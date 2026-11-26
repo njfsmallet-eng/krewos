@@ -503,6 +503,8 @@ pub struct GroupTurnPrepared {
     pub members_to_run: Vec<String>,
     pub group_addressing_broadcast: bool,
     pub accepted_outbox_seq: Option<u64>,
+    /// `true` for internal `[Permissions: ...]` / `[Vault: ...]` continuations (never trigger mid-task compaction).
+    pub is_system_continuation: bool,
 }
 
 /// Per-user-turn state shared by the group member wakes.
@@ -1020,6 +1022,7 @@ fn prepare_group_turn_persist(
             members_to_run,
             group_addressing_broadcast,
             accepted_outbox_seq,
+            is_system_continuation: false,
         },
     )))
 }
@@ -1036,6 +1039,8 @@ fn build_group_turn_prepared_from_durable_turn(
     let thread_members = load_group_thread_members_with_skills(store, &members, workspace_root)?;
     let skill_instructions = None;
     let member_id_and_names = group_thread_member_id_names(&thread_members);
+    let is_system_continuation =
+        turn.agent_id.is_some() && is_system_continuation_turn_message(&turn.user_body);
     let (group_addressing_broadcast, members_to_run) = match turn.agent_id.as_deref() {
         Some(target_id) => {
             let targets = if members.iter().any(|m| m == target_id) {
@@ -1072,6 +1077,7 @@ fn build_group_turn_prepared_from_durable_turn(
         members_to_run,
         group_addressing_broadcast,
         accepted_outbox_seq,
+        is_system_continuation,
     })
 }
 
@@ -1204,7 +1210,9 @@ pub(crate) async fn execute_prepared_group_turn(
         .agent_activity()
         .begin_turn(members.iter().map(String::as_str));
 
-    if state.group_turn_queues().stop_generation(thread_id) <= turn_start_stop_generation {
+    if !prepared.is_system_continuation
+        && state.group_turn_queues().stop_generation(thread_id) <= turn_start_stop_generation
+    {
         compact_thread_for_turn(
             state.as_ref(),
             thread_id,
@@ -2668,6 +2676,7 @@ struct IngressCompileContext {
     user_preempted_prior_turn: bool,
     reserved_tool_loop_chars: usize,
     max_chars: usize,
+    vault_redactor: Arc<crate::vault::VaultRedactor>,
     now: std::time::SystemTime,
     now_unix_secs: u64,
 }
@@ -2831,10 +2840,40 @@ fn compile_ingress_context(
     } else {
         CurrentTurnInput::AppendNew(&input.user_text)
     };
+    let mut tool_execution_ledger = None;
+    if let (Some(store), Some(thread_id)) = (store, body.thread_id.as_deref()) {
+        let watermark_created_at: Option<&str> = compaction
+            .as_ref()
+            .filter(|c| !c.summary.trim().is_empty())
+            .and_then(|c| c.summary_through_id.as_deref())
+            .and_then(|wm_id| {
+                history
+                    .iter()
+                    .find(|m| m.id == wm_id)
+                    .map(|m| m.created_at.as_str())
+            });
+        let mut audit_rows = store
+            .list_tool_audit_for_thread_agent(thread_id, agent_id, 64)
+            .unwrap_or_default();
+        if let Some(wm_ts) = watermark_created_at {
+            audit_rows.retain(|r| r.created_at.as_str() > wm_ts);
+        }
+        let journal_rows = store
+            .list_workspace_edit_journal(Some(agent_id), Some(thread_id), 64)
+            .unwrap_or_default();
+        tool_execution_ledger = crate::tool_context_ledger::render_verified_tool_ledger(
+            &audit_rows,
+            &journal_rows,
+            &input.vault_redactor,
+            crate::tool_context_ledger::MAX_TOOL_LEDGER_ENTRIES,
+            crate::tool_context_ledger::TOOL_LEDGER_MAX_CHARS,
+        );
+    }
     let compiled = compile_turn_with_report(&CompileTurnInput {
         skill_instructions: input.skill_instructions.as_deref(),
         workspace_agents_md: input.workspace_agents_md.as_deref(),
         agent_memory: (!memory.trim().is_empty()).then_some(memory.as_str()),
+        tool_execution_ledger: tool_execution_ledger.as_deref(),
         thread_history: &history,
         current_turn,
         active_turn_user_message_id: current_user_message_id,
@@ -3004,6 +3043,7 @@ async fn execute_turn_llm(
     if let Some(ref loaded) = loaded_workspace_agents_md {
         trace.log_workspace_agents_md(agent_id, loaded.chars, loaded.truncated);
     }
+    let vault_redactor = Arc::new(crate::vault::VaultRedactor::new(&resolved_secrets));
     let compile_input = IngressCompileContext {
         agent_id: compile_agent,
         body: body.clone(),
@@ -3027,6 +3067,7 @@ async fn execute_turn_llm(
         user_preempted_prior_turn,
         reserved_tool_loop_chars: 0,
         max_chars: crate::compile_turn_messages::COMPILED_MESSAGES_MAX_CHARS,
+        vault_redactor,
         now: state.clock().now(),
         now_unix_secs: unix_now_secs(),
     };
@@ -3743,6 +3784,7 @@ pub(crate) async fn submit_system_continuation_turn(
                         members_to_run: vec![target_agent],
                         group_addressing_broadcast: false,
                         accepted_outbox_seq: Some(turn_accepted_outbox.seq),
+                        is_system_continuation: true,
                     };
                     state_for_enqueue
                         .group_turn_queues()
@@ -3878,17 +3920,8 @@ pub(crate) async fn drive_queued_dm_turns(
             skill_id: None,
             attachment_ids: Vec::new(),
         };
-        if !thread_guard.preempt_watch().is_preempted() {
-            compact_thread_for_turn(
-                state,
-                thread_id,
-                &turn_body,
-                None,
-                Some(parsed_agent.as_str()),
-                None,
-            )
-            .await;
-        }
+        // Never trigger thread compaction mid-task during an internal permission/vault resume turn;
+        // compaction runs on human turns and post-turn once the active task finishes.
         let early_row = EarlyDmUserRow {
             turn_id: claimed.id.clone(),
             thread_id: thread_id.to_string(),

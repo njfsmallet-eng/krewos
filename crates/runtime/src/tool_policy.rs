@@ -81,13 +81,34 @@ impl ToolAuditSink {
         ok: Option<bool>,
         refusal: Option<(String, String)>,
     ) -> Result<(), StoreError> {
+        self.finish_with_summary(seq, outcome, ok, refusal, None)
+            .await
+    }
+
+    /// Complete a pending row with the call's final outcome and a compact Vault-scrubbed summary.
+    pub(crate) async fn finish_with_summary(
+        &self,
+        seq: u64,
+        outcome: ToolAuditOutcome,
+        ok: Option<bool>,
+        refusal: Option<(String, String)>,
+        result_summary: Option<String>,
+    ) -> Result<(), StoreError> {
         self.service
             .submit(move |store| {
                 let (reason, rule) = match &refusal {
                     Some((reason, rule)) => (Some(reason.as_str()), Some(rule.as_str())),
                     None => (None, None),
                 };
-                store.finish_tool_audit(seq, outcome, ok, reason, rule)
+                store.finish_tool_audit_with_details(
+                    seq,
+                    outcome,
+                    ok,
+                    reason,
+                    rule,
+                    result_summary.as_deref(),
+                    None,
+                )
             })?
             .await
     }

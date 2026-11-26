@@ -702,7 +702,10 @@ mod migration_tests {
     fn schema_versions_are_recorded_once_and_survive_reopen() {
         let (dir, store) = fixture();
         store.migrate().expect("migrate");
-        assert_eq!(store.schema_version().expect("version"), 11);
+        assert_eq!(
+            store.schema_version().expect("version"),
+            LATEST_SCHEMA_VERSION
+        );
         let count = || {
             store
                 .conn
@@ -711,12 +714,15 @@ mod migration_tests {
                 })
                 .expect("history")
         };
-        assert_eq!(count(), 11);
+        assert_eq!(count(), i64::from(LATEST_SCHEMA_VERSION));
         store.migrate().expect("repeat");
-        assert_eq!(count(), 11);
+        assert_eq!(count(), i64::from(LATEST_SCHEMA_VERSION));
         drop(store);
         let reopened = SqliteStore::open(dir.path().join("test.sqlite")).expect("reopen");
-        assert_eq!(reopened.schema_version().expect("version"), 11);
+        assert_eq!(
+            reopened.schema_version().expect("version"),
+            LATEST_SCHEMA_VERSION
+        );
     }
 
     #[test]
@@ -734,15 +740,18 @@ mod migration_tests {
             .expect("seed v10 normalized name");
         store
             .conn
-            .execute("DELETE FROM schema_migrations WHERE version = 11", [])
+            .execute("DELETE FROM schema_migrations WHERE version >= 11", [])
             .expect("rewind journal to v10");
         store
             .conn
             .pragma_update(None, "user_version", 10)
             .expect("rewind user_version to v10");
 
-        store.migrate().expect("upgrade v10 -> v11");
-        assert_eq!(store.schema_version().expect("version"), 11);
+        store.migrate().expect("upgrade v10 -> latest");
+        assert_eq!(
+            store.schema_version().expect("version"),
+            LATEST_SCHEMA_VERSION
+        );
         assert!(matches!(
             store.create_agent("elodie"),
             Err(StoreError::AgentNameTaken { existing_name }) if existing_name == "Élodie"
@@ -823,7 +832,10 @@ mod migration_tests {
             1
         );
         store.migrate().expect("retry");
-        assert_eq!(store.schema_version().expect("version"), 11);
+        assert_eq!(
+            store.schema_version().expect("version"),
+            LATEST_SCHEMA_VERSION
+        );
     }
 
     #[test]
@@ -834,7 +846,10 @@ mod migration_tests {
         assert!(store.table_exists("agents").expect("agents"));
         assert!(!store.table_exists("auth_sessions").expect("sessions"));
         store.migrate().expect("resume");
-        assert_eq!(store.schema_version().expect("version"), 11);
+        assert_eq!(
+            store.schema_version().expect("version"),
+            LATEST_SCHEMA_VERSION
+        );
     }
 
     #[test]
@@ -880,7 +895,10 @@ mod migration_tests {
             )
             .expect("history");
         assert_eq!(name, "unknown_history");
-        assert_eq!(store.schema_version().expect("version"), 11);
+        assert_eq!(
+            store.schema_version().expect("version"),
+            LATEST_SCHEMA_VERSION
+        );
     }
 
     #[test]
@@ -928,14 +946,17 @@ mod migration_tests {
                 assert_eq!(handle.join().expect("thread"), Ok(()));
             }
             let audit = SqliteStore::open(dir.path().join("test.sqlite")).expect("audit");
-            assert_eq!(audit.schema_version().expect("version"), 11);
+            assert_eq!(
+                audit.schema_version().expect("version"),
+                LATEST_SCHEMA_VERSION
+            );
             assert_eq!(
                 audit
                     .conn
                     .query_row("SELECT COUNT(*) FROM schema_migrations", [], |row| row
                         .get::<_, i64>(0))
                     .expect("journal"),
-                11
+                i64::from(LATEST_SCHEMA_VERSION)
             );
         }
     }

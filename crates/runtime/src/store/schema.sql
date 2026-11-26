@@ -148,12 +148,14 @@ CREATE TABLE IF NOT EXISTS tool_audit_log (
         ('pending', 'awaiting_approval', 'refused', 'rejected_by_user', 'executed', 'failed', 'timed_out', 'interrupted')),
     ok INTEGER,
     arguments_json TEXT NOT NULL,
+    result_summary TEXT,
     created_at TEXT NOT NULL,
     finished_at TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_tool_audit_turn ON tool_audit_log (turn_id, seq);
 CREATE INDEX IF NOT EXISTS idx_tool_audit_agent ON tool_audit_log (agent_id, seq);
+CREATE INDEX IF NOT EXISTS idx_tool_audit_thread_agent ON tool_audit_log (thread_id, agent_id, seq);
 
 CREATE TABLE IF NOT EXISTS crew_routines (
     id TEXT PRIMARY KEY NOT NULL,

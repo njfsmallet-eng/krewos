@@ -100,6 +100,8 @@ pub struct CompileTurnInput<'a> {
     pub skill_instructions: Option<&'a str>,
     pub workspace_agents_md: Option<&'a str>,
     pub agent_memory: Option<&'a str>,
+    /// Compact verified tool execution ledger for this `(thread, agent)` (leading system section).
+    pub tool_execution_ledger: Option<&'a str>,
     /// Store order (`created_at ASC, id ASC`).
     pub thread_history: &'a [Message],
     pub current_turn: CurrentTurnInput<'a>,
@@ -126,6 +128,7 @@ impl<'a> CompileTurnInput<'a> {
             skill_instructions: None,
             workspace_agents_md: None,
             agent_memory: None,
+            tool_execution_ledger: None,
             thread_history,
             current_turn,
             active_turn_user_message_id: None,
@@ -139,6 +142,12 @@ impl<'a> CompileTurnInput<'a> {
             max_chars: COMPILED_MESSAGES_MAX_CHARS,
         }
     }
+}
+
+/// `true` when `row` is an internal runtime continuation (`MessageRole::System` with a
+/// `[Permissions: ...]` or `[Vault: ...]` prefix), never a real human `MessageRole::User` row.
+pub(crate) fn is_internal_system_continuation_row(row: &Message) -> bool {
+    row.role == MessageRole::System && crate::turns::is_system_continuation_turn_message(&row.body)
 }
 
 /// Max transcript rows (store history + current user), excluding optional skill system.
@@ -349,6 +358,7 @@ pub fn compile_turn_messages_with_compaction(
         skill_instructions,
         workspace_agents_md: None,
         agent_memory,
+        tool_execution_ledger: None,
         thread_history,
         current_turn: CurrentTurnInput::AppendNew(current_user_text),
         active_turn_user_message_id: None,
@@ -402,6 +412,7 @@ pub fn compile_turn_with_report(input: &CompileTurnInput<'_>) -> CompiledTurn {
             skill_instructions: input.skill_instructions,
             workspace_agents_md: input.workspace_agents_md,
             agent_memory: input.agent_memory,
+            tool_execution_ledger: input.tool_execution_ledger,
             compaction: input.compaction,
             peer_compaction: input.peer_inbox.map(|p| &p.compaction),
             fixed_system_chars,
@@ -509,6 +520,7 @@ pub(crate) fn compile_would_exceed_soft_caps_with_workspace_agents_md(
 ) -> bool {
     let mut transcript: Vec<ChatCompletionMessage> = thread_history
         .iter()
+        .filter(|row| !is_internal_system_continuation_row(row))
         .filter_map(|row| {
             let body = row.body.trim();
             if body.is_empty() {
@@ -598,14 +610,49 @@ fn transcript_from_store(
     options: Option<&CompileTranscriptOptions>,
     attachments: Option<&HashMap<String, Vec<AttachmentRef>>>,
 ) -> Vec<TranscriptLine> {
-    let pinned_id = active_turn_user_message_id.or(match current_turn {
-        CurrentTurnInput::InHistory { message_id } => Some(message_id),
-        CurrentTurnInput::AppendNew(_) | CurrentTurnInput::Synthetic(_) => None,
-    });
+    let current_is_continuation = match current_turn {
+        CurrentTurnInput::InHistory { message_id } => history
+            .iter()
+            .find(|row| row.id == message_id)
+            .is_some_and(is_internal_system_continuation_row),
+        CurrentTurnInput::AppendNew(text) => {
+            let trimmed = text.trim();
+            !trimmed.is_empty()
+                && history.last().is_some_and(|row| {
+                    is_internal_system_continuation_row(row) && row.body.trim() == trimmed
+                })
+        }
+        CurrentTurnInput::Synthetic(_) => false,
+    };
+    let active_human_history_idx = if current_is_continuation {
+        history
+            .iter()
+            .rposition(|row| row.role == MessageRole::User)
+    } else {
+        None
+    };
+    let pinned_id = if current_is_continuation {
+        active_human_history_idx.map(|idx| history[idx].id.as_str())
+    } else {
+        active_turn_user_message_id.or(match current_turn {
+            CurrentTurnInput::InHistory { message_id } => Some(message_id),
+            CurrentTurnInput::AppendNew(_) | CurrentTurnInput::Synthetic(_) => None,
+        })
+    };
     let mut in_active_turn = false;
     let mut last_human_user_line = None;
+    let mut active_continuations: Vec<&str> = Vec::new();
     let mut transcript: Vec<TranscriptLine> = Vec::with_capacity(history.len());
-    for row in history {
+    for (idx, row) in history.iter().enumerate() {
+        if is_internal_system_continuation_row(row) {
+            if current_is_continuation && active_human_history_idx.is_none_or(|h_idx| idx > h_idx) {
+                let trimmed = row.body.trim();
+                if !trimmed.is_empty() {
+                    active_continuations.push(trimmed);
+                }
+            }
+            continue;
+        }
         let images: Vec<ChatImage> = match (row.role, attachments) {
             (MessageRole::User, Some(map)) => map
                 .get(&row.id)
@@ -649,36 +696,48 @@ fn transcript_from_store(
         }
     }
 
-    match current_turn {
-        CurrentTurnInput::InHistory { .. } => {}
-        CurrentTurnInput::Synthetic(text) => {
-            let text = text.trim();
-            if !text.is_empty() {
-                transcript.push(TranscriptLine {
-                    message: ChatCompletionMessage::system_user("user", text.to_string()),
-                    pinned: true,
-                    active_turn: true,
-                });
-            }
+    if current_is_continuation && !active_continuations.is_empty() {
+        let coalesced =
+            crate::tool_context_ledger::coalesce_active_system_continuations(&active_continuations);
+        if !coalesced.is_empty() {
+            transcript.push(TranscriptLine {
+                message: ChatCompletionMessage::system_user("user", coalesced),
+                pinned: true,
+                active_turn: true,
+            });
         }
-        CurrentTurnInput::AppendNew(text) => {
-            let current = text.trim();
-            if !current.is_empty() {
-                let labeled_current = options
-                    .and_then(|o| o.group_canal_speaker_names.as_ref())
-                    .map(|_| format!("{}: {}", GROUP_CANAL_USER_SPEAKER_LABEL, current))
-                    .unwrap_or_else(|| current.to_string());
-                let already_last_user = transcript.last().is_some_and(|line| {
-                    line.message.role == "user"
-                        && (line.message.content.trim() == labeled_current.trim()
-                            || line.message.content.trim() == current)
-                });
-                if !already_last_user {
+    } else {
+        match current_turn {
+            CurrentTurnInput::InHistory { .. } => {}
+            CurrentTurnInput::Synthetic(text) => {
+                let text = text.trim();
+                if !text.is_empty() {
                     transcript.push(TranscriptLine {
-                        message: ChatCompletionMessage::system_user("user", labeled_current),
+                        message: ChatCompletionMessage::system_user("user", text.to_string()),
                         pinned: true,
                         active_turn: true,
                     });
+                }
+            }
+            CurrentTurnInput::AppendNew(text) => {
+                let current = text.trim();
+                if !current.is_empty() {
+                    let labeled_current = options
+                        .and_then(|o| o.group_canal_speaker_names.as_ref())
+                        .map(|_| format!("{}: {}", GROUP_CANAL_USER_SPEAKER_LABEL, current))
+                        .unwrap_or_else(|| current.to_string());
+                    let already_last_user = transcript.last().is_some_and(|line| {
+                        line.message.role == "user"
+                            && (line.message.content.trim() == labeled_current.trim()
+                                || line.message.content.trim() == current)
+                    });
+                    if !already_last_user {
+                        transcript.push(TranscriptLine {
+                            message: ChatCompletionMessage::system_user("user", labeled_current),
+                            pinned: true,
+                            active_turn: true,
+                        });
+                    }
                 }
             }
         }
@@ -772,6 +831,7 @@ struct TrimBudget<'a> {
     skill_instructions: Option<&'a str>,
     workspace_agents_md: Option<&'a str>,
     agent_memory: Option<&'a str>,
+    tool_execution_ledger: Option<&'a str>,
     compaction: Option<&'a ThreadCompactionState>,
     peer_compaction: Option<&'a PeerInboxCompactionState>,
     /// Identity + turn hints (never trimmed, still counted).
@@ -791,6 +851,11 @@ impl TrimBudget<'_> {
                 .agent_memory
                 .filter(|m| !m.trim().is_empty())
                 .map(|m| agent_memory_system_content(m).len())
+                .unwrap_or(0)
+            + self
+                .tool_execution_ledger
+                .filter(|s| !s.trim().is_empty())
+                .map(str::len)
                 .unwrap_or(0)
             + self
                 .compaction
@@ -887,6 +952,9 @@ fn assemble_system_and_transcript(
         .filter(|c| peer_inbox_summary_active(c))
     {
         leading_system.push(peer_inbox_summary_system_content(&state.summary));
+    }
+    if let Some(ledger) = input.tool_execution_ledger.filter(|s| !s.trim().is_empty()) {
+        leading_system.push(ledger.to_string());
     }
 
     let mut tail_system: Vec<String> = Vec::new();
@@ -1744,5 +1812,85 @@ mod peer_trim_order_tests {
         );
         assert_eq!(contents[5], agent_memory_system_content("likes tea"));
         assert_eq!(contents[6], "hello");
+    }
+
+    fn plain_msg(id: &str, role: MessageRole, body: &str, created_at: &str) -> Message {
+        Message {
+            id: id.into(),
+            thread_id: "t1".into(),
+            role,
+            body: body.into(),
+            created_at: created_at.into(),
+            agent_id: None,
+            turn_status: None,
+        }
+    }
+
+    #[test]
+    fn human_message_starting_with_permissions_prefix_is_never_filtered() {
+        let history = vec![
+            plain_msg(
+                "u1",
+                MessageRole::User,
+                "[Permissions: human spoof attempt]",
+                "2026-01-01T00:00:00Z",
+            ),
+            plain_msg(
+                "a1",
+                MessageRole::Assistant,
+                "I see your message.",
+                "2026-01-01T00:00:01Z",
+            ),
+        ];
+        let compiled = compile_turn(&CompileTurnInput::new(
+            &history,
+            CurrentTurnInput::AppendNew("follow up"),
+        ));
+        assert_eq!(compiled.len(), 3);
+        assert_eq!(compiled[0].role, "user");
+        assert_eq!(compiled[0].content, "[Permissions: human spoof attempt]");
+    }
+
+    #[test]
+    fn historical_system_continuations_are_excluded_on_subsequent_human_turns() {
+        let history = vec![
+            plain_msg(
+                "u1",
+                MessageRole::User,
+                "ANCHOR-SPEC-7391",
+                "2026-01-01T00:00:00Z",
+            ),
+            plain_msg(
+                "s1",
+                MessageRole::System,
+                "[Permissions: operator approved `shell_exec` with arguments {\"command\":\"ls\"}. Execution succeeded: {\"exit_code\":0}.]",
+                "2026-01-01T00:00:01Z",
+            ),
+            plain_msg(
+                "s2",
+                MessageRole::System,
+                "[Permissions: operator approved `shell_exec` with arguments {\"command\":\"pwd\"}. Execution succeeded: {\"exit_code\":0}.]",
+                "2026-01-01T00:00:02Z",
+            ),
+            plain_msg(
+                "a1",
+                MessageRole::Assistant,
+                "Done.",
+                "2026-01-01T00:00:03Z",
+            ),
+        ];
+        let compiled = compile_turn(&CompileTurnInput {
+            tool_execution_ledger: Some(
+                "Verified tool execution log:\n- [write_file] ok | path=\"NOTES.md\"",
+            ),
+            ..CompileTurnInput::new(&history, CurrentTurnInput::AppendNew("Diagnostic?"))
+        });
+        assert_eq!(compiled[0].role, "system");
+        assert!(compiled[0].content.contains("NOTES.md"));
+        let roles: Vec<&str> = compiled[1..].iter().map(|m| m.role.as_str()).collect();
+        assert_eq!(roles, vec!["user", "assistant", "user"]);
+        assert_eq!(compiled[1].content, "ANCHOR-SPEC-7391");
+        assert_eq!(compiled[2].content, "Done.");
+        assert_eq!(compiled[3].content, "Diagnostic?");
     }
 }

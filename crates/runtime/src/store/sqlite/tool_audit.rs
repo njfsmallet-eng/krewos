@@ -24,11 +24,13 @@ CREATE TABLE IF NOT EXISTS tool_audit_log (
         ('pending', 'awaiting_approval', 'refused', 'rejected_by_user', 'executed', 'failed', 'timed_out', 'interrupted')),
     ok INTEGER,
     arguments_json TEXT NOT NULL,
+    result_summary TEXT,
     created_at TEXT NOT NULL,
     finished_at TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_tool_audit_turn ON tool_audit_log (turn_id, seq);
 CREATE INDEX IF NOT EXISTS idx_tool_audit_agent ON tool_audit_log (agent_id, seq);
+CREATE INDEX IF NOT EXISTS idx_tool_audit_thread_agent ON tool_audit_log (thread_id, agent_id, seq);
 ";
 
 /// Policy decision recorded before execution.
@@ -137,9 +139,13 @@ pub struct ToolAuditRow {
     pub outcome: ToolAuditOutcome,
     pub ok: Option<bool>,
     pub arguments_json: String,
+    pub result_summary: Option<String>,
     pub created_at: String,
     pub finished_at: Option<String>,
 }
+
+/// Upper bound on stored `result_summary` (UTF-8 chars).
+pub const TOOL_AUDIT_RESULT_SUMMARY_STORE_MAX_CHARS: usize = 512;
 
 fn bounded_arguments(arguments: &serde_json::Value) -> String {
     let text = arguments.to_string();
@@ -150,6 +156,104 @@ fn bounded_arguments(arguments: &serde_json::Value) -> String {
     format!("{head}…[truncated]")
 }
 
+fn bounded_result_summary(summary: &str) -> String {
+    let trimmed = summary.trim();
+    if trimmed.chars().count() <= TOOL_AUDIT_RESULT_SUMMARY_STORE_MAX_CHARS {
+        return trimmed.to_string();
+    }
+    let head: String = trimmed
+        .chars()
+        .take(TOOL_AUDIT_RESULT_SUMMARY_STORE_MAX_CHARS)
+        .collect();
+    format!("{head}…")
+}
+
+const TOOL_AUDIT_SELECT_COLUMNS: &str = "seq, turn_id, thread_id, agent_id, call_id, tool_name, \
+    audit_token, decision, rule_id, refuse_reason, outcome_status, ok, arguments_json, \
+    result_summary, created_at, finished_at";
+
+type RawAuditTuple = (
+    i64,
+    Option<String>,
+    Option<String>,
+    String,
+    String,
+    String,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    String,
+    Option<bool>,
+    String,
+    Option<String>,
+    String,
+    Option<String>,
+);
+
+fn parse_audit_tuple(row: &rusqlite::Row<'_>) -> Result<RawAuditTuple, rusqlite::Error> {
+    Ok((
+        row.get::<_, i64>(0)?,
+        row.get::<_, Option<String>>(1)?,
+        row.get::<_, Option<String>>(2)?,
+        row.get::<_, String>(3)?,
+        row.get::<_, String>(4)?,
+        row.get::<_, String>(5)?,
+        row.get::<_, String>(6)?,
+        row.get::<_, String>(7)?,
+        row.get::<_, Option<String>>(8)?,
+        row.get::<_, Option<String>>(9)?,
+        row.get::<_, String>(10)?,
+        row.get::<_, Option<bool>>(11)?,
+        row.get::<_, String>(12)?,
+        row.get::<_, Option<String>>(13)?,
+        row.get::<_, String>(14)?,
+        row.get::<_, Option<String>>(15)?,
+    ))
+}
+
+fn map_audit_tuple(tuple: RawAuditTuple) -> Result<ToolAuditRow, StoreError> {
+    let (
+        seq,
+        turn_id,
+        thread_id,
+        agent_id,
+        call_id,
+        tool_name,
+        audit_token,
+        decision,
+        rule_id,
+        refuse_reason,
+        outcome,
+        ok,
+        arguments_json,
+        result_summary,
+        created_at,
+        finished_at,
+    ) = tuple;
+    let corrupt = |field: &str| StoreError::Internal {
+        detail: format!("tool_audit_log seq={seq}: invalid {field}"),
+    };
+    Ok(ToolAuditRow {
+        seq: seq.max(1) as u64,
+        turn_id,
+        thread_id,
+        agent_id,
+        call_id,
+        tool_name,
+        audit_token,
+        decision: ToolAuditDecision::parse(&decision).ok_or_else(|| corrupt("decision"))?,
+        rule_id,
+        refuse_reason,
+        outcome: ToolAuditOutcome::parse(&outcome).ok_or_else(|| corrupt("outcome"))?,
+        ok,
+        arguments_json,
+        result_summary,
+        created_at,
+        finished_at,
+    })
+}
+
 impl SqliteStore {
     pub(crate) fn migrate_tool_audit(&self) -> Result<(), StoreError> {
         self.conn
@@ -157,11 +261,35 @@ impl SqliteStore {
             .map_err(map_sqlite_write_error)
     }
 
-    fn ensure_tool_audit_table(&self) -> Result<(), StoreError> {
-        if self.table_exists("tool_audit_log")? {
-            return Ok(());
+    /// Migration v12: add `result_summary` column and `(thread_id, agent_id, seq)` index to `tool_audit_log`.
+    pub(crate) fn migrate_tool_audit_result_summary(&self) -> Result<(), StoreError> {
+        if !self.table_exists("tool_audit_log")? {
+            return self.migrate_tool_audit();
         }
-        self.migrate_tool_audit()
+        if !self.table_has_column("tool_audit_log", "result_summary")? {
+            self.conn
+                .execute(
+                    "ALTER TABLE tool_audit_log ADD COLUMN result_summary TEXT",
+                    [],
+                )
+                .map_err(map_sqlite_write_error)?;
+        }
+        self.conn
+            .execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_tool_audit_thread_agent \
+                 ON tool_audit_log (thread_id, agent_id, seq);",
+            )
+            .map_err(map_sqlite_write_error)
+    }
+
+    fn ensure_tool_audit_table(&self) -> Result<(), StoreError> {
+        if !self.table_exists("tool_audit_log")? {
+            return self.migrate_tool_audit();
+        }
+        if !self.table_has_column("tool_audit_log", "result_summary")? {
+            return self.migrate_tool_audit_result_summary();
+        }
+        Ok(())
     }
 
     /// Commit a decision. Allowed calls start `pending`; refusals are final (`refused`).
@@ -179,8 +307,8 @@ impl SqliteStore {
             .execute(
                 "INSERT INTO tool_audit_log (turn_id, thread_id, agent_id, call_id, tool_name, \
                  audit_token, decision, rule_id, refuse_reason, outcome_status, ok, arguments_json, \
-                 created_at, finished_at) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, ?11, ?12, ?13)",
+                 result_summary, created_at, finished_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, ?11, NULL, ?12, ?13)",
                 params![
                     entry.turn_id,
                     entry.thread_id,
@@ -201,7 +329,7 @@ impl SqliteStore {
         Ok(self.conn.last_insert_rowid().max(1) as u64)
     }
 
-    /// Complete a `pending` row; finished rows are never rewritten.
+    /// Complete a `pending` or `awaiting_approval` row; finished rows are never rewritten.
     pub fn finish_tool_audit(
         &self,
         seq: u64,
@@ -210,20 +338,44 @@ impl SqliteStore {
         refuse_reason: Option<&str>,
         rule_id: Option<&str>,
     ) -> Result<(), StoreError> {
+        self.finish_tool_audit_with_details(seq, outcome, ok, refuse_reason, rule_id, None, None)
+    }
+
+    /// Like [`Self::finish_tool_audit`] with an optional Vault-scrubbed compact `result_summary`
+    /// and optional edited `effective_arguments` (used when an operator edits & approves a call).
+    #[allow(clippy::too_many_arguments)]
+    pub fn finish_tool_audit_with_details(
+        &self,
+        seq: u64,
+        outcome: ToolAuditOutcome,
+        ok: Option<bool>,
+        refuse_reason: Option<&str>,
+        rule_id: Option<&str>,
+        result_summary: Option<&str>,
+        effective_arguments: Option<&serde_json::Value>,
+    ) -> Result<(), StoreError> {
         self.fail_closed_if_database_not_writable()?;
         self.ensure_tool_audit_table()?;
+        let bounded_summary = result_summary
+            .map(bounded_result_summary)
+            .filter(|s| !s.is_empty());
+        let bounded_args = effective_arguments.map(bounded_arguments);
         let updated = self
             .conn
             .execute(
                 "UPDATE tool_audit_log SET outcome_status = ?2, ok = ?3, \
                  refuse_reason = COALESCE(?4, refuse_reason), rule_id = COALESCE(?5, rule_id), \
-                 finished_at = ?6 WHERE seq = ?1 AND outcome_status IN ('pending', 'awaiting_approval')",
+                 result_summary = COALESCE(?6, result_summary), \
+                 arguments_json = COALESCE(?7, arguments_json), \
+                 finished_at = ?8 WHERE seq = ?1 AND outcome_status IN ('pending', 'awaiting_approval')",
                 params![
                     seq as i64,
                     outcome.as_str(),
                     ok,
                     refuse_reason,
                     rule_id,
+                    bounded_summary,
+                    bounded_args,
                     now_rfc3339_z()
                 ],
             )
@@ -252,74 +404,49 @@ impl SqliteStore {
         if !self.table_exists("tool_audit_log")? {
             return Ok(Vec::new());
         }
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT seq, turn_id, thread_id, agent_id, call_id, tool_name, audit_token, \
-                 decision, rule_id, refuse_reason, outcome_status, ok, arguments_json, created_at, \
-                 finished_at FROM tool_audit_log WHERE turn_id = ?1 ORDER BY seq ASC",
-            )
-            .map_err(map_sqlite_error)?;
+        let sql = format!(
+            "SELECT {TOOL_AUDIT_SELECT_COLUMNS} FROM tool_audit_log WHERE turn_id = ?1 ORDER BY seq ASC"
+        );
+        let mut stmt = self.conn.prepare(&sql).map_err(map_sqlite_error)?;
         let rows = stmt
-            .query_map([turn_id], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, Option<String>>(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, String>(4)?,
-                    row.get::<_, String>(5)?,
-                    row.get::<_, String>(6)?,
-                    row.get::<_, String>(7)?,
-                    row.get::<_, Option<String>>(8)?,
-                    row.get::<_, Option<String>>(9)?,
-                    row.get::<_, String>(10)?,
-                    row.get::<_, Option<bool>>(11)?,
-                    row.get::<_, String>(12)?,
-                    row.get::<_, String>(13)?,
-                    row.get::<_, Option<String>>(14)?,
-                ))
-            })
+            .query_map([turn_id], parse_audit_tuple)
             .map_err(map_sqlite_error)?;
         let mut out = Vec::new();
         for row in rows {
-            let (
-                seq,
-                turn_id,
-                thread_id,
-                agent_id,
-                call_id,
-                tool_name,
-                audit_token,
-                decision,
-                rule_id,
-                refuse_reason,
-                outcome,
-                ok,
-                arguments_json,
-                created_at,
-                finished_at,
-            ) = row.map_err(map_sqlite_error)?;
-            let corrupt = |field: &str| StoreError::Internal {
-                detail: format!("tool_audit_log seq={seq}: invalid {field}"),
-            };
-            out.push(ToolAuditRow {
-                seq: seq.max(1) as u64,
-                turn_id,
-                thread_id,
-                agent_id,
-                call_id,
-                tool_name,
-                audit_token,
-                decision: ToolAuditDecision::parse(&decision).ok_or_else(|| corrupt("decision"))?,
-                rule_id,
-                refuse_reason,
-                outcome: ToolAuditOutcome::parse(&outcome).ok_or_else(|| corrupt("outcome"))?,
-                ok,
-                arguments_json,
-                created_at,
-                finished_at,
-            });
+            out.push(map_audit_tuple(row.map_err(map_sqlite_error)?)?);
+        }
+        Ok(out)
+    }
+
+    /// Most recent finalized audit rows for `(thread_id, agent_id)`, returned in chronological
+    /// (`seq ASC`) order for compiling cross-turn verified tool execution context.
+    pub fn list_tool_audit_for_thread_agent(
+        &self,
+        thread_id: &str,
+        agent_id: &str,
+        limit: usize,
+    ) -> Result<Vec<ToolAuditRow>, StoreError> {
+        if !self.table_exists("tool_audit_log")?
+            || !self.table_has_column("tool_audit_log", "result_summary")?
+        {
+            return Ok(Vec::new());
+        }
+        let capped = limit.clamp(1, 250) as i64;
+        let sql = format!(
+            "SELECT {TOOL_AUDIT_SELECT_COLUMNS} FROM tool_audit_log \
+             WHERE thread_id = ?1 AND agent_id = ?2 \
+               AND outcome_status NOT IN ('pending', 'awaiting_approval') \
+             ORDER BY seq DESC LIMIT ?3"
+        );
+        let mut stmt = self.conn.prepare(&sql).map_err(map_sqlite_error)?;
+        let raw_rows: Vec<RawAuditTuple> = stmt
+            .query_map(params![thread_id, agent_id, capped], parse_audit_tuple)
+            .map_err(map_sqlite_error)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(map_sqlite_error)?;
+        let mut out = Vec::with_capacity(raw_rows.len());
+        for tuple in raw_rows.into_iter().rev() {
+            out.push(map_audit_tuple(tuple)?);
         }
         Ok(out)
     }
@@ -336,112 +463,49 @@ impl SqliteStore {
         }
         let capped = limit.clamp(1, 250) as i64;
         let sql = match (agent_id, outcome) {
-            (Some(_), Some(_)) => {
-                "SELECT seq, turn_id, thread_id, agent_id, call_id, tool_name, audit_token, \
-                 decision, rule_id, refuse_reason, outcome_status, ok, arguments_json, created_at, \
-                 finished_at FROM tool_audit_log \
+            (Some(_), Some(_)) => format!(
+                "SELECT {TOOL_AUDIT_SELECT_COLUMNS} FROM tool_audit_log \
                  WHERE agent_id = ?1 AND outcome_status = ?2 ORDER BY seq DESC LIMIT ?3"
-            }
-            (Some(_), None) => {
-                "SELECT seq, turn_id, thread_id, agent_id, call_id, tool_name, audit_token, \
-                 decision, rule_id, refuse_reason, outcome_status, ok, arguments_json, created_at, \
-                 finished_at FROM tool_audit_log \
+            ),
+            (Some(_), None) => format!(
+                "SELECT {TOOL_AUDIT_SELECT_COLUMNS} FROM tool_audit_log \
                  WHERE agent_id = ?1 ORDER BY seq DESC LIMIT ?2"
-            }
-            (None, Some(_)) => {
-                "SELECT seq, turn_id, thread_id, agent_id, call_id, tool_name, audit_token, \
-                 decision, rule_id, refuse_reason, outcome_status, ok, arguments_json, created_at, \
-                 finished_at FROM tool_audit_log \
+            ),
+            (None, Some(_)) => format!(
+                "SELECT {TOOL_AUDIT_SELECT_COLUMNS} FROM tool_audit_log \
                  WHERE outcome_status = ?1 ORDER BY seq DESC LIMIT ?2"
-            }
-            (None, None) => {
-                "SELECT seq, turn_id, thread_id, agent_id, call_id, tool_name, audit_token, \
-                 decision, rule_id, refuse_reason, outcome_status, ok, arguments_json, created_at, \
-                 finished_at FROM tool_audit_log \
+            ),
+            (None, None) => format!(
+                "SELECT {TOOL_AUDIT_SELECT_COLUMNS} FROM tool_audit_log \
                  ORDER BY seq DESC LIMIT ?1"
-            }
+            ),
         };
-        let mut stmt = self.conn.prepare(sql).map_err(map_sqlite_error)?;
-        let parse_tuple = |row: &rusqlite::Row<'_>| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, Option<String>>(1)?,
-                row.get::<_, Option<String>>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, String>(4)?,
-                row.get::<_, String>(5)?,
-                row.get::<_, String>(6)?,
-                row.get::<_, String>(7)?,
-                row.get::<_, Option<String>>(8)?,
-                row.get::<_, Option<String>>(9)?,
-                row.get::<_, String>(10)?,
-                row.get::<_, Option<bool>>(11)?,
-                row.get::<_, String>(12)?,
-                row.get::<_, String>(13)?,
-                row.get::<_, Option<String>>(14)?,
-            ))
-        };
-        let raw_rows: Vec<_> = match (agent_id, outcome) {
+        let mut stmt = self.conn.prepare(&sql).map_err(map_sqlite_error)?;
+        let raw_rows: Vec<RawAuditTuple> = match (agent_id, outcome) {
             (Some(aid), Some(st)) => stmt
-                .query_map(params![aid, st.as_str(), capped], parse_tuple)
+                .query_map(params![aid, st.as_str(), capped], parse_audit_tuple)
                 .map_err(map_sqlite_error)?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(map_sqlite_error)?,
             (Some(aid), None) => stmt
-                .query_map(params![aid, capped], parse_tuple)
+                .query_map(params![aid, capped], parse_audit_tuple)
                 .map_err(map_sqlite_error)?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(map_sqlite_error)?,
             (None, Some(st)) => stmt
-                .query_map(params![st.as_str(), capped], parse_tuple)
+                .query_map(params![st.as_str(), capped], parse_audit_tuple)
                 .map_err(map_sqlite_error)?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(map_sqlite_error)?,
             (None, None) => stmt
-                .query_map([capped], parse_tuple)
+                .query_map([capped], parse_audit_tuple)
                 .map_err(map_sqlite_error)?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(map_sqlite_error)?,
         };
         let mut out = Vec::with_capacity(raw_rows.len());
-        for (
-            seq,
-            turn_id,
-            thread_id,
-            agent_id,
-            call_id,
-            tool_name,
-            audit_token,
-            decision,
-            rule_id,
-            refuse_reason,
-            outcome,
-            ok,
-            arguments_json,
-            created_at,
-            finished_at,
-        ) in raw_rows
-        {
-            let corrupt = |field: &str| StoreError::Internal {
-                detail: format!("tool_audit_log seq={seq}: invalid {field}"),
-            };
-            out.push(ToolAuditRow {
-                seq: seq.max(1) as u64,
-                turn_id,
-                thread_id,
-                agent_id,
-                call_id,
-                tool_name,
-                audit_token,
-                decision: ToolAuditDecision::parse(&decision).ok_or_else(|| corrupt("decision"))?,
-                rule_id,
-                refuse_reason,
-                outcome: ToolAuditOutcome::parse(&outcome).ok_or_else(|| corrupt("outcome"))?,
-                ok,
-                arguments_json,
-                created_at,
-                finished_at,
-            });
+        for tuple in raw_rows {
+            out.push(map_audit_tuple(tuple)?);
         }
         Ok(out)
     }

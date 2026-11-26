@@ -1368,7 +1368,17 @@ async fn execute_one_agent_tool(
     }
     if let (Some(sink), Some(seq)) = (audit_sink.as_ref(), audit_seq) {
         let (status, ok, refusal) = audit_outcome(&outcome, timed_out, interrupted, gateway);
-        if let Err(error) = sink.finish(seq, status, ok, refusal).await {
+        let summary = crate::tool_context_ledger::summarize_tool_execution_for_audit(
+            &tool_name,
+            &audited_arguments,
+            ok.unwrap_or(false),
+            &gateway.last_tool_end_result_json(),
+            gateway.vault_redactor(),
+        );
+        if let Err(error) = sink
+            .finish_with_summary(seq, status, ok, refusal, Some(summary))
+            .await
+        {
             tracing::warn!(error = %error, tool_name = %tool_name, "tool audit completion failed");
         }
     }
