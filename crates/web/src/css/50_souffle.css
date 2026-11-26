@@ -30,8 +30,324 @@
 
 .souffle__attach[hidden],
 .souffle__stop[hidden],
-.souffle__send[hidden] {
+.souffle__send[hidden],
+.working-plan-dock[hidden] {
   display: none;
+}
+
+/* Discreet working-plan checklist docked cleanly on the top edge of the composer. */
+.working-plan-dock {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  padding: 0.1rem 0.15rem 0.35rem;
+  border-bottom: 1px solid rgb(255 255 255 / 0.07);
+}
+
+.working-plan {
+  --plan-accent: hsl(var(--sigil-hue, 200) 82% 66%);
+  border-radius: 10px;
+  background: rgb(255 255 255 / 0.025);
+  transition: background-color 180ms var(--ease-out);
+}
+
+.working-plan[open] {
+  background: rgb(255 255 255 / 0.035);
+}
+
+.working-plan__summary {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-width: 0;
+  padding: 0.32rem 0.5rem;
+  border-radius: 10px;
+  color: var(--ink-dim);
+  font-size: 0.78rem;
+  line-height: 1.35;
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+  transition: color 180ms var(--ease-out), background-color 180ms var(--ease-out);
+}
+
+.working-plan__summary::-webkit-details-marker {
+  display: none;
+}
+
+.working-plan__summary:hover {
+  color: var(--ink);
+  background: rgb(255 255 255 / 0.04);
+}
+
+.working-plan__beacon {
+  flex-shrink: 0;
+  width: 0.44rem;
+  height: 0.44rem;
+  border-radius: 50%;
+  background: var(--plan-accent);
+  opacity: 0.7;
+}
+
+.working-plan[data-plan-state="in_progress"] .working-plan__beacon {
+  opacity: 1;
+  box-shadow: 0 0 8px color-mix(in srgb, var(--plan-accent) 75%, transparent);
+  animation: mc-plan-pulse 1.8s ease-in-out infinite;
+}
+
+.working-plan[data-plan-state="done"] .working-plan__beacon {
+  background: #6ee7b7;
+  opacity: 0.9;
+}
+
+.working-plan[data-plan-state="blocked"] .working-plan__beacon {
+  background: var(--danger);
+  opacity: 1;
+}
+
+@keyframes mc-plan-pulse {
+  0%,
+  100% {
+    transform: scale(1);
+    opacity: 0.95;
+  }
+  50% {
+    transform: scale(1.25);
+    opacity: 0.55;
+  }
+}
+
+.working-plan__agent {
+  flex-shrink: 0;
+  padding: 0.05rem 0.4rem;
+  border-radius: var(--radius-pill);
+  background: color-mix(in srgb, var(--plan-accent) 16%, transparent);
+  color: color-mix(in srgb, var(--plan-accent) 88%, #ffffff);
+  font-size: 0.69rem;
+  font-weight: 500;
+  letter-spacing: 0.02em;
+}
+
+.working-plan__headline {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: color-mix(in srgb, var(--ink) 88%, var(--ink-dim));
+  font-weight: 450;
+}
+
+.working-plan__meta {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.42rem;
+}
+
+.working-plan__bar {
+  position: relative;
+  width: 2.4rem;
+  height: 3px;
+  border-radius: var(--radius-pill);
+  background: rgb(255 255 255 / 0.1);
+  overflow: hidden;
+}
+
+.working-plan__bar-fill {
+  display: block;
+  width: var(--plan-progress, 0%);
+  height: 100%;
+  border-radius: var(--radius-pill);
+  background: var(--plan-accent);
+  transition: width 260ms var(--ease-out);
+}
+
+.working-plan[data-plan-state="done"] .working-plan__bar-fill {
+  background: #6ee7b7;
+}
+
+.working-plan__count {
+  font-family: var(--font-mono);
+  font-size: 0.71rem;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-dim);
+}
+
+.working-plan__chevron {
+  flex-shrink: 0;
+  opacity: 0.55;
+  transition: transform 200ms var(--ease-out), opacity 180ms var(--ease-out);
+}
+
+.working-plan[open] > .working-plan__summary .working-plan__chevron {
+  transform: rotate(180deg);
+  opacity: 0.9;
+}
+
+.working-plan__body {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  max-height: 14.5rem;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  padding: 0.15rem 0.55rem 0.5rem;
+  border-top: 1px solid rgb(255 255 255 / 0.05);
+  animation: mc-notice-in 180ms var(--ease-out);
+}
+
+.working-plan__objective {
+  margin: 0.2rem 0 0;
+  font-size: 0.76rem;
+  line-height: 1.4;
+  color: var(--ink-dim);
+}
+
+.working-plan__constraints {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.28rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.working-plan__constraint {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 0.1rem 0.45rem;
+  border: 1px solid rgb(255 255 255 / 0.09);
+  border-radius: var(--radius-pill);
+  background: rgb(255 255 255 / 0.03);
+  font-size: 0.69rem;
+  color: var(--ink-dim);
+}
+
+.working-plan__steps {
+  display: flex;
+  flex-direction: column;
+  gap: 0.28rem;
+  margin: 0.1rem 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.working-plan__step {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.45rem;
+  font-size: 0.77rem;
+  line-height: 1.4;
+  color: var(--ink);
+}
+
+.working-plan__mark {
+  flex-shrink: 0;
+  position: relative;
+  width: 0.85rem;
+  height: 0.85rem;
+  margin-top: 0.18rem;
+  border-radius: 50%;
+  border: 1.25px solid rgb(255 255 255 / 0.25);
+  box-sizing: border-box;
+}
+
+.working-plan__step[data-step-status="done"] {
+  color: var(--ink-dim);
+}
+
+.working-plan__step[data-step-status="done"] .working-plan__mark {
+  border-color: rgb(110 231 183 / 0.75);
+  background: rgb(110 231 183 / 0.16);
+}
+
+.working-plan__step[data-step-status="done"] .working-plan__mark::after {
+  content: "";
+  position: absolute;
+  left: 0.22rem;
+  top: 0.09rem;
+  width: 0.22rem;
+  height: 0.42rem;
+  border-right: 1.4px solid #6ee7b7;
+  border-bottom: 1.4px solid #6ee7b7;
+  transform: rotate(42deg);
+}
+
+.working-plan__step[data-step-status="in_progress"] .working-plan__mark {
+  border-color: var(--plan-accent);
+  background: color-mix(in srgb, var(--plan-accent) 26%, transparent);
+  box-shadow: 0 0 8px color-mix(in srgb, var(--plan-accent) 55%, transparent);
+}
+
+.working-plan__step[data-step-status="in_progress"] .working-plan__mark::after {
+  content: "";
+  position: absolute;
+  inset: 0.19rem;
+  border-radius: 50%;
+  background: var(--plan-accent);
+}
+
+.working-plan__step[data-step-status="in_progress"] .working-plan__step-title {
+  font-weight: 500;
+  color: var(--ink);
+}
+
+.working-plan__step[data-step-status="pending"] .working-plan__step-title {
+  color: var(--ink-dim);
+}
+
+.working-plan__step[data-step-status="blocked"] .working-plan__mark {
+  border-color: var(--danger);
+  background: rgb(255 138 138 / 0.18);
+}
+
+.working-plan__step[data-step-status="blocked"] .working-plan__mark::after {
+  content: "!";
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  font-size: 0.58rem;
+  font-weight: 700;
+  line-height: 1;
+  color: var(--danger);
+}
+
+.working-plan__step[data-step-status="skipped"] {
+  color: var(--ink-dim);
+  opacity: 0.65;
+}
+
+.working-plan__step[data-step-status="skipped"] .working-plan__step-title {
+  text-decoration: line-through;
+}
+
+.working-plan__step-body {
+  display: flex;
+  flex-direction: column;
+  gap: 0.05rem;
+  min-width: 0;
+}
+
+.working-plan__step-note {
+  font-size: 0.72rem;
+  color: var(--ink-dim);
+  opacity: 0.85;
+}
+
+.working-plan__notes {
+  margin: 0.15rem 0 0;
+  padding-top: 0.35rem;
+  border-top: 1px solid rgb(255 255 255 / 0.06);
+  font-size: 0.73rem;
+  line-height: 1.4;
+  color: var(--ink-dim);
+  white-space: pre-wrap;
 }
 
 /* Jump to latest: a frosted obsidian circle hovering centered above the composer horizon. */

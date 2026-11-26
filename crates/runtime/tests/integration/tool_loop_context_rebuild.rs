@@ -160,7 +160,7 @@ async fn tool_loop_rebuilds_and_trims_context_when_accumulated_tool_results_exce
     };
 
     let bus = RuntimeEventBus::new();
-    let mut gateway = Gateway::new();
+    let mut gateway = Gateway::new().with_tool_loop_max_chars(128_000);
     let outcome = run_one_turn(&bus, Some(&mut gateway), request).await;
     assert!(matches!(
         outcome,
@@ -459,7 +459,7 @@ async fn tool_loop_compacts_older_tool_outputs_with_head_tail_before_trimming_pr
     };
 
     let bus = RuntimeEventBus::new();
-    let mut gateway = Gateway::new();
+    let mut gateway = Gateway::new().with_tool_loop_max_chars(128_000);
     let outcome = run_one_turn(&bus, Some(&mut gateway), request).await;
     assert!(matches!(outcome, OneTurnOutcome::Completed { .. }));
 

@@ -608,3 +608,107 @@ async fn retry_form_reruns_failed_turn_and_clears_failure_marker() {
         "{recovered_page}"
     );
 }
+
+#[tokio::test]
+async fn ui_plan_fragment_renders_active_working_plan_scrubs_secrets_and_hides_when_cleared() {
+    let db = store("ui-plan-dock");
+    let agent = db.create_agent("Nova").expect("agent");
+    let thread = db.create_thread(&agent.id).expect("thread");
+    let secret = "krewos-ui-plan-secret-887766";
+    let vault_key = krewos_runtime::vault::VaultKey::from_env();
+    let scope = krewos_runtime::vault::VaultScope::Agent(agent.id.clone());
+    let ciphertext = vault_key
+        .encrypt(&scope, "PLAN_TOKEN", secret)
+        .expect("encrypt vault secret");
+    db.upsert_vault_secret(
+        &scope,
+        "PLAN_TOKEN",
+        "Plan Token",
+        None,
+        None,
+        &ciphertext,
+        None,
+    )
+    .expect("seed vault secret");
+
+    let state = RuntimeApiState::new(RuntimeEventBus::new()).with_attached_sqlite_store(db);
+
+    // Initially no active working plan: /ui/plan renders hidden empty dock.
+    let empty_reply = send(&state, "GET", &format!("/ui/plan?agent={}", agent.id), None).await;
+    assert_eq!(empty_reply.status, StatusCode::OK);
+    assert!(empty_reply.body.contains("data-working-plan-dock"));
+    assert!(empty_reply.body.contains("hidden"));
+    assert!(!empty_reply.body.contains("data-working-plan-card"));
+
+    // Persist an active working plan containing a Vault secret.
+    {
+        let store_arc = state.sqlite_store().expect("store");
+        let guard = store_arc.lock().expect("lock");
+        guard
+            .upsert_working_plan(&krewos_runtime::WorkingPlan {
+                thread_id: thread.id.clone(),
+                agent_id: agent.id.clone(),
+                objective: format!("Deploy service with {secret}"),
+                constraints: vec!["ANCHOR-UI-9001".into()],
+                steps: vec![
+                    krewos_runtime::PlanStep {
+                        id: "s1".into(),
+                        title: "Prepare schema".into(),
+                        status: krewos_runtime::PlanStepStatus::Done,
+                        note: Some("Migration v13 ready".into()),
+                    },
+                    krewos_runtime::PlanStep {
+                        id: "s2".into(),
+                        title: "Verify live UI".into(),
+                        status: krewos_runtime::PlanStepStatus::InProgress,
+                        note: None,
+                    },
+                ],
+                notes: format!("Do not leak {secret}"),
+                updated_at: String::new(),
+            })
+            .expect("upsert working plan");
+    }
+
+    let active_reply = send(&state, "GET", &format!("/ui/plan?agent={}", agent.id), None).await;
+    assert_eq!(active_reply.status, StatusCode::OK);
+    assert!(
+        active_reply.body.contains("data-working-plan-card"),
+        "{}",
+        active_reply.body
+    );
+    assert!(
+        active_reply.body.contains(">1/2<"),
+        "expected progress count 1/2: {}",
+        active_reply.body
+    );
+    assert!(active_reply.body.contains("Verify live UI"));
+    assert!(active_reply.body.contains("ANCHOR-UI-9001"));
+    assert!(
+        !active_reply.body.contains(secret),
+        "Vault secret must never appear in /ui/plan HTML: {}",
+        active_reply.body
+    );
+
+    // Full SSR page GET /?agent=<id> includes the exact same working plan dock inside souffle.
+    let full_page = send(&state, "GET", &format!("/?agent={}", agent.id), None).await;
+    assert_eq!(full_page.status, StatusCode::OK);
+    assert!(full_page.body.contains("data-ui-plan-path=\"/ui/plan\""));
+    assert!(full_page.body.contains("data-working-plan-card"));
+    assert!(!full_page.body.contains(secret));
+
+    // Clear the plan: /ui/plan returns hidden dock again.
+    {
+        let store_arc = state.sqlite_store().expect("store");
+        let guard = store_arc.lock().expect("lock");
+        assert!(
+            guard
+                .delete_working_plan(&thread.id, &agent.id)
+                .expect("delete")
+        );
+    }
+    let cleared_reply = send(&state, "GET", &format!("/ui/plan?agent={}", agent.id), None).await;
+    assert_eq!(cleared_reply.status, StatusCode::OK);
+    assert!(cleared_reply.body.contains("hidden"));
+    assert!(!cleared_reply.body.contains("data-working-plan-card"));
+}

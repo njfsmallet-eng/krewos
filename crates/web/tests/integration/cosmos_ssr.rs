@@ -219,6 +219,7 @@ fn cosmos_publishes_fragment_paths_and_the_view_href() {
     for (attr, path) in [
         ("data-ui-cosmos-path", "/ui/cosmos"),
         ("data-ui-stream-path", "/ui/stream"),
+        ("data-ui-plan-path", "/ui/plan"),
         ("data-view-href", "/?agent=rook"),
     ] {
         assert_eq!(attr_of(&html, "data-cosmos", attr), path, "{attr}");

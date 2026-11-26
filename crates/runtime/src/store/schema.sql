@@ -309,3 +309,51 @@ CREATE INDEX IF NOT EXISTS idx_workspace_edit_journal_agent
 CREATE INDEX IF NOT EXISTS idx_workspace_edit_journal_thread
     ON workspace_edit_journal (thread_id, created_at_ms DESC);
 
+-- Persistent per-(thread, agent) structured working plan (`update_plan` built-in tool).
+CREATE TABLE IF NOT EXISTS agent_working_plans (
+    thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+    objective TEXT NOT NULL DEFAULT '',
+    constraints_json TEXT NOT NULL DEFAULT '[]',
+    steps_json TEXT NOT NULL DEFAULT '[]',
+    notes TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (thread_id, agent_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_agent_working_plans_agent
+    ON agent_working_plans (agent_id, updated_at DESC);
+
+-- Full-text search index over archived non-system messages (`search_thread_history` built-in tool).
+CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+    message_id UNINDEXED,
+    thread_id UNINDEXED,
+    role UNINDEXED,
+    body,
+    tokenize = 'unicode61 remove_diacritics 2'
+);
+
+CREATE TRIGGER IF NOT EXISTS trg_messages_fts_insert
+AFTER INSERT ON messages
+WHEN NEW.role != 'system' AND length(trim(NEW.body)) > 0
+BEGIN
+    INSERT INTO messages_fts(rowid, message_id, thread_id, role, body)
+    VALUES (NEW.rowid, NEW.id, NEW.thread_id, NEW.role, NEW.body);
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_messages_fts_delete
+AFTER DELETE ON messages
+WHEN OLD.role != 'system'
+BEGIN
+    DELETE FROM messages_fts WHERE rowid = OLD.rowid;
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_messages_fts_update
+AFTER UPDATE OF body, role ON messages
+BEGIN
+    DELETE FROM messages_fts WHERE rowid = OLD.rowid;
+    INSERT INTO messages_fts(rowid, message_id, thread_id, role, body)
+    SELECT NEW.rowid, NEW.id, NEW.thread_id, NEW.role, NEW.body
+    WHERE NEW.role != 'system' AND length(trim(NEW.body)) > 0;
+END;
+

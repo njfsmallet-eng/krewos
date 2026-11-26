@@ -19,6 +19,13 @@ use crate::store::{
 /// Recent transcript rows kept after the watermark for LLM compile.
 pub const THREAD_COMPACTION_TAIL_MESSAGES: usize = 16;
 
+/// Hard upper bound (UTF-8 chars) on a persisted compacted thread summary so recursive
+/// compactions on an infinite thread never silently consume the active prompt window.
+pub const THREAD_SUMMARY_MAX_CHARS: usize = 6_000;
+
+/// Maximum characters of verified tool audit / file edit ledger embedded into one compaction prompt.
+pub const COMPACTION_TOOL_EXCERPT_MAX_CHARS: usize = 3_000;
+
 /// Prefix for deterministic stub summaries (integration tests).
 pub const STUB_COMPACTION_SUMMARY_PREFIX: &str = "krewos-stub-thread-summary:";
 
@@ -63,6 +70,29 @@ fn thread_would_exceed_soft_caps_with_context(
     thread_history: &[Message],
     current_user_text: &str,
 ) -> bool {
+    thread_would_exceed_soft_caps_with_budget(
+        skill_instructions,
+        workspace_agents_md,
+        agent_memory,
+        prior_summary,
+        0,
+        COMPILED_MESSAGES_MAX_CHARS,
+        thread_history,
+        current_user_text,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn thread_would_exceed_soft_caps_with_budget(
+    skill_instructions: Option<&str>,
+    workspace_agents_md: Option<&str>,
+    agent_memory: Option<&str>,
+    prior_summary: Option<&str>,
+    extra_overhead_chars: usize,
+    max_chars: usize,
+    thread_history: &[Message],
+    current_user_text: &str,
+) -> bool {
     let mut transcript: Vec<ChatCompletionMessage> = thread_history
         .iter()
         .filter(|row| !is_internal_system_continuation_row(row))
@@ -89,22 +119,38 @@ fn thread_would_exceed_soft_caps_with_context(
             ));
         }
     }
+    let overhead = compaction_overhead_chars(
+        skill_instructions,
+        workspace_agents_md,
+        agent_memory,
+        prior_summary,
+        extra_overhead_chars,
+    );
     transcript.len() > THREAD_HISTORY_MAX_MESSAGES
-        || skill_instructions.map(str::len).unwrap_or(0)
-            + workspace_agents_md
-                .filter(|m| !m.trim().is_empty())
-                .map(|m| workspace_agents_md_system_content(m).len())
-                .unwrap_or(0)
-            + agent_memory
-                .filter(|m| !m.trim().is_empty())
-                .map(|m| agent_memory_system_content(m).len())
-                .unwrap_or(0)
-            + prior_summary
-                .filter(|s| !s.trim().is_empty())
-                .map(|s| thread_summary_system_content(s).len())
-                .unwrap_or(0)
-            + transcript.iter().map(|m| m.content.len()).sum::<usize>()
-            > COMPILED_MESSAGES_MAX_CHARS
+        || overhead + transcript.iter().map(|m| m.content.len()).sum::<usize>() > max_chars
+}
+
+fn compaction_overhead_chars(
+    skill_instructions: Option<&str>,
+    workspace_agents_md: Option<&str>,
+    agent_memory: Option<&str>,
+    prior_summary: Option<&str>,
+    extra_overhead_chars: usize,
+) -> usize {
+    skill_instructions.map(str::len).unwrap_or(0)
+        + workspace_agents_md
+            .filter(|m| !m.trim().is_empty())
+            .map(|m| workspace_agents_md_system_content(m).len())
+            .unwrap_or(0)
+        + agent_memory
+            .filter(|m| !m.trim().is_empty())
+            .map(|m| agent_memory_system_content(m).len())
+            .unwrap_or(0)
+        + prior_summary
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| thread_summary_system_content(s).len())
+            .unwrap_or(0)
+        + extra_overhead_chars
 }
 
 /// Messages strictly after `summary_through_id` in store order (empty when watermark missing/unknown).
@@ -153,6 +199,9 @@ pub struct CompactionPlan {
     pub base_summary_through_id: Option<String>,
     /// Group canals: member id → display name for summary speaker labels (empty for DMs).
     pub speaker_names: HashMap<String, String>,
+    /// Vault-scrubbed summary of finalized tool calls & workspace file edits inside the compacted
+    /// window so mutations and verification results survive watermark advancement.
+    pub tool_ledger_excerpt: Option<String>,
 }
 
 /// Build a compaction plan when soft caps would be exceeded and a prefix can be summarized.
@@ -172,15 +221,32 @@ pub(crate) fn causal_compaction_state(
 }
 
 /// Pin the current input and exclude queued inputs from summarization.
+#[cfg(test)]
 pub(crate) fn plan_thread_compaction_at_turn(
     history: &[Message],
     state: &ThreadCompactionState,
     current_id: &str,
 ) -> Option<CompactionPlan> {
+    plan_thread_compaction_at_turn_with_budget(
+        history,
+        state,
+        current_id,
+        0,
+        COMPILED_MESSAGES_MAX_CHARS,
+    )
+}
+
+pub(crate) fn plan_thread_compaction_at_turn_with_budget(
+    history: &[Message],
+    state: &ThreadCompactionState,
+    current_id: &str,
+    overhead_chars: usize,
+    max_chars: usize,
+) -> Option<CompactionPlan> {
     let current_index = history.iter().position(|row| row.id == current_id)?;
     let causal = history_through_current_user_turn(history.to_vec(), current_id);
     let state = causal_compaction_state(&causal, state.clone());
-    let mut plan = plan_thread_compaction(&causal, &state)?;
+    let mut plan = plan_thread_compaction_with_budget(&causal, &state, overhead_chars, max_chars)?;
     plan.messages_to_summarize.retain(|row| {
         history[..current_index]
             .iter()
@@ -195,6 +261,9 @@ pub(crate) struct TurnCompactionRequest<'a> {
     pub agent_memory: Option<&'a str>,
     pub current_user_text: &'a str,
     pub current_user_message_id: &'a str,
+    pub extra_overhead_chars: usize,
+    pub max_chars: usize,
+    pub agent_id: Option<&'a str>,
 }
 
 /// Returns `true` when both messages exist in `thread_id` and `candidate_id` is at or before
@@ -259,18 +328,38 @@ pub(crate) fn plan_thread_compaction_at_turn_in_store(
     let active_window = messages_after_watermark(&causal, causal_watermark);
     let prior_summary =
         (!causal_state.summary.trim().is_empty()).then_some(causal_state.summary.as_str());
-    let exceeds_caps = thread_would_exceed_soft_caps_with_context(
+    let max_chars = if input.max_chars > 0 {
+        input.max_chars
+    } else {
+        COMPILED_MESSAGES_MAX_CHARS
+    };
+    let exceeds_caps = thread_would_exceed_soft_caps_with_budget(
         input.skill_instructions,
         None,
         input.agent_memory,
         prior_summary,
+        input.extra_overhead_chars,
+        max_chars,
         &active_window,
         input.current_user_text,
     );
     if !exceeds_caps {
         return None;
     }
-    let mut plan = plan_thread_compaction_at_turn(&history, &state, input.current_user_message_id)?;
+    let overhead_chars = compaction_overhead_chars(
+        input.skill_instructions,
+        None,
+        input.agent_memory,
+        prior_summary,
+        input.extra_overhead_chars,
+    );
+    let mut plan = plan_thread_compaction_at_turn_with_budget(
+        &history,
+        &state,
+        input.current_user_message_id,
+        overhead_chars,
+        max_chars,
+    )?;
     if let Some(wm_id) = watermark
         && message_is_at_or_before(store, thread_id, &plan.new_summary_through_id, wm_id)
     {
@@ -278,6 +367,15 @@ pub(crate) fn plan_thread_compaction_at_turn_in_store(
     }
     plan.base_summary_through_id = state.summary_through_id;
     plan.speaker_names = group_speaker_names(store, thread_id);
+    if let Some(agent_id) = input.agent_id {
+        plan.tool_ledger_excerpt = build_compaction_tool_excerpt(
+            store,
+            thread_id,
+            agent_id,
+            &plan.messages_to_summarize,
+            &crate::vault::VaultRedactor::new(&[]),
+        );
+    }
     Some(plan)
 }
 
@@ -291,31 +389,97 @@ pub fn plan_thread_compaction(
     thread_history: &[Message],
     compaction: &ThreadCompactionState,
 ) -> Option<CompactionPlan> {
+    plan_thread_compaction_with_budget(thread_history, compaction, 0, usize::MAX)
+}
+
+/// Budget-aware compaction planner: compacts both on message-count overflow
+/// (`> THREAD_COMPACTION_TAIL_MESSAGES`) AND on character-budget overflow even when fewer than
+/// [`THREAD_COMPACTION_TAIL_MESSAGES`] messages exist (eliminating silent soft-trim blind holes
+/// on rich coding threads). Never advances the watermark to or past the latest human prompt.
+pub fn plan_thread_compaction_with_budget(
+    thread_history: &[Message],
+    compaction: &ThreadCompactionState,
+    overhead_chars: usize,
+    max_chars: usize,
+) -> Option<CompactionPlan> {
     let real_indices: Vec<usize> = thread_history
         .iter()
         .enumerate()
         .filter_map(|(idx, m)| (!is_internal_system_continuation_row(m)).then_some(idx))
         .collect();
-    if real_indices.len() <= THREAD_COMPACTION_TAIL_MESSAGES {
+    if real_indices.len() <= 1 {
         return None;
     }
-    let mut tail_start = real_indices[real_indices.len() - THREAD_COMPACTION_TAIL_MESSAGES];
-    if let Some(last_human_idx) = thread_history
+    let last_human_idx = thread_history
         .iter()
-        .rposition(|m| m.role == MessageRole::User)
-    {
-        tail_start = tail_start.min(last_human_idx);
-    }
-    if tail_start == 0 {
-        return None;
-    }
-    let new_through_id = thread_history[tail_start - 1].id.clone();
+        .rposition(|m| m.role == MessageRole::User);
 
     let after_watermark =
         messages_after_watermark(thread_history, compaction.summary_through_id.as_deref());
     if after_watermark.is_empty() {
         return None;
     }
+    let watermark_pos = compaction
+        .summary_through_id
+        .as_deref()
+        .filter(|id| !id.trim().is_empty())
+        .and_then(|wm| thread_history.iter().position(|m| m.id == wm));
+    let first_uncompacted_real_pos = real_indices
+        .iter()
+        .position(|&idx| watermark_pos.is_none_or(|wm_idx| idx > wm_idx))?;
+
+    let mut tail_real_pos = if real_indices.len() > THREAD_COMPACTION_TAIL_MESSAGES {
+        real_indices.len() - THREAD_COMPACTION_TAIL_MESSAGES
+    } else {
+        // Under the message-count threshold: only compact when overhead + uncompacted real messages
+        // actually exceed `max_chars` (prevents silent soft-trim drops without summary).
+        let uncompacted_chars: usize = real_indices[first_uncompacted_real_pos..]
+            .iter()
+            .map(|&idx| thread_history[idx].body.trim().len())
+            .sum();
+        if overhead_chars.saturating_add(uncompacted_chars) <= max_chars {
+            return None;
+        }
+        first_uncompacted_real_pos
+    };
+
+    // Determine the upper bound on `tail_real_pos`: never advance past `last_human_idx`, and always
+    // leave at least the final real message uncompacted.
+    let max_tail_real_pos = match last_human_idx {
+        Some(h_idx) => real_indices
+            .iter()
+            .position(|&idx| idx >= h_idx)
+            .unwrap_or(real_indices.len().saturating_sub(1)),
+        None => real_indices.len().saturating_sub(1),
+    };
+    tail_real_pos = tail_real_pos.min(max_tail_real_pos);
+
+    // If the kept tail + overhead still exceeds `max_chars`, advance `tail_real_pos` further
+    // (still strictly <= `max_tail_real_pos`) so the overflowing prefix is summarized instead of
+    // silently discarded by compile-time soft trim.
+    if max_chars < usize::MAX {
+        let mut kept_chars: usize = real_indices[tail_real_pos..]
+            .iter()
+            .map(|&idx| thread_history[idx].body.trim().len())
+            .sum();
+        while tail_real_pos < max_tail_real_pos
+            && overhead_chars.saturating_add(kept_chars) > max_chars
+        {
+            kept_chars = kept_chars.saturating_sub(
+                thread_history[real_indices[tail_real_pos]]
+                    .body
+                    .trim()
+                    .len(),
+            );
+            tail_real_pos += 1;
+        }
+    }
+
+    let tail_start = real_indices[tail_real_pos];
+    if tail_start == 0 {
+        return None;
+    }
+    let new_through_id = thread_history[tail_start - 1].id.clone();
     let tail_first_id = thread_history[tail_start].id.clone();
     let messages_to_summarize: Vec<Message> = after_watermark
         .iter()
@@ -339,6 +503,7 @@ pub fn plan_thread_compaction(
         prior_summary: (!compaction.summary.trim().is_empty()).then(|| compaction.summary.clone()),
         base_summary_through_id: compaction.summary_through_id.clone(),
         speaker_names: HashMap::new(),
+        tool_ledger_excerpt: None,
     })
 }
 
@@ -372,22 +537,40 @@ fn summarization_chat_messages(
     prior_summary: Option<&str>,
     batch: &[Message],
     speaker_names: &HashMap<String, String>,
+    tool_ledger_excerpt: Option<&str>,
 ) -> Vec<ChatCompletionMessage> {
     let mut user_body = String::from(
-        "Summarize the conversation excerpt below for future context. \
-Be concise; preserve facts, decisions, and open questions. \
-Reply with summary text only.\n\n",
+        "Update the durable engineering summary for this continuous conversation (keep total output <= 5000 characters). \
+Merge the prior summary (if any) with the new messages and verified tool log below without losing active constraints or duplicating finished details.\n\
+Use these exact Markdown sections (omit any empty section):\n\
+## Active Objective & Constraints\n\
+- Current task/goal, explicit user rules, witness tokens/identifiers, acceptance criteria.\n\
+## Technical & Architectural Decisions\n\
+- Confirmed design choices, API/schema contracts, conventions, rejected options.\n\
+## Verified Workspace & Tool State\n\
+- Files created/modified/reverted, key commands/tests executed and their outcomes (grounded in tool log).\n\
+## Open Items & Blockers\n\
+- Remaining steps, unresolved bugs, open questions.\n\
+## Completed Topics Archive\n\
+- Ultra-brief 1-line bullets of finished past topics (prune stale details first to stay compact).\n\n\
+Reply with the updated structured summary only.\n\n",
     );
     if let Some(prior) = prior_summary.filter(|s| !s.trim().is_empty()) {
         user_body.push_str("Prior summary:\n");
         user_body.push_str(prior.trim());
-        user_body.push_str("\n\nNew messages:\n");
+        user_body.push_str("\n\n");
     }
+    user_body.push_str("New messages:\n");
     user_body.push_str(&format_messages_for_summary(batch, speaker_names));
+    if let Some(tools) = tool_ledger_excerpt.filter(|s| !s.trim().is_empty()) {
+        user_body.push_str("\nVerified tool executions during this excerpt:\n");
+        user_body.push_str(tools.trim());
+        user_body.push('\n');
+    }
     vec![
         ChatCompletionMessage::system_user(
             "system",
-            "You compress chat transcripts into durable summaries.",
+            "You compress chat transcripts into durable, structured engineering summaries.",
         ),
         ChatCompletionMessage::system_user("user", user_body),
     ]
@@ -398,6 +581,17 @@ pub fn summarize_for_compaction(
     llm: &OneTurnLlmBackend,
     byok: &ByokCredentials,
     plan: &CompactionPlan,
+) -> Option<String> {
+    summarize_for_compaction_with_redactor(llm, byok, plan, &crate::vault::VaultRedactor::new(&[]))
+}
+
+/// Like [`summarize_for_compaction`], scrubbing any vaulted secrets and capping output to
+/// [`THREAD_SUMMARY_MAX_CHARS`] so repeated compactions on infinite threads remain bounded.
+pub fn summarize_for_compaction_with_redactor(
+    llm: &OneTurnLlmBackend,
+    byok: &ByokCredentials,
+    plan: &CompactionPlan,
+    redactor: &crate::vault::VaultRedactor,
 ) -> Option<String> {
     match llm {
         OneTurnLlmBackend::Stub(provider) => Some(stub_compaction_summary(
@@ -411,6 +605,7 @@ pub fn summarize_for_compaction(
                 plan.prior_summary.as_deref(),
                 &plan.messages_to_summarize,
                 &plan.speaker_names,
+                plan.tool_ledger_excerpt.as_deref(),
             );
             let result =
                 std::thread::spawn(move || provider.complete_one_turn(&api_key, &messages)).join();
@@ -419,15 +614,65 @@ pub fn summarize_for_compaction(
                     let joined = chunks.join("");
                     let trimmed = joined.trim();
                     if trimmed.is_empty() {
-                        None
+                        return None;
+                    }
+                    let scrubbed = if redactor.is_empty() {
+                        trimmed.to_string()
                     } else {
-                        Some(trimmed.to_string())
+                        redactor.redact_text(trimmed)
+                    };
+                    if scrubbed.chars().count() <= THREAD_SUMMARY_MAX_CHARS {
+                        Some(scrubbed)
+                    } else {
+                        let (bounded, _, _) =
+                            crate::tool_context_ledger::cap_head_tail_with_metadata(
+                                &scrubbed,
+                                THREAD_SUMMARY_MAX_CHARS,
+                            );
+                        Some(bounded)
                     }
                 }
                 Ok(Err(OpenAiCompatError::UpstreamFailed { .. })) | Err(_) => None,
             }
         }
     }
+}
+
+pub(crate) fn build_compaction_tool_excerpt(
+    store: &SqliteStore,
+    thread_id: &str,
+    agent_id: &str,
+    messages_to_summarize: &[Message],
+    redactor: &crate::vault::VaultRedactor,
+) -> Option<String> {
+    let first_ts = messages_to_summarize
+        .first()
+        .map(|m| m.created_at.as_str())?;
+    let last_ts = messages_to_summarize
+        .last()
+        .map(|m| m.created_at.as_str())?;
+    let mut audit_rows = store
+        .list_tool_audit_for_thread_agent(thread_id, agent_id, 128)
+        .unwrap_or_default();
+    audit_rows.retain(|r| r.created_at.as_str() >= first_ts && r.created_at.as_str() <= last_ts);
+    if audit_rows.is_empty() {
+        return None;
+    }
+    let all_journals = store
+        .list_workspace_edit_journal(Some(agent_id), Some(thread_id), 128)
+        .unwrap_or_default();
+    let window_journals = crate::tool_context_ledger::filter_journal_rows_by_timestamp_window(
+        &all_journals,
+        None,
+        Some(last_ts),
+    );
+    crate::tool_context_ledger::render_verified_tool_ledger(
+        &audit_rows,
+        &window_journals,
+        redactor,
+        32,
+        COMPACTION_TOOL_EXCERPT_MAX_CHARS,
+    )
 }
 
 fn stub_compaction_summary(_provider: &StubByokProvider, batch: &[Message]) -> String {
@@ -460,6 +705,33 @@ pub(crate) fn plan_thread_compaction_in_store_with_workspace_agents_md(
     agent_memory: Option<&str>,
     current_user_text: &str,
 ) -> Option<CompactionPlan> {
+    plan_thread_compaction_in_store_with_budget(
+        store,
+        thread_id,
+        None,
+        skill_instructions,
+        workspace_agents_md,
+        agent_memory,
+        0,
+        COMPILED_MESSAGES_MAX_CHARS,
+        current_user_text,
+        &crate::vault::VaultRedactor::new(&[]),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_thread_compaction_in_store_with_budget(
+    store: &SqliteStore,
+    thread_id: &str,
+    agent_id: Option<&str>,
+    skill_instructions: Option<&str>,
+    workspace_agents_md: Option<&str>,
+    agent_memory: Option<&str>,
+    extra_overhead_chars: usize,
+    max_chars: usize,
+    current_user_text: &str,
+    redactor: &crate::vault::VaultRedactor,
+) -> Option<CompactionPlan> {
     let compaction = store.get_thread_compaction(thread_id).unwrap_or_default();
     let watermark = (!compaction.summary.trim().is_empty())
         .then_some(compaction.summary_through_id.as_deref())
@@ -470,19 +742,47 @@ pub(crate) fn plan_thread_compaction_in_store_with_workspace_agents_md(
     let active_window = messages_after_watermark(&thread_history, watermark);
     let prior_summary =
         (!compaction.summary.trim().is_empty()).then_some(compaction.summary.as_str());
-    let exceeds_caps = thread_would_exceed_soft_caps_with_context(
+    let effective_max = if max_chars > 0 {
+        max_chars
+    } else {
+        COMPILED_MESSAGES_MAX_CHARS
+    };
+    let exceeds_caps = thread_would_exceed_soft_caps_with_budget(
         skill_instructions,
         workspace_agents_md,
         agent_memory,
         prior_summary,
+        extra_overhead_chars,
+        effective_max,
         &active_window,
         current_user_text,
     );
     if !exceeds_caps {
         return None;
     }
-    let mut plan = plan_thread_compaction(&thread_history, &compaction)?;
+    let overhead_chars = compaction_overhead_chars(
+        skill_instructions,
+        workspace_agents_md,
+        agent_memory,
+        prior_summary,
+        extra_overhead_chars,
+    );
+    let mut plan = plan_thread_compaction_with_budget(
+        &thread_history,
+        &compaction,
+        overhead_chars,
+        effective_max,
+    )?;
     plan.speaker_names = group_speaker_names(store, thread_id);
+    if let Some(agent_id) = agent_id {
+        plan.tool_ledger_excerpt = build_compaction_tool_excerpt(
+            store,
+            thread_id,
+            agent_id,
+            &plan.messages_to_summarize,
+            redactor,
+        );
+    }
     Some(plan)
 }
 
@@ -749,7 +1049,8 @@ mod speaker_name_tests {
 
     #[test]
     fn workspace_agents_md_counts_toward_thread_soft_cap() {
-        let history = vec![row(MessageRole::User, None, &"x".repeat(36_000))];
+        let base_body = "x".repeat(COMPILED_MESSAGES_MAX_CHARS.saturating_sub(12_000));
+        let history = vec![row(MessageRole::User, None, &base_body)];
         assert!(!thread_would_exceed_soft_caps_with_workspace_agents_md(
             None, None, None, &history, "ping",
         ));
@@ -807,6 +1108,9 @@ mod speaker_name_tests {
                     agent_memory: None,
                     current_user_text: "follow-up",
                     current_user_message_id: &u_next.id,
+                    extra_overhead_chars: 0,
+                    max_chars: COMPILED_MESSAGES_MAX_CHARS,
+                    agent_id: None,
                 },
             )
             .is_none(),
@@ -848,7 +1152,11 @@ mod speaker_name_tests {
         let history = store.list_messages_for_thread(&thread.id).expect("list");
         // Set a watermark at message 1 (so 18 rows remain after watermark) with a large summary.
         store
-            .update_thread_compaction(&thread.id, &"s".repeat(36_000), &history[1].id)
+            .update_thread_compaction(
+                &thread.id,
+                &"s".repeat(COMPILED_MESSAGES_MAX_CHARS.saturating_sub(12_000)),
+                &history[1].id,
+            )
             .expect("set compaction");
         assert!(
             plan_thread_compaction_in_store(&store, &thread.id, None, None, "ping").is_some(),
@@ -894,6 +1202,9 @@ mod speaker_name_tests {
                 agent_memory: None,
                 current_user_text: &stale_turn_user.body,
                 current_user_message_id: &stale_turn_user.id,
+                extra_overhead_chars: 0,
+                max_chars: COMPILED_MESSAGES_MAX_CHARS,
+                agent_id: None,
             },
         );
         assert!(
@@ -909,6 +1220,7 @@ mod speaker_name_tests {
             prior_summary: None,
             base_summary_through_id: Some(newer_watermark.id.clone()),
             speaker_names: HashMap::new(),
+            tool_ledger_excerpt: None,
         };
         assert!(
             !apply_thread_compaction(&store, &thread.id, &backwards_plan, "stale-summary"),

@@ -4,9 +4,9 @@
 use krewos_web::agents_model::AgentListItem;
 use krewos_web::bootstrap::{
     CircleSummary, ComposerSkillView, CosmosView, LiveTurnView, ShellBootstrap, TranscriptRole,
-    TranscriptRow,
+    TranscriptRow, WorkingPlanStepView, WorkingPlanView,
 };
-use krewos_web::cosmos::cosmos_html;
+use krewos_web::cosmos::{cosmos_html, plan_dock_html};
 use krewos_web::persona::Persona;
 use krewos_web::styles::APP_CSS;
 
@@ -582,4 +582,82 @@ fn the_stop_button_replaces_send_when_a_turn_is_live_and_hides_when_idle() {
     let active_send = region(active_souffle, "data-composer-submit", "</button>");
     let active_send_open = &active_send[..active_send.find('>').expect("send tag end")];
     assert!(active_send_open.contains("hidden"), "{active_send_open}");
+}
+
+#[test]
+fn working_plan_dock_hides_when_empty_and_renders_progress_checklist_when_active() {
+    let empty_bootstrap = circle_with_transcript();
+    let empty_html = plan_dock_html(&empty_bootstrap);
+    assert!(
+        empty_html.contains("data-working-plan-dock"),
+        "{empty_html}"
+    );
+    let empty_open = &empty_html[..empty_html.find('>').expect("dock open tag")];
+    assert!(
+        empty_open.contains("hidden"),
+        "empty plan dock must be hidden so it adds zero clutter: {empty_open}"
+    );
+    assert!(
+        !empty_html.contains("data-working-plan-card"),
+        "{empty_html}"
+    );
+
+    let mut active = circle_with_transcript();
+    active.active_working_plans = vec![WorkingPlanView {
+        agent_id: "rook".into(),
+        objective: "Ship circuit breaker".into(),
+        constraints: vec!["SPEC-ARCH-4821".into()],
+        steps: vec![
+            WorkingPlanStepView {
+                id: "s1".into(),
+                title: "Audit retry_policy.py".into(),
+                status: "done".into(),
+                note: Some("Verified config".into()),
+            },
+            WorkingPlanStepView {
+                id: "s2".into(),
+                title: "Implement CircuitBreaker".into(),
+                status: "in_progress".into(),
+                note: None,
+            },
+            WorkingPlanStepView {
+                id: "s3".into(),
+                title: "Run unittest suite".into(),
+                status: "pending".into(),
+                note: None,
+            },
+        ],
+        notes: "Touching retry_toolkit/".into(),
+        updated_at: "1000.000000000Z".into(),
+    }];
+
+    let full_html = cosmos_html(&active);
+    let souffle = region(&full_html, "data-souffle", "</form>");
+    let dock = region(souffle, "data-working-plan-dock", "</div>");
+    let dock_open = &dock[..dock.find('>').expect("dock open tag")];
+    assert!(!dock_open.contains("hidden"), "{dock_open}");
+    assert!(souffle.contains("data-working-plan-card"), "{souffle}");
+    assert!(souffle.contains("data-plan-agent=\"rook\""), "{souffle}");
+    assert!(
+        souffle.contains("data-plan-state=\"in_progress\""),
+        "{souffle}"
+    );
+    assert!(souffle.contains("Implement CircuitBreaker"), "{souffle}");
+    assert!(souffle.contains(">1/3<"), "{souffle}");
+    assert!(souffle.contains("Ship circuit breaker"), "{souffle}");
+    assert!(souffle.contains("SPEC-ARCH-4821"), "{souffle}");
+    assert!(souffle.contains("Verified config"), "{souffle}");
+    assert!(souffle.contains("Touching retry_toolkit/"), "{souffle}");
+    assert!(
+        souffle.contains("class=\"working-plan__agent\">Rook</span>"),
+        "circle view labels which member owns the plan: {souffle}"
+    );
+    assert!(
+        souffle.contains(";--plan-progress:33%;"),
+        "inline style must separate --plan-progress with a semicolon: {souffle}"
+    );
+    assert!(
+        APP_CSS.contains(".working-plan-dock[hidden]"),
+        "CSS must hide empty plan dock"
+    );
 }

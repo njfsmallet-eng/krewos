@@ -11,7 +11,7 @@ use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use krewos_web::bootstrap::{CosmosView, ShellBootstrap, UiNotice};
 use krewos_web::composer::composer_turn_skill_id_and_message;
-use krewos_web::cosmos::{cosmos_html, field_html, stream_html};
+use krewos_web::cosmos::{cosmos_html, field_html, plan_dock_html, stream_html};
 use serde_json::{Map, Value, json};
 
 use crate::agent_loop::OneTurnOutcome;
@@ -327,6 +327,17 @@ pub async fn get_ui_stream(
 ) -> Response {
     match fragment_bootstrap(&state, query).await {
         Ok(bootstrap) => html(stream_html(&bootstrap)),
+        Err(status) => status.into_response(),
+    }
+}
+
+/// `GET /ui/plan?agent=|circle=` → `div[data-working-plan-dock]`.
+pub async fn get_ui_plan(
+    State(state): State<RuntimeApiState>,
+    RawQuery(query): RawQuery,
+) -> Response {
+    match fragment_bootstrap(&state, query).await {
+        Ok(bootstrap) => html(plan_dock_html(&bootstrap)),
         Err(status) => status.into_response(),
     }
 }

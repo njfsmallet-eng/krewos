@@ -77,8 +77,8 @@ use crate::store::{
 const MISSING_BYOK_HTTP_DETAIL: &str = "byok_required";
 use crate::thread_compaction::{
     TurnCompactionRequest, apply_thread_compaction, history_through_current_user_turn,
-    plan_thread_compaction_at_turn_in_store,
-    plan_thread_compaction_in_store_with_workspace_agents_md, summarize_for_compaction,
+    plan_thread_compaction_at_turn_in_store, plan_thread_compaction_in_store_with_budget,
+    summarize_for_compaction_with_redactor,
 };
 use crate::turn_trace::{
     GroupCanalStopReason, HttpTurnOutcome, LlmWakePhase, TurnKind, TurnTrace,
@@ -2455,7 +2455,26 @@ async fn compact_thread_for_turn(
             .await
             .map(|loaded| loaded.content)
     };
+    let context_max_chars = state.turn_limits().context_max_chars.get();
+    // Load Vault secrets so compacted tool excerpts & final summary never persist plaintext secrets.
+    let compaction_secrets = {
+        let vault_agent_id = agent_id.to_owned();
+        state
+            .call_store(move |store| {
+                store.resolve_vault_secrets_for_agent(
+                    &vault_agent_id,
+                    &crate::vault::VaultKey::from_env(),
+                )
+            })
+            .await
+            .unwrap_or_default()
+    };
+    let compaction_redactor = Arc::new(crate::vault::VaultRedactor::new(&compaction_secrets));
+    let redactor_for_plan = Arc::clone(&compaction_redactor);
     let now = state.clock().now();
+    // Reserve realistic fixed-system overhead (identity + tool hints + dynamic plan/ledger) so
+    // compaction triggers before compile-time soft trim can silently drop uncompacted messages.
+    const COMPACTION_STATIC_HINT_OVERHEAD_CHARS: usize = 8_000;
     let plan = match state
         .call_store(move |store| {
             // Group canals are shared: one member's memory must not move the thread threshold.
@@ -2466,6 +2485,16 @@ async fn compact_thread_for_turn(
             };
             let agent_memory =
                 (!agent_memory_loaded.trim().is_empty()).then_some(agent_memory_loaded.as_str());
+            let active_plan_chars = store
+                .get_working_plan(&plan_thread_id, &plan_agent_id)
+                .ok()
+                .flatten()
+                .and_then(|p| {
+                    crate::working_plan::render_working_plan_for_context(&p, &redactor_for_plan)
+                })
+                .map(|s| s.len())
+                .unwrap_or(0);
+            let extra_overhead_chars = COMPACTION_STATIC_HINT_OVERHEAD_CHARS + active_plan_chars;
             let plan = if let Some(message_id) = plan_current_user_id.as_deref() {
                 plan_thread_compaction_at_turn_in_store(
                     store,
@@ -2475,16 +2504,23 @@ async fn compact_thread_for_turn(
                         agent_memory,
                         current_user_text: &plan_user_text,
                         current_user_message_id: message_id,
+                        extra_overhead_chars,
+                        max_chars: context_max_chars,
+                        agent_id: Some(&plan_agent_id),
                     },
                 )
             } else {
-                plan_thread_compaction_in_store_with_workspace_agents_md(
+                plan_thread_compaction_in_store_with_budget(
                     store,
                     &plan_thread_id,
+                    Some(&plan_agent_id),
                     plan_skill.as_deref(),
                     plan_workspace_agents_md.as_deref(),
                     agent_memory,
+                    extra_overhead_chars,
+                    context_max_chars,
                     &plan_user_text,
+                    &redactor_for_plan,
                 )
             };
             Ok(plan)
@@ -2496,8 +2532,14 @@ async fn compact_thread_for_turn(
     };
 
     let plan_for_summary = plan.clone();
+    let redactor_for_summary = Arc::clone(&compaction_redactor);
     let summary = match tokio::task::spawn_blocking(move || {
-        summarize_for_compaction(&llm, &byok, &plan_for_summary)
+        summarize_for_compaction_with_redactor(
+            &llm,
+            &byok,
+            &plan_for_summary,
+            &redactor_for_summary,
+        )
     })
     .await
     {
@@ -2811,13 +2853,18 @@ fn compile_ingress_context(
     let vault_inventory = store
         .and_then(|s| s.list_vault_secrets_for_agent(agent_id).ok())
         .and_then(|rows| crate::vault::vault_inventory_system_content(&rows));
+    let has_sqlite = state.has_sqlite_store();
+    let offer_context_tools =
+        state.context_tools_enabled() && has_sqlite && body.thread_id.is_some();
     let hints = turn_system_hints(TurnHintFlags {
         offer_send_dm_to_user_tool: input.offer_send_dm_to_user_tool,
         offer_send_to_agent_tool: is_group,
         offer_stay_silent_tool: input.offer_stay_silent_tool,
         offer_shell_exec_tool: state.shell_exec_config().is_some(),
-        offer_routine_tools: state.routine_tools_enabled() && state.has_sqlite_store(),
-        offer_vault_tools: state.vault_tools_enabled() && state.has_sqlite_store(),
+        offer_routine_tools: state.routine_tools_enabled() && has_sqlite,
+        offer_vault_tools: state.vault_tools_enabled() && has_sqlite,
+        offer_working_plan_tool: offer_context_tools,
+        offer_thread_history_tool: offer_context_tools,
         vault_inventory,
         routine_execution_hint: input.routine_execution_hint.as_deref(),
         available_skills,
@@ -2840,8 +2887,13 @@ fn compile_ingress_context(
     } else {
         CurrentTurnInput::AppendNew(&input.user_text)
     };
+    let mut active_plan = None;
     let mut tool_execution_ledger = None;
     if let (Some(store), Some(thread_id)) = (store, body.thread_id.as_deref()) {
+        if let Ok(Some(plan)) = store.get_working_plan(thread_id, agent_id) {
+            active_plan =
+                crate::working_plan::render_working_plan_for_context(&plan, &input.vault_redactor);
+        }
         let watermark_created_at: Option<&str> = compaction
             .as_ref()
             .filter(|c| !c.summary.trim().is_empty())
@@ -2858,9 +2910,14 @@ fn compile_ingress_context(
         if let Some(wm_ts) = watermark_created_at {
             audit_rows.retain(|r| r.created_at.as_str() > wm_ts);
         }
-        let journal_rows = store
+        let all_journal_rows = store
             .list_workspace_edit_journal(Some(agent_id), Some(thread_id), 64)
             .unwrap_or_default();
+        let journal_rows = crate::tool_context_ledger::filter_journal_rows_by_timestamp_window(
+            &all_journal_rows,
+            watermark_created_at,
+            None,
+        );
         tool_execution_ledger = crate::tool_context_ledger::render_verified_tool_ledger(
             &audit_rows,
             &journal_rows,
@@ -2873,6 +2930,7 @@ fn compile_ingress_context(
         skill_instructions: input.skill_instructions.as_deref(),
         workspace_agents_md: input.workspace_agents_md.as_deref(),
         agent_memory: (!memory.trim().is_empty()).then_some(memory.as_str()),
+        active_plan: active_plan.as_deref(),
         tool_execution_ledger: tool_execution_ledger.as_deref(),
         thread_history: &history,
         current_turn,
@@ -3044,6 +3102,9 @@ async fn execute_turn_llm(
         trace.log_workspace_agents_md(agent_id, loaded.chars, loaded.truncated);
     }
     let vault_redactor = Arc::new(crate::vault::VaultRedactor::new(&resolved_secrets));
+    let vault_redactor_for_tools = Arc::clone(&vault_redactor);
+    let context_max_chars = state.turn_limits().context_max_chars.get();
+    let effective_tool_loop_max_chars = state.turn_limits().effective_tool_loop_max_chars();
     let compile_input = IngressCompileContext {
         agent_id: compile_agent,
         body: body.clone(),
@@ -3066,7 +3127,7 @@ async fn execute_turn_llm(
         routine_execution_hint,
         user_preempted_prior_turn,
         reserved_tool_loop_chars: 0,
-        max_chars: crate::compile_turn_messages::COMPILED_MESSAGES_MAX_CHARS,
+        max_chars: context_max_chars,
         vault_redactor,
         now: state.clock().now(),
         now_unix_secs: unix_now_secs(),
@@ -3184,7 +3245,8 @@ async fn execute_turn_llm(
         .with_canal_clock(canal_clock)
         .with_tool_concurrency(state.tool_call_permits())
         .with_shared_turn_budget(turn_budget)
-        .with_pinned_non_system_tail(pinned_non_system_tail);
+        .with_pinned_non_system_tail(pinned_non_system_tail)
+        .with_tool_loop_max_chars(effective_tool_loop_max_chars);
     if state.shell_exec_config().is_some() {
         gateway = gateway
             .with_terminal_manager(Arc::clone(state.terminal_manager()))
@@ -3198,7 +3260,7 @@ async fn execute_turn_llm(
                 let mut input = rebuild_compile_input.clone();
                 input.reserved_tool_loop_chars = reserved_tool_loop_chars;
                 if reserved_tool_loop_chars > 0 {
-                    input.max_chars = crate::compile_turn_messages::TOOL_LOOP_MESSAGES_MAX_CHARS;
+                    input.max_chars = effective_tool_loop_max_chars;
                 }
                 Box::pin(async move {
                     let state_for_store = state_for_rebuild.clone();
@@ -3222,6 +3284,38 @@ async fn execute_turn_llm(
             Some(trace.id().to_string()),
             audit_thread_id.clone(),
         ));
+        if state.context_tools_enabled()
+            && let Some(ref thread_id_for_tools) = audit_thread_id
+        {
+            let plan_service = service.clone();
+            let plan_thread_id = thread_id_for_tools.clone();
+            let plan_redactor = Arc::clone(&vault_redactor_for_tools);
+            gateway = gateway.with_working_plan_handler(Arc::new(move |agent_id, args| {
+                let svc = plan_service.clone();
+                let tid = plan_thread_id.clone();
+                let red = Arc::clone(&plan_redactor);
+                Box::pin(async move {
+                    crate::working_plan::execute_working_plan_tool(
+                        &svc, &agent_id, &tid, &args, &red,
+                    )
+                    .await
+                })
+            }));
+            let history_service = service.clone();
+            let history_thread_id = thread_id_for_tools.clone();
+            let history_redactor = Arc::clone(&vault_redactor_for_tools);
+            gateway = gateway.with_thread_history_handler(Arc::new(move |agent_id, args| {
+                let svc = history_service.clone();
+                let tid = history_thread_id.clone();
+                let red = Arc::clone(&history_redactor);
+                Box::pin(async move {
+                    crate::thread_history_tool::execute_search_thread_history_tool(
+                        &svc, &agent_id, &tid, &args, &red,
+                    )
+                    .await
+                })
+            }));
+        }
         if !resolved_secrets.is_empty() {
             gateway = gateway.with_vault_secrets(resolved_secrets);
         }
@@ -4583,6 +4677,8 @@ struct TurnHintFlags<'a> {
     offer_shell_exec_tool: bool,
     offer_routine_tools: bool,
     offer_vault_tools: bool,
+    offer_working_plan_tool: bool,
+    offer_thread_history_tool: bool,
     vault_inventory: Option<String>,
     routine_execution_hint: Option<&'a str>,
     /// Workspace skills discovered for the acting agent (when not already active in `messages[0]`).
@@ -4624,6 +4720,12 @@ fn turn_system_hints(flags: TurnHintFlags<'_>) -> TurnSystemHints {
     }
     if flags.offer_vault_tools {
         trailing.push(crate::vault::REQUEST_SECRET_TOOL_SYSTEM_HINT.to_string());
+    }
+    if flags.offer_working_plan_tool {
+        trailing.push(crate::working_plan::WORKING_PLAN_SYSTEM_HINT.to_string());
+    }
+    if flags.offer_thread_history_tool {
+        trailing.push(crate::thread_history_tool::THREAD_HISTORY_TOOL_SYSTEM_HINT.to_string());
     }
     if let Some(vault_inventory) = flags.vault_inventory {
         trailing.push(vault_inventory);

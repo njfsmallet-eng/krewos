@@ -712,7 +712,7 @@ fn migration_v12_upgrades_legacy_tool_audit_log_preserving_existing_rows() {
             );
             DROP TABLE tool_audit_log;
             ALTER TABLE tool_audit_log_v11 RENAME TO tool_audit_log;
-            DELETE FROM schema_migrations WHERE version = 12;
+            DELETE FROM schema_migrations WHERE version >= 12;
             PRAGMA user_version = 11;
             ",
         )
@@ -720,8 +720,11 @@ fn migration_v12_upgrades_legacy_tool_audit_log_preserving_existing_rows() {
     }
 
     let upgraded = SqliteStore::open(&db_path).expect("reopen");
-    upgraded.migrate().expect("migrate v11 -> v12");
-    assert_eq!(upgraded.schema_version().expect("version"), 12);
+    upgraded.migrate().expect("migrate v11 -> latest");
+    assert_eq!(
+        upgraded.schema_version().expect("version"),
+        krewos_runtime::store::LATEST_SCHEMA_VERSION
+    );
 
     let old_rows = upgraded
         .list_tool_audit_for_thread_agent("thr-old", "agent-old", 10)

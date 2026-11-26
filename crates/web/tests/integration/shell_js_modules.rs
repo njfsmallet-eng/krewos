@@ -524,6 +524,19 @@ fn rich_bootstrap() -> ShellBootstrap {
             structured_diff: None,
             created_at: "1790880852.500000000Z".into(),
         }],
+        active_working_plans: vec![krewos_web::bootstrap::WorkingPlanView {
+            agent_id: "nova".into(),
+            objective: "Implement plan checklist".into(),
+            constraints: vec!["Keep UI minimal".into()],
+            steps: vec![krewos_web::bootstrap::WorkingPlanStepView {
+                id: "s1".into(),
+                title: "Wire /ui/plan".into(),
+                status: "in_progress".into(),
+                note: None,
+            }],
+            notes: String::new(),
+            updated_at: "1790880853.000000000Z".into(),
+        }],
     }
 }
 

@@ -26,6 +26,7 @@ pub use peer_inbox::{
 };
 pub use permissions::{MAX_PERMISSION_MATCHER_CHARS, MAX_WORKSPACE_EDIT_JOURNAL_PER_AGENT};
 use rusqlite::{Connection, Error as SqlError, OptionalExtension, params};
+pub use thread_history::{ThreadHistoryMessageHit, ThreadHistoryToolHit};
 pub use threads::{Thread, ThreadCompactionState, ThreadKind};
 pub use tool_audit::{
     NewToolAudit, TOOL_AUDIT_ARGUMENTS_MAX_CHARS, ToolAuditDecision, ToolAuditOutcome, ToolAuditRow,
@@ -54,10 +55,12 @@ mod outbox;
 mod peer_inbox;
 mod permissions;
 mod routines;
+mod thread_history;
 mod threads;
 mod tool_audit;
 mod turns;
 mod vault;
+mod working_plan;
 
 /// Stable detail string for fail-closed writes when the database is unavailable.
 pub const UNAVAILABLE_FAIL_CLOSED_DETAIL: &str = "database unavailable";

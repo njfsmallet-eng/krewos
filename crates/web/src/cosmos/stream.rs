@@ -5,7 +5,8 @@ use leptos::prelude::*;
 
 use crate::bootstrap::{
     CosmosView, LivePhase, LiveTurnView, MessageAttachmentView, ShellBootstrap, TranscriptRole,
-    TranscriptRow, UiNotice, WhisperView, query_escape, upstream_turn_failure_code,
+    TranscriptRow, UiNotice, WhisperView, WorkingPlanView, query_escape,
+    upstream_turn_failure_code,
 };
 use crate::composer::{
     COMPOSER_SENDING_STATUS, COMPOSER_UPLOADING_STATUS, GET_SKILLS_API_PATH,
@@ -486,6 +487,198 @@ fn speaker_style(bootstrap: &ShellBootstrap, agent_id: &str) -> String {
         .unwrap_or_default()
 }
 
+fn plan_step_status_label(status: &str) -> &'static str {
+    match status {
+        "done" => "Done",
+        "in_progress" => "In progress",
+        "blocked" => "Blocked",
+        "skipped" => "Skipped",
+        _ => "Pending",
+    }
+}
+
+fn plan_summary_state(plan: &WorkingPlanView) -> &'static str {
+    if plan.steps.iter().any(|s| s.status == "blocked") {
+        "blocked"
+    } else if plan.steps.iter().any(|s| s.status == "in_progress") {
+        "in_progress"
+    } else if !plan.steps.is_empty()
+        && plan
+            .steps
+            .iter()
+            .all(|s| s.status == "done" || s.status == "skipped")
+    {
+        "done"
+    } else {
+        "pending"
+    }
+}
+
+fn working_plan_card(
+    bootstrap: &ShellBootstrap,
+    plan: &WorkingPlanView,
+    show_agent_name: bool,
+) -> impl IntoView + use<> {
+    let total = plan.steps.len();
+    let done = plan
+        .steps
+        .iter()
+        .filter(|s| s.status == "done" || s.status == "skipped")
+        .count();
+    let progress_pct = (done * 100).checked_div(total).unwrap_or(0);
+    let state = plan_summary_state(plan);
+    let active_step_title = plan
+        .steps
+        .iter()
+        .find(|s| s.status == "in_progress")
+        .map(|s| s.title.as_str());
+    let headline = active_step_title
+        .or_else(|| (!plan.objective.trim().is_empty()).then_some(plan.objective.as_str()))
+        .unwrap_or("Working plan")
+        .to_string();
+    let objective = plan.objective.trim().to_string();
+    let show_objective_in_body = !objective.is_empty() && objective != headline;
+    let count_label = (total > 0).then(|| format!("{done}/{total}"));
+    let agent_badge = show_agent_name.then(|| bootstrap.display_name(&plan.agent_id));
+    let base_style = speaker_style(bootstrap, &plan.agent_id);
+    let style = if base_style.is_empty() {
+        format!("--plan-progress:{progress_pct}%;")
+    } else if base_style.ends_with(';') {
+        format!("{base_style}--plan-progress:{progress_pct}%;")
+    } else {
+        format!("{base_style};--plan-progress:{progress_pct}%;")
+    };
+    let constraints = plan
+        .constraints
+        .iter()
+        .filter(|c| !c.trim().is_empty())
+        .cloned()
+        .collect::<Vec<_>>();
+    let has_constraints = !constraints.is_empty();
+    let notes = plan.notes.trim().to_string();
+    let has_notes = !notes.is_empty();
+    let steps = plan
+        .steps
+        .iter()
+        .map(|step| {
+            let status = step.status.clone();
+            let status_label = plan_step_status_label(&status);
+            let id = step.id.clone();
+            let title = step.title.clone();
+            let note = step
+                .note
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            view! {
+                <li
+                    class="working-plan__step"
+                    data-plan-step-id=id
+                    data-step-status=status
+                >
+                    <span class="working-plan__mark" aria-hidden="true"></span>
+                    <span class="sr-only">{status_label}</span>
+                    <span class="working-plan__step-body">
+                        <span class="working-plan__step-title">{title}</span>
+                        {note.map(|n| view! { <span class="working-plan__step-note">{n}</span> })}
+                    </span>
+                </li>
+            }
+        })
+        .collect_view();
+    let has_steps = !plan.steps.is_empty();
+    let agent_id = plan.agent_id.clone();
+    let updated_at = plan.updated_at.clone();
+
+    view! {
+        <details
+            class="working-plan"
+            data-working-plan-card
+            data-plan-agent=agent_id
+            data-plan-state=state
+            data-plan-updated=updated_at
+            style=style
+        >
+            <summary class="working-plan__summary">
+                <span class="working-plan__beacon" aria-hidden="true"></span>
+                {agent_badge.map(|name| view! {
+                    <span class="working-plan__agent">{name}</span>
+                })}
+                <span class="working-plan__headline">{headline}</span>
+                {count_label.map(|label| view! {
+                    <span class="working-plan__meta">
+                        <span class="working-plan__bar" aria-hidden="true">
+                            <span class="working-plan__bar-fill"></span>
+                        </span>
+                        <span class="working-plan__count" data-plan-count>{label}</span>
+                    </span>
+                })}
+                <svg
+                    class="working-plan__chevron"
+                    viewBox="0 0 12 12"
+                    width="12"
+                    height="12"
+                    fill="none"
+                    aria-hidden="true"
+                >
+                    <path
+                        d="M3 4.5L6 7.5L9 4.5"
+                        stroke="currentColor"
+                        stroke-width="1.35"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                    />
+                </svg>
+            </summary>
+            <div class="working-plan__body">
+                {show_objective_in_body.then(|| view! {
+                    <p class="working-plan__objective" data-plan-objective>{objective}</p>
+                })}
+                {has_constraints.then(|| {
+                    let chips = constraints
+                        .into_iter()
+                        .map(|c| view! { <li class="working-plan__constraint">{c}</li> })
+                        .collect_view();
+                    view! {
+                        <ul class="working-plan__constraints" role="list">{chips}</ul>
+                    }
+                })}
+                {has_steps.then(|| view! {
+                    <ol class="working-plan__steps" role="list">{steps}</ol>
+                })}
+                {has_notes.then(|| view! {
+                    <p class="working-plan__notes" data-plan-notes>{notes}</p>
+                })}
+            </div>
+        </details>
+    }
+}
+
+/// `div[data-working-plan-dock]`: discreet collapsible working-plan checklist docked on the top
+/// edge of the composer. Hidden (zero height) when no agent has an active plan in this thread.
+pub fn working_plan_dock(bootstrap: &ShellBootstrap) -> impl IntoView + use<> {
+    let empty = bootstrap.active_working_plans.is_empty();
+    let show_agent_name =
+        matches!(bootstrap.view, CosmosView::Circle(_)) || bootstrap.active_working_plans.len() > 1;
+    let cards = bootstrap
+        .active_working_plans
+        .iter()
+        .map(|plan| working_plan_card(bootstrap, plan, show_agent_name))
+        .collect_view();
+    view! {
+        <div
+            class="working-plan-dock"
+            data-working-plan-dock
+            role="region"
+            aria-label="Working plan"
+            hidden=empty
+        >
+            {cards}
+        </div>
+    }
+}
+
 /// `form.souffle`: the composer, a real form posting to [`UI_TURNS_PATH`].
 pub fn souffle(bootstrap: &ShellBootstrap) -> Option<impl IntoView + use<>> {
     let (agent_id, thread_id, kind, label, souffle_style) = match &bootstrap.view {
@@ -557,6 +750,7 @@ pub fn souffle(bootstrap: &ShellBootstrap) -> Option<impl IntoView + use<>> {
             >
                 <span class="meridian__glyph-slot" inner_html=DESCENT_GLYPH></span>
             </button>
+            {working_plan_dock(bootstrap)}
             <p
                 class="souffle__attachment-notice"
                 role="alert"

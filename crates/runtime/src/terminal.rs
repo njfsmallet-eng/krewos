@@ -65,7 +65,10 @@ pub const TERMINAL_TOOL_SYSTEM_HINT: &str = concat!(
     "Prefer `shell_exec` for fast, self-contained one-shot commands. ",
     "Use `terminal` when you need to inspect what the user is running in their terminal (`list` / `read`), ",
     "start or interact with a long-running background process (`open` / `send` / `read`), ",
-    "or send an interrupt signal (`SIGINT`, `SIGTERM`, `SIGKILL`, `EOF`) to an interactive PTY tab (`signal`)."
+    "or send an interrupt signal (`SIGINT`, `SIGTERM`, `SIGKILL`, `EOF`) to an interactive PTY tab (`signal`). ",
+    "When running a local web dev server to inspect in the embedded browser, bind to `127.0.0.1` or `localhost` ",
+    "on a free unprivileged port (`1024-65535`, e.g. `4000`, `5173`, `8000`) and avoid reserved internal ports ",
+    "(`3000`, `5900`, `8080`, `8443`, `8931`, `9222`)."
 );
 
 /// OpenAI-compatible `tools[]` schema for [`TERMINAL_TOOL_NAME`].

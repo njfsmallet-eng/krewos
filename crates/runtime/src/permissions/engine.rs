@@ -284,11 +284,11 @@ fn evaluate_browser_tool_call(input: &PolicyEvalInput<'_>) -> PolicyEvaluation {
         return locked_deny(
             PermissionVector::Browser,
             "hard_deny.browser_ssrf_internal",
-            "Navigation to local file, loopback/internal services, or cloud metadata endpoints is blocked.",
+            "Navigation to local files, reserved internal services, or cloud metadata endpoints is blocked. For local dev previews, use `http(s)://localhost:<port>`, `http(s)://127.0.0.1:<port>`, or `http(s)://[::1]:<port>` with a port in `1024-65535` excluding reserved ports (`3000`, `5900`, `8080`, `8443`, `8931`, `9222`).",
         );
     }
     // Inspect script arguments (`browser_run_code`, `browser_evaluate`) for embedded `file://`,
-    // loopback, or cloud metadata URLs before execution (paired with runtime CDP route blocking).
+    // reserved internal loopback, or cloud metadata URLs before execution (paired with runtime CDP route blocking).
     for script_key in ["code", "function", "expression", "script"] {
         if let Some(script_src) = input.arguments.get(script_key).and_then(Value::as_str)
             && script_contains_forbidden_browser_target(script_src)
@@ -296,7 +296,7 @@ fn evaluate_browser_tool_call(input: &PolicyEvalInput<'_>) -> PolicyEvaluation {
             return locked_deny(
                 PermissionVector::Browser,
                 "hard_deny.browser_ssrf_internal",
-                "Script access to local file, loopback/internal services, or cloud metadata endpoints is blocked.",
+                "Script access to local files, reserved internal services, or cloud metadata endpoints is blocked. For local dev previews, use `localhost`, `127.0.0.1`, or `[::1]` on a port in `1024-65535` excluding reserved ports (`3000`, `5900`, `8080`, `8443`, `8931`, `9222`).",
             );
         }
     }
@@ -1842,8 +1842,87 @@ fn percent_decode_ascii_host(raw: &str) -> String {
         .collect()
 }
 
+/// Reserved internal container loopback ports that browser tools must never reach:
+/// - `3000`: KrewOS HTTP API / Leptos SSR UI (`LEPTOS_SITE_ADDR`)
+/// - `5900`: legacy VNC port (defense in depth)
+/// - `8080` / `8443`: in-container Nginx HTTP/HTTPS reverse proxy
+/// - `8931`: `@playwright/mcp` Streamable HTTP endpoint
+/// - `9222`: Chrome DevTools Protocol legacy port
+pub const RESERVED_INTERNAL_LOOPBACK_PORTS: &[u16] = &[3000, 5900, 8080, 8443, 8931, 9222];
+
+fn dynamic_runtime_site_port() -> Option<u16> {
+    let raw = std::env::var("LEPTOS_SITE_ADDR").ok()?;
+    let trimmed = raw.trim();
+    let (_, port_str) = trimmed.rsplit_once(':')?;
+    port_str.parse::<u16>().ok()
+}
+
+/// Returns `true` if `port` is an unprivileged local development port (`1024..=65535`) not
+/// reserved by internal KrewOS container services.
+#[must_use]
+pub fn is_allowed_local_dev_port(port: u16) -> bool {
+    if port < 1024 || RESERVED_INTERNAL_LOOPBACK_PORTS.contains(&port) {
+        return false;
+    }
+    if let Some(site_port) = dynamic_runtime_site_port()
+        && port == site_port
+    {
+        return false;
+    }
+    true
+}
+
+/// Strictly match clean local dev-server URLs (`http(s)/ws(s)://(localhost|127.0.0.1|[::1]):<port>`)
+/// on unprivileged, non-reserved ports so coding agents can visually inspect webapps they run
+/// while keeping KrewOS internal services, obfuscated WHATWG forms, subdomains (`*.localhost`),
+/// userinfo tricks, IPv6 zone IDs, privileged ports, and cloud metadata endpoints sealed.
+#[must_use]
+pub fn is_allowed_local_dev_browser_url(raw_url: &str) -> bool {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c <= '\x1f' || c == '\x7f') {
+        return false;
+    }
+    let Some(colon_idx) = trimmed.find("://") else {
+        return false;
+    };
+    let scheme = &trimmed[..colon_idx];
+    if !(scheme.eq_ignore_ascii_case("http")
+        || scheme.eq_ignore_ascii_case("https")
+        || scheme.eq_ignore_ascii_case("ws")
+        || scheme.eq_ignore_ascii_case("wss"))
+    {
+        return false;
+    }
+    let after_scheme = &trimmed[colon_idx + 3..];
+    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty()
+        || authority.contains('\\')
+        || authority.contains('@')
+        || authority.contains('%')
+    {
+        return false;
+    }
+    let port_str = if let Some(rest) = authority.strip_prefix("[::1]:") {
+        rest
+    } else if let Some((host, port)) = authority.split_once(':') {
+        if !(host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1") {
+            return false;
+        }
+        port
+    } else {
+        return false;
+    };
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    port_str.parse::<u16>().is_ok_and(is_allowed_local_dev_port)
+}
+
 #[must_use]
 pub fn is_forbidden_browser_url(raw_url: &str) -> bool {
+    if is_allowed_local_dev_browser_url(raw_url) {
+        return false;
+    }
     let cleaned = sanitize_whatwg_url_input(raw_url);
     let lower = cleaned.to_ascii_lowercase();
     if lower.is_empty() {
@@ -2283,6 +2362,81 @@ mod tests {
             &[],
         ));
         assert_eq!(ev_lan.effect, PermissionEffect::Allow);
+
+        // Local dev servers on clean canonical loopback + unprivileged non-reserved ports are allowed
+        for dev_url in [
+            "http://localhost:8000/",
+            "http://127.0.0.1:8000",
+            "http://127.0.0.1:5173/dashboard?tab=1",
+            "https://localhost:4321/",
+            "http://[::1]:4000/app",
+            "ws://localhost:5173/hmr",
+        ] {
+            let ev = evaluate_tool_call(&base_input(
+                "browser_navigate",
+                &json!({ "url": dev_url }),
+                &[],
+            ));
+            assert_eq!(
+                ev.effect,
+                PermissionEffect::Allow,
+                "local dev URL `{dev_url}` must be allowed"
+            );
+        }
+
+        // Reserved internal KrewOS/Nginx/MCP/CDP ports, privileged ports, obfuscated loopback,
+        // `*.localhost` subdomains, alternate loopback IPs, and metadata MUST stay denied.
+        for still_blocked in [
+            "http://127.0.0.1/",
+            "http://localhost/",
+            "http://localhost:80/",
+            "https://127.0.0.1:443/",
+            "http://localhost:3000/",
+            "http://127.0.0.1:3000/api/vault",
+            "http://[::1]:3000/",
+            "http://127.0.0.1:5900/",
+            "http://localhost:8080/ca.crt",
+            "https://localhost:8443/",
+            "http://127.0.0.1:8931/mcp",
+            "http://127.0.0.1:9222/json",
+            "http://krewos.localhost:8000/",
+            "http://sub.localhost:8000/",
+            "http://127.0.0.2:8000/",
+            "http://0.0.0.0:8000/",
+            "http://127.1:8000/",
+            "http:127.0.0.1:8000/",
+            r"http:\\127.0.0.1:8000/",
+            "http://%31%32%37.0.0.1:8000/",
+            "http://127.0.0.1\\@example.com:8000/",
+            "http://user@127.0.0.1:8000/",
+            "http://[::1%25lo0]:8000/",
+            "http://[::ffff:127.0.0.1]:8000/",
+            "http://169.254.169.254:8000/latest/meta-data/",
+            "http://metadata.google.internal:8000/",
+        ] {
+            let ev = evaluate_tool_call(&base_input(
+                "browser_navigate",
+                &json!({ "url": still_blocked }),
+                &[],
+            ));
+            assert_eq!(
+                ev.effect,
+                PermissionEffect::Deny,
+                "`{still_blocked}` must remain denied"
+            );
+            assert!(ev.locked_system_rule, "{still_blocked}");
+            assert!(
+                ev.reason.contains("1024-65535") && ev.reason.contains("3000"),
+                "deny reason must tell agent allowed dev port range and reserved ports: {}",
+                ev.reason
+            );
+        }
+        assert!(
+            crate::terminal::TERMINAL_TOOL_SYSTEM_HINT.contains("1024-65535")
+                && crate::terminal::TERMINAL_TOOL_SYSTEM_HINT.contains("3000")
+                && crate::terminal::TERMINAL_TOOL_SYSTEM_HINT.contains("8931"),
+            "terminal hint must document local dev ports and reserved internal ports"
+        );
     }
 
     #[test]

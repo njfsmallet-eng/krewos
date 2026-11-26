@@ -1360,6 +1360,11 @@ mod unix_supervisor {
         ),
         String,
     > {
+        let runtime_port = std::env::var("LEPTOS_SITE_ADDR")
+            .ok()
+            .and_then(|raw| raw.trim().rsplit_once(':').map(|(_, p)| p.to_string()))
+            .filter(|p| p.parse::<u16>().is_ok())
+            .unwrap_or_else(|| "3000".to_string());
         let base_env = [
             ("PATH", "/usr/local/bin:/usr/bin:/bin"),
             ("HOME", DEFAULT_BROWSER_HOME_DIR),
@@ -1369,6 +1374,7 @@ mod unix_supervisor {
             ("GTK_THEME", "Adwaita:dark"),
             ("PLAYWRIGHT_MCP_ALLOWED_HOSTS", "*"),
             ("PLAYWRIGHT_MCP_OUTPUT_DIR", "/tmp/playwright-mcp-output"),
+            ("KREWOS_RUNTIME_PORT", runtime_port.as_str()),
             (
                 KREWOS_BROWSER_STREAM_SOCKET_ENV,
                 DEFAULT_BROWSER_STREAM_SOCKET,

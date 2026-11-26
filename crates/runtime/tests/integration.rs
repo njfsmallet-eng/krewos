@@ -147,6 +147,8 @@ mod group_turn_orchestrator;
 mod group_turn_outcome_http_contract;
 #[path = "integration/group_unknown_mention_trace.rs"]
 mod group_unknown_mention_trace;
+#[path = "integration/infinite_thread_harness.rs"]
+mod infinite_thread_harness;
 #[path = "integration/llm_env_config.rs"]
 mod llm_env_config;
 #[path = "integration/llm_live_byok_turn.rs"]

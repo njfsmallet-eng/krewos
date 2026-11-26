@@ -890,6 +890,38 @@
     if (typeof syncComposerSendingLock === "function") syncComposerSendingLock(form);
   }
 
+  function workingPlanDock() {
+    return $("[data-working-plan-dock]");
+  }
+
+  async function freshWorkingPlanDock() {
+    const path = cosmosData("data-ui-plan-path");
+    if (!path) return null;
+    const fragment = await getHtml(path + viewSearch());
+    return fragment.querySelector("[data-working-plan-dock]");
+  }
+
+  /** Patch the discreet composer working-plan checklist in place while keeping open cards open. */
+  const refreshWorkingPlan = coalesced(async () => {
+    const dock = workingPlanDock();
+    if (!dock) return;
+    const navigation = navigationNow();
+    const fresh = await freshWorkingPlanDock();
+    if (!fresh || navigation !== navigationNow() || !dock.isConnected) return;
+    for (const open of $$("[data-working-plan-card][open]", dock)) {
+      const agentId = open.getAttribute("data-plan-agent") || "";
+      $(`[data-working-plan-card][data-plan-agent="${cssEscape(agentId)}"]`, fresh)?.setAttribute(
+        "open",
+        "",
+      );
+    }
+    if (!dock.isEqualNode(fresh)) {
+      copyAttributes(fresh, dock);
+      dock.replaceChildren(...Array.from(fresh.childNodes));
+      settleScroll();
+    }
+  });
+
   /**
    * Bring the stream to the server's; keep the user's own previews until they are stored.
    * An answer that arrives after the user moved to another view is dropped.
@@ -1755,11 +1787,19 @@
           ? composerActiveLaunchTicket(form)
           : 0;
       clearComposerLaunchAfterRefresh(refreshStream(), form, launchTicket);
+      refreshWorkingPlan();
     }
   });
-  // A whisper sent in this circle or a workspace edit recorded in this conversation takes its place in the stream immediately.
+  // A whisper sent in this circle, a workspace edit, or a working-plan update takes its place immediately.
   onEvent("tool.end", (event) => {
     if (!event.ok || !event.result) return;
+    if (
+      event.result.working_plan_updated &&
+      belongsHere(event.agent_id || event.conversation_id, event.thread_id)
+    ) {
+      refreshWorkingPlan();
+      return;
+    }
     if (
       Array.isArray(event.result.journal_entries) &&
       event.result.journal_entries.length > 0 &&

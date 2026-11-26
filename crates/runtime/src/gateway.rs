@@ -152,6 +152,17 @@ pub type VaultRequestToolHandler = std::sync::Arc<
         + Sync,
 >;
 
+/// Async callback that executes built-in `update_plan` or `search_thread_history` for
+/// `(acting_agent_id, arguments)` scoped to the active thread and returns `(ok, result_json)`.
+pub type ThreadScopedToolHandler = std::sync::Arc<
+    dyn Fn(
+            String,
+            Value,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = (bool, Value)> + Send>>
+        + Send
+        + Sync,
+>;
+
 /// Snapshot of active permission rules and turn provenance for one turn wake.
 #[derive(Clone)]
 pub struct TurnPermissionContext {
@@ -194,6 +205,8 @@ pub struct Gateway {
     context_rebuilder: Option<ContextRebuilder>,
     /// Trailing non-`system` rows in `base_messages` pinned to the active turn.
     pinned_non_system_tail: usize,
+    /// Configurable intra-turn tool-loop character budget (defaults to `TOOL_LOOP_MESSAGES_MAX_CHARS`).
+    tool_loop_max_chars: Option<usize>,
     /// Optional check returning `true` when a newer user message has preempted this group wake.
     preempt_check: Option<PreemptCheck>,
     /// Optional async preemption watcher for immediately cancelling in-flight LLM streams and tools.
@@ -202,6 +215,10 @@ pub struct Gateway {
     routine_tool_handler: Option<RoutineToolHandler>,
     /// Optional handler for built-in `request_secret` tool.
     vault_request_handler: Option<VaultRequestToolHandler>,
+    /// Optional handler for built-in `update_plan` working-plan tool.
+    working_plan_handler: Option<ThreadScopedToolHandler>,
+    /// Optional handler for built-in `search_thread_history` archived-recall tool.
+    thread_history_handler: Option<ThreadScopedToolHandler>,
     /// Resolved Vault secrets for the acting agent (injected into `shell_exec` env + `target_path` files).
     vault_secrets: Vec<crate::vault::ResolvedVaultSecret>,
     /// Multi-encoding output redactor built from `vault_secrets`.
@@ -323,6 +340,17 @@ impl Gateway {
         self.pinned_non_system_tail.max(1)
     }
 
+    /// Override intra-turn tool-loop character budget (defaults to `TOOL_LOOP_MESSAGES_MAX_CHARS`).
+    pub fn with_tool_loop_max_chars(mut self, max_chars: usize) -> Self {
+        self.tool_loop_max_chars = Some(max_chars.max(1));
+        self
+    }
+
+    pub(crate) fn tool_loop_max_chars(&self) -> usize {
+        self.tool_loop_max_chars
+            .unwrap_or(crate::compile_turn_messages::TOOL_LOOP_MESSAGES_MAX_CHARS)
+    }
+
     /// Check whether a newer user message has preempted the current group turn.
     pub fn with_preempt_check(mut self, check: PreemptCheck) -> Self {
         self.preempt_check = Some(check);
@@ -377,6 +405,26 @@ impl Gateway {
     pub fn with_vault_request_handler(mut self, handler: VaultRequestToolHandler) -> Self {
         self.vault_request_handler = Some(handler);
         self
+    }
+
+    /// Attach a handler for built-in `update_plan` working-plan tool.
+    pub fn with_working_plan_handler(mut self, handler: ThreadScopedToolHandler) -> Self {
+        self.working_plan_handler = Some(handler);
+        self
+    }
+
+    pub(crate) fn has_working_plan_handler(&self) -> bool {
+        self.working_plan_handler.is_some()
+    }
+
+    /// Attach a handler for built-in `search_thread_history` archived-recall tool.
+    pub fn with_thread_history_handler(mut self, handler: ThreadScopedToolHandler) -> Self {
+        self.thread_history_handler = Some(handler);
+        self
+    }
+
+    pub(crate) fn has_thread_history_handler(&self) -> bool {
+        self.thread_history_handler.is_some()
     }
 
     pub(crate) fn has_vault_request_handler(&self) -> bool {
@@ -1367,6 +1415,50 @@ impl Gateway {
                 self.vault_request_paused = true;
                 self.vault_request_reply_fallback = fallback_reply;
             }
+            self.record_tool_end(
+                RuntimeEvent::ToolEnd(ToolEnd {
+                    call_id: request.call_id.clone(),
+                    ok,
+                    result,
+                    ..Default::default()
+                }),
+                live,
+            );
+            self.trace.executed = true;
+            return GatewayOutcome::Executed {
+                call_id: request.call_id,
+            };
+        }
+
+        if request.tool_name == crate::working_plan::UPDATE_PLAN_TOOL_NAME
+            && let Some(handler) = self.working_plan_handler.clone()
+        {
+            self.trace.audit_before_execute = true;
+            self.begin_tool_execution(&request, live);
+            let (ok, result) =
+                handler(acting_agent_id.to_string(), request.arguments.clone()).await;
+            self.record_tool_end(
+                RuntimeEvent::ToolEnd(ToolEnd {
+                    call_id: request.call_id.clone(),
+                    ok,
+                    result,
+                    ..Default::default()
+                }),
+                live,
+            );
+            self.trace.executed = true;
+            return GatewayOutcome::Executed {
+                call_id: request.call_id,
+            };
+        }
+
+        if request.tool_name == crate::thread_history_tool::SEARCH_THREAD_HISTORY_TOOL_NAME
+            && let Some(handler) = self.thread_history_handler.clone()
+        {
+            self.trace.audit_before_execute = true;
+            self.begin_tool_execution(&request, live);
+            let (ok, result) =
+                handler(acting_agent_id.to_string(), request.arguments.clone()).await;
             self.record_tool_end(
                 RuntimeEvent::ToolEnd(ToolEnd {
                     call_id: request.call_id.clone(),

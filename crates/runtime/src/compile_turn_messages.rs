@@ -100,7 +100,9 @@ pub struct CompileTurnInput<'a> {
     pub skill_instructions: Option<&'a str>,
     pub workspace_agents_md: Option<&'a str>,
     pub agent_memory: Option<&'a str>,
-    /// Compact verified tool execution ledger for this `(thread, agent)` (leading system section).
+    /// Compact structured active working plan for this `(thread, agent)` (KV-cache-safe dynamic tail).
+    pub active_plan: Option<&'a str>,
+    /// Compact verified tool execution ledger for this `(thread, agent)` (KV-cache-safe dynamic tail).
     pub tool_execution_ledger: Option<&'a str>,
     /// Store order (`created_at ASC, id ASC`).
     pub thread_history: &'a [Message],
@@ -128,6 +130,7 @@ impl<'a> CompileTurnInput<'a> {
             skill_instructions: None,
             workspace_agents_md: None,
             agent_memory: None,
+            active_plan: None,
             tool_execution_ledger: None,
             thread_history,
             current_turn,
@@ -157,10 +160,10 @@ pub const THREAD_HISTORY_MAX_MESSAGES: usize = 32;
 pub const GROUP_TRANSCRIPT_TRIM_FLOOR: usize = THREAD_COMPACTION_TAIL_MESSAGES / 2;
 
 /// Soft cap on total UTF-8 bytes/chars across all compiled message bodies (inter-turn history).
-pub const COMPILED_MESSAGES_MAX_CHARS: usize = 48_000;
+pub const COMPILED_MESSAGES_MAX_CHARS: usize = 160_000;
 
 /// Soft cap on total UTF-8 bytes/chars across compiled base + tool-loop rounds (`step > 0`).
-pub const TOOL_LOOP_MESSAGES_MAX_CHARS: usize = 128_000;
+pub const TOOL_LOOP_MESSAGES_MAX_CHARS: usize = 320_000;
 
 /// Leading bytes kept when compacting an older tool output during a multi-step tool loop.
 pub const TOOL_OUTPUT_HEAD_PREVIEW_CHARS: usize = 400;
@@ -174,12 +177,11 @@ pub const THREAD_SUMMARY_SYSTEM_PREFIX: &str = "Thread summary:\n";
 /// Placeholder substituted inside compacted older tool results when a multi-step tool loop exceeds budget.
 pub const TOOL_OUTPUT_TRIMMED_PLACEHOLDER: &str = "[tool output trimmed for context budget]";
 
-/// Shrink an oversized older tool output to a UTF-8-safe head + tail preview so reasoning models
-/// retain discovered identifiers and exit summaries even when raw tool dumps are compacted.
+/// Shrink an oversized older tool output to a UTF-8-safe head + tail preview with explicit omitted
+/// volume metadata so reasoning models retain discovered identifiers and exit summaries even when
+/// raw tool dumps are compacted.
 pub fn compact_tool_output_for_budget(content: &str) -> String {
-    let marker = format!("\n...{TOOL_OUTPUT_TRIMMED_PLACEHOLDER}...\n");
-    let min_shrink_len =
-        TOOL_OUTPUT_HEAD_PREVIEW_CHARS + marker.len() + TOOL_OUTPUT_TAIL_PREVIEW_CHARS;
+    let min_shrink_len = TOOL_OUTPUT_HEAD_PREVIEW_CHARS + 120 + TOOL_OUTPUT_TAIL_PREVIEW_CHARS;
     if content.len() <= min_shrink_len {
         return content.to_string();
     }
@@ -189,7 +191,16 @@ pub fn compact_tool_output_for_budget(content: &str) -> String {
     if head_end >= tail_start {
         return content.to_string();
     }
-    format!("{}{marker}{}", &content[..head_end], &content[tail_start..])
+    let head = &content[..head_end];
+    let tail = &content[tail_start..];
+    let total_chars = content.chars().count();
+    let kept_chars = head.chars().count() + tail.chars().count();
+    let omitted_chars = total_chars.saturating_sub(kept_chars);
+    let omitted_bytes = content.len().saturating_sub(head.len() + tail.len());
+    let marker = format!(
+        "\n...{TOOL_OUTPUT_TRIMMED_PLACEHOLDER}: omitted {omitted_chars} of {total_chars} chars ({omitted_bytes} bytes)...\n"
+    );
+    format!("{head}{marker}{tail}")
 }
 
 /// Total UTF-8 bytes across `rounds` once older rounds (`0..rounds.len() - 1`) are compacted with
@@ -358,6 +369,7 @@ pub fn compile_turn_messages_with_compaction(
         skill_instructions,
         workspace_agents_md: None,
         agent_memory,
+        active_plan: None,
         tool_execution_ledger: None,
         thread_history,
         current_turn: CurrentTurnInput::AppendNew(current_user_text),
@@ -412,6 +424,7 @@ pub fn compile_turn_with_report(input: &CompileTurnInput<'_>) -> CompiledTurn {
             skill_instructions: input.skill_instructions,
             workspace_agents_md: input.workspace_agents_md,
             agent_memory: input.agent_memory,
+            active_plan: input.active_plan,
             tool_execution_ledger: input.tool_execution_ledger,
             compaction: input.compaction,
             peer_compaction: input.peer_inbox.map(|p| &p.compaction),
@@ -831,6 +844,7 @@ struct TrimBudget<'a> {
     skill_instructions: Option<&'a str>,
     workspace_agents_md: Option<&'a str>,
     agent_memory: Option<&'a str>,
+    active_plan: Option<&'a str>,
     tool_execution_ledger: Option<&'a str>,
     compaction: Option<&'a ThreadCompactionState>,
     peer_compaction: Option<&'a PeerInboxCompactionState>,
@@ -851,6 +865,11 @@ impl TrimBudget<'_> {
                 .agent_memory
                 .filter(|m| !m.trim().is_empty())
                 .map(|m| agent_memory_system_content(m).len())
+                .unwrap_or(0)
+            + self
+                .active_plan
+                .filter(|s| !s.trim().is_empty())
+                .map(str::len)
                 .unwrap_or(0)
             + self
                 .tool_execution_ledger
@@ -953,11 +972,17 @@ fn assemble_system_and_transcript(
     {
         leading_system.push(peer_inbox_summary_system_content(&state.summary));
     }
-    if let Some(ledger) = input.tool_execution_ledger.filter(|s| !s.trim().is_empty()) {
-        leading_system.push(ledger.to_string());
-    }
 
+    // Place volatile per-turn / per-resume runtime state (active plan + verified tool ledger)
+    // in `tail_system` after the transcript so `leading_system` + conversation history stay
+    // byte-for-byte stable for KV cache hits across turns and approval resumes.
     let mut tail_system: Vec<String> = Vec::new();
+    if let Some(plan) = input.active_plan.filter(|s| !s.trim().is_empty()) {
+        tail_system.push(plan.to_string());
+    }
+    if let Some(ledger) = input.tool_execution_ledger.filter(|s| !s.trim().is_empty()) {
+        tail_system.push(ledger.to_string());
+    }
     tail_system.extend(peer_tail_lines.iter().map(|line| line.text.clone()));
     if let Some(hints) = hints {
         tail_system.extend(hints.addressing.clone());
@@ -1065,7 +1090,7 @@ mod tests {
 
     #[test]
     fn char_soft_trim_drops_oldest_first() {
-        let big = "x".repeat(47_990);
+        let big = "x".repeat(COMPILED_MESSAGES_MAX_CHARS.saturating_sub(10));
         let history = vec![
             msg(
                 "old",
@@ -1092,7 +1117,7 @@ mod tests {
     fn char_soft_trim_counts_agent_memory_system_in_budget() {
         use crate::agent_memory::agent_memory_system_content;
 
-        let memory_body = "m".repeat(47_000);
+        let memory_body = "m".repeat(COMPILED_MESSAGES_MAX_CHARS.saturating_sub(1_000));
         let padded = "x".repeat(1_000);
         let history = vec![
             msg("old", MessageRole::User, "drop-me", "2026-01-01T00:00:00Z"),
@@ -1124,7 +1149,7 @@ mod tests {
         );
         assert!(
             !compiled.iter().any(|m| m.content == padded),
-            "agent memory system bytes in 48k budget should force dropping oldest padded row"
+            "agent memory system bytes in budget should force dropping oldest padded row"
         );
     }
 
@@ -1141,7 +1166,7 @@ mod tests {
 
     #[test]
     fn char_soft_trim_counts_summary_system_in_budget() {
-        let summary_body = "s".repeat(47_000);
+        let summary_body = "s".repeat(COMPILED_MESSAGES_MAX_CHARS.saturating_sub(1_000));
         let compaction = ThreadCompactionState {
             summary: summary_body,
             summary_through_id: Some("m0".into()),
@@ -1885,12 +1910,13 @@ mod peer_trim_order_tests {
             ),
             ..CompileTurnInput::new(&history, CurrentTurnInput::AppendNew("Diagnostic?"))
         });
-        assert_eq!(compiled[0].role, "system");
-        assert!(compiled[0].content.contains("NOTES.md"));
-        let roles: Vec<&str> = compiled[1..].iter().map(|m| m.role.as_str()).collect();
-        assert_eq!(roles, vec!["user", "assistant", "user"]);
-        assert_eq!(compiled[1].content, "ANCHOR-SPEC-7391");
-        assert_eq!(compiled[2].content, "Done.");
-        assert_eq!(compiled[3].content, "Diagnostic?");
+        // Dynamic tool execution ledger is placed in `tail_system` (after the transcript) so the
+        // leading static prefix and conversation history remain 100% KV-cacheable.
+        let roles: Vec<&str> = compiled.iter().map(|m| m.role.as_str()).collect();
+        assert_eq!(roles, vec!["user", "assistant", "user", "system"]);
+        assert_eq!(compiled[0].content, "ANCHOR-SPEC-7391");
+        assert_eq!(compiled[1].content, "Done.");
+        assert_eq!(compiled[2].content, "Diagnostic?");
+        assert!(compiled[3].content.contains("NOTES.md"));
     }
 }

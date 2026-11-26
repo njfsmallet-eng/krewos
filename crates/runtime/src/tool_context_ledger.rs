@@ -17,8 +17,9 @@ use crate::workspace_tools::{
     SEARCH_FILES_TOOL_NAME, WRITE_FILE_TOOL_NAME,
 };
 
-/// Leading system message prefix for the verified tool execution ledger.
-pub const VERIFIED_TOOL_LEDGER_SYSTEM_PREFIX: &str = "Verified tool execution log for this conversation (runtime-recorded from SQLite audit & workspace journal — authoritative proof of tools already executed in prior turns and earlier steps of the current task; do NOT repeat already-completed file writes or commands unless explicitly asked):\n";
+/// Runtime system block prefix for the verified tool execution ledger (placed in the KV-cache-safe
+/// dynamic tail after the transcript; clearly marked as system metadata, not a user message).
+pub const VERIFIED_TOOL_LEDGER_SYSTEM_PREFIX: &str = "[KrewOS runtime state — system metadata, NOT a user message]\nVerified tool execution log for this conversation (runtime-recorded from SQLite audit & workspace journal — authoritative proof of tools already executed in prior turns and earlier steps of the current task; do NOT repeat already-completed file writes or commands unless explicitly asked):\n";
 
 /// Maximum finalized tool executions rendered into the verified tool ledger per turn.
 pub const MAX_TOOL_LEDGER_ENTRIES: usize = 24;
@@ -327,6 +328,42 @@ pub fn summarize_tool_execution_for_audit(
             }
         }
         crate::shell_exec::SHELL_EXEC_TOOL_NAME => summarize_shell_exec_result(&scrubbed_result),
+        crate::thread_history_tool::SEARCH_THREAD_HISTORY_TOOL_NAME => {
+            if !ok {
+                let err = scrubbed_result
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("failed");
+                format!("error={err}")
+            } else if let Some(target) = scrubbed_result
+                .get("target_message_id")
+                .and_then(Value::as_str)
+            {
+                let count = scrubbed_result
+                    .get("messages")
+                    .and_then(Value::as_array)
+                    .map(Vec::len)
+                    .unwrap_or(0);
+                format!("read {count} message(s) around {target:?}")
+            } else {
+                let query = scrubbed_args
+                    .get("query")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let m_hits = scrubbed_result
+                    .get("message_hits_count")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let t_hits = scrubbed_result
+                    .get("tool_hits_count")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                format!(
+                    "query={:?} hits={m_hits} msg, {t_hits} tool",
+                    single_line_preview(query, 60)
+                )
+            }
+        }
         _ => {
             if !ok {
                 if let Some(err) = scrubbed_result.get("error").and_then(Value::as_str) {
@@ -494,7 +531,30 @@ fn is_ledger_excluded_tool(tool_name: &str) -> bool {
         crate::agent_silence::STAY_SILENT_TOOL_NAME
             | crate::agent_peer_pm::SEND_TO_AGENT_TOOL_NAME
             | crate::agent_dm::SEND_DM_TO_USER_TOOL_NAME
+            | crate::working_plan::UPDATE_PLAN_TOOL_NAME
     )
+}
+
+/// Filter `workspace_edit_journal` rows to those created strictly after a `StoreTimestamp` watermark
+/// (or within `[after_ts, through_ts]` when building a compaction excerpt).
+pub fn filter_journal_rows_by_timestamp_window(
+    rows: &[WorkspaceEditJournalRow],
+    after_ts: Option<&str>,
+    through_ts: Option<&str>,
+) -> Vec<WorkspaceEditJournalRow> {
+    let after_ms = after_ts
+        .and_then(crate::clock::StoreTimestamp::parse)
+        .map(|ts| crate::clock::unix_millis(ts.to_system_time()));
+    let through_ms = through_ts
+        .and_then(crate::clock::StoreTimestamp::parse)
+        .map(|ts| crate::clock::unix_millis(ts.to_system_time()));
+    rows.iter()
+        .filter(|row| {
+            after_ms.is_none_or(|min_ms| row.created_at_ms > min_ms)
+                && through_ms.is_none_or(|max_ms| row.created_at_ms <= max_ms)
+        })
+        .cloned()
+        .collect()
 }
 
 fn is_mutation_tool(tool_name: &str) -> bool {

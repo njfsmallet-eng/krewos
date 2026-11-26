@@ -317,6 +317,27 @@ pub struct WorkspaceEditPillView {
     pub created_at: String,
 }
 
+/// One ordered checklist step inside an agent's active [`WorkingPlanView`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct WorkingPlanStepView {
+    pub id: String,
+    pub title: String,
+    /// `"pending"`, `"in_progress"`, `"done"`, `"blocked"`, or `"skipped"`.
+    pub status: String,
+    pub note: Option<String>,
+}
+
+/// One agent's active working plan rendered in the discreet checklist dock above the composer.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct WorkingPlanView {
+    pub agent_id: String,
+    pub objective: String,
+    pub constraints: Vec<String>,
+    pub steps: Vec<WorkingPlanStepView>,
+    pub notes: String,
+    pub updated_at: String,
+}
+
 /// Outcome of a no-JS form post, carried back through `?error=<code>`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UiNotice {
@@ -426,6 +447,8 @@ pub struct ShellBootstrap {
     pub permissions_hue: Option<crate::persona::Hue>,
     /// Recent workspace file edits in the active conversation view for inline diff & 1-click revert.
     pub recent_workspace_edits: Vec<WorkspaceEditPillView>,
+    /// Active working plan(s) persisted for the current DM or Circle view (Vault-scrubbed).
+    pub active_working_plans: Vec<WorkingPlanView>,
 }
 
 impl ShellBootstrap {

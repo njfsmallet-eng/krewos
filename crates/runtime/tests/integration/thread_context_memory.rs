@@ -79,7 +79,7 @@ fn missing_or_empty_memory_omits_system_message() {
 
 #[test]
 fn compile_48k_budget_counts_prefixed_agent_memory_system() {
-    let memory_body = "n".repeat(47_000);
+    let memory_body = "n".repeat(COMPILED_MESSAGES_MAX_CHARS.saturating_sub(1_000));
     let padded = "p".repeat(1_200);
     let history = vec![msg("m1", MessageRole::User, &padded)];
     let compiled = compile_turn_messages_with_compaction(

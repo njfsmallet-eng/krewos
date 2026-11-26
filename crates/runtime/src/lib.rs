@@ -61,6 +61,7 @@ pub mod terminal;
 #[cfg(feature = "test-seams")]
 pub mod test_seams;
 mod thread_compaction;
+pub mod thread_history_tool;
 mod thread_messages;
 mod thread_turn_queue;
 mod threads_create;
@@ -75,6 +76,7 @@ pub mod turn_trace;
 mod turns;
 pub mod ui_routes;
 pub mod vault;
+pub mod working_plan;
 pub mod workspace;
 mod workspace_agents_md;
 pub mod workspace_edit;
@@ -213,9 +215,16 @@ pub use supervision::{
     WorkerStatusSnapshot, wait_for_shutdown_signal,
 };
 pub use thread_compaction::{
-    STUB_COMPACTION_SUMMARY_PREFIX, THREAD_COMPACTION_TAIL_MESSAGES, apply_thread_compaction,
+    COMPACTION_TOOL_EXCERPT_MAX_CHARS, STUB_COMPACTION_SUMMARY_PREFIX,
+    THREAD_COMPACTION_TAIL_MESSAGES, THREAD_SUMMARY_MAX_CHARS, apply_thread_compaction,
     compact_thread_with, plan_thread_compaction, plan_thread_compaction_in_store,
-    summarize_for_compaction, thread_would_exceed_soft_caps, try_compact_thread_in_store,
+    plan_thread_compaction_with_budget, summarize_for_compaction,
+    summarize_for_compaction_with_redactor, thread_would_exceed_soft_caps,
+    try_compact_thread_in_store,
+};
+pub use thread_history_tool::{
+    SEARCH_THREAD_HISTORY_TOOL_NAME, THREAD_HISTORY_AUDIT_TOKEN, THREAD_HISTORY_TOOL_SYSTEM_HINT,
+    execute_search_thread_history_tool, search_thread_history_openai_tool_wire,
 };
 pub use tool_bus::RuntimeEventBus;
 pub use tool_context_ledger::{
@@ -231,6 +240,11 @@ pub use turns::{
     thread_list_display_title, turn_ingress_mcp_tool_gateway_wired,
 };
 pub use turns::{TurnIngressResult, run_turn_ingress};
+pub use working_plan::{
+    PlanStep, PlanStepStatus, UPDATE_PLAN_TOOL_NAME, WORKING_PLAN_AUDIT_TOKEN,
+    WORKING_PLAN_SYSTEM_HINT, WORKING_PLAN_SYSTEM_PREFIX, WorkingPlan, execute_working_plan_tool,
+    render_working_plan_for_context, update_plan_openai_tool_wire,
+};
 pub use workspace_agents_md::{
     LoadedWorkspaceAgentsMd, WORKSPACE_AGENTS_MD_FILE_NAME, WORKSPACE_AGENTS_MD_MAX_CHARS,
     WORKSPACE_AGENTS_MD_MAX_READ_BYTES, WORKSPACE_AGENTS_MD_SYSTEM_PREFIX,
@@ -484,8 +498,9 @@ pub fn store_api_test_router_with_body_limit(state: RuntimeApiState, limit_bytes
 fn ui_router<S>(state: RuntimeApiState) -> Router<S> {
     use krewos_web::cosmos::{
         UI_AGENTS_PATH, UI_BROWSER_PATH, UI_CIRCLES_PATH, UI_CONSTELLATION_PATH, UI_COSMOS_PATH,
-        UI_DIFF_PATH, UI_PERMISSIONS_PATH, UI_ROUTINES_PATH, UI_STREAM_PATH, UI_TERMINAL_PATH,
-        UI_TURNS_PATH, UI_TURNS_RETRY_PATH, UI_TURNS_STOP_PATH, UI_VAULT_PATH, UI_WORKSPACE_PATH,
+        UI_DIFF_PATH, UI_PERMISSIONS_PATH, UI_PLAN_PATH, UI_ROUTINES_PATH, UI_STREAM_PATH,
+        UI_TERMINAL_PATH, UI_TURNS_PATH, UI_TURNS_RETRY_PATH, UI_TURNS_STOP_PATH, UI_VAULT_PATH,
+        UI_WORKSPACE_PATH,
     };
     Router::new()
         .route(UI_AGENTS_PATH, post(ui_routes::post_ui_agent))
@@ -495,6 +510,7 @@ fn ui_router<S>(state: RuntimeApiState) -> Router<S> {
         .route(UI_CIRCLES_PATH, post(ui_routes::post_ui_circle))
         .route(UI_CONSTELLATION_PATH, get(ui_routes::get_ui_constellation))
         .route(UI_STREAM_PATH, get(ui_routes::get_ui_stream))
+        .route(UI_PLAN_PATH, get(ui_routes::get_ui_plan))
         .route(UI_COSMOS_PATH, get(ui_routes::get_ui_cosmos))
         .route(UI_WORKSPACE_PATH, get(ui_routes::get_ui_workspace))
         .route(UI_TERMINAL_PATH, get(ui_routes::get_ui_terminal))
@@ -658,15 +674,16 @@ pub use mcp_transport::{
 };
 pub use tool_worker::IsolationConfig;
 pub use turn_limits::{
-    AgentToolTimeBudgetSecs, GroupQueueMax, KREWOS_AGENT_TOOL_LOOP_MAX_ENV,
-    KREWOS_AGENT_TOOL_TIME_BUDGET_SECS_ENV, KREWOS_GROUP_QUEUE_MAX_ENV,
-    KREWOS_GROUP_WAKES_PER_MEMBER_MAX_ENV, KREWOS_MAX_CONCURRENT_TOOL_CALLS_ENV,
-    KREWOS_MAX_CONCURRENT_TURNS_ENV, KREWOS_MCP_TOOL_RESULT_MAX_CHARS_ENV,
-    KREWOS_PEER_PM_MAX_HOP_DEPTH_ENV, KREWOS_TURN_TOOL_CALLS_MAX_ENV,
+    AgentToolTimeBudgetSecs, ContextMaxChars, GroupQueueMax, KREWOS_AGENT_TOOL_LOOP_MAX_ENV,
+    KREWOS_AGENT_TOOL_TIME_BUDGET_SECS_ENV, KREWOS_CONTEXT_MAX_CHARS_ENV,
+    KREWOS_GROUP_QUEUE_MAX_ENV, KREWOS_GROUP_WAKES_PER_MEMBER_MAX_ENV,
+    KREWOS_MAX_CONCURRENT_TOOL_CALLS_ENV, KREWOS_MAX_CONCURRENT_TURNS_ENV,
+    KREWOS_MCP_TOOL_RESULT_MAX_CHARS_ENV, KREWOS_PEER_PM_MAX_HOP_DEPTH_ENV,
+    KREWOS_TOOL_LOOP_MAX_CHARS_ENV, KREWOS_TURN_TOOL_CALLS_MAX_ENV,
     MCP_TOOL_RESULT_MAX_CHARS_DEFAULT, MCP_TOOL_RESULT_MAX_CHARS_MAX,
     MCP_TOOL_RESULT_MAX_CHARS_MIN, MaxConcurrentToolCalls, MaxConcurrentTurns, PeerPmMaxHopDepth,
-    ToolLoopMax, TurnLimits, TurnLimitsError, TurnToolCallsMax, WakesPerMemberMax,
-    truncate_mcp_tool_result_text,
+    ToolLoopMax, ToolLoopMaxChars, TurnLimits, TurnLimitsError, TurnToolCallsMax,
+    WakesPerMemberMax, truncate_mcp_tool_result_text,
 };
 pub use workspace_tools::{
     EDIT_FILE_MAX_BATCH_BYTES, EDIT_FILE_MAX_BATCH_FILES, EDIT_FILE_TOOL_NAME,

@@ -52,6 +52,8 @@ pub struct RuntimeApiState {
     offer_routine_tools: bool,
     /// Whether built-in `request_secret` (Vault) tool is offered to agents on turns.
     offer_vault_tools: bool,
+    /// Whether built-in infinite-thread context tools (`update_plan`, `search_thread_history`) are offered on turns.
+    offer_context_tools: bool,
     /// Live presence and drafts (SSR source of truth, fed by [`crate::spawn_presence_registry`]).
     presence: Arc<PresenceRegistry>,
     /// Tool-loop, group-wake, and peer-PM hop ceilings (env-resolved in production).
@@ -381,6 +383,7 @@ impl RuntimeApiState {
             routine: Arc::default(),
             offer_routine_tools: false,
             offer_vault_tools: false,
+            offer_context_tools: false,
             presence,
             turn_limits: TurnLimits::default(),
             mcp_transport: None,
@@ -877,6 +880,16 @@ impl RuntimeApiState {
 
     pub fn vault_tools_enabled(&self) -> bool {
         self.offer_vault_tools
+    }
+
+    /// Enable or disable the built-in infinite-thread context tools (`update_plan`, `search_thread_history`).
+    pub fn with_context_tools(mut self, enabled: bool) -> Self {
+        self.offer_context_tools = enabled;
+        self
+    }
+
+    pub fn context_tools_enabled(&self) -> bool {
+        self.offer_context_tools
     }
 
     /// Per-agent turn-in-flight tracker shared by turns and the dream worker.

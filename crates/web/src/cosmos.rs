@@ -39,7 +39,7 @@ pub use crate::terminal::UI_TERMINAL_PATH;
 pub use crate::vault::UI_VAULT_PATH;
 pub use crate::workspace::UI_WORKSPACE_PATH;
 pub use dialogs::{GENESIS_PREVIEW_SEED, GenesisTrait, circles_nav, genesis};
-pub use stream::{USER_LINE_NOT_DELIVERED, USER_SPEAKER_LABEL, souffle, stream};
+pub use stream::{USER_LINE_NOT_DELIVERED, USER_SPEAKER_LABEL, souffle, stream, working_plan_dock};
 pub use timeline::StoreInstant;
 
 use stream::lightbox;
@@ -53,6 +53,7 @@ pub const UI_CIRCLES_PATH: &str = "/ui/circles";
 /// Fragment routes the script swaps in after server events.
 pub const UI_CONSTELLATION_PATH: &str = "/ui/constellation";
 pub const UI_STREAM_PATH: &str = "/ui/stream";
+pub const UI_PLAN_PATH: &str = "/ui/plan";
 /// The whole `main.cosmos` for a view (navigation without a reload).
 pub const UI_COSMOS_PATH: &str = "/ui/cosmos";
 pub const RUNTIME_EVENTS_PATH: &str = "/api/events";
@@ -425,6 +426,7 @@ pub fn cosmos(bootstrap: &ShellBootstrap) -> impl IntoView + use<> {
             data-presence-labels=presence_labels_json()
             data-ui-cosmos-path=UI_COSMOS_PATH
             data-ui-stream-path=UI_STREAM_PATH
+            data-ui-plan-path=UI_PLAN_PATH
         >
             {notice}
             {circles_nav(bootstrap)}
@@ -453,6 +455,11 @@ pub fn field_html(bootstrap: &ShellBootstrap) -> String {
 /// Fragment: `section.stream`.
 pub fn stream_html(bootstrap: &ShellBootstrap) -> String {
     ssr_render_to_html(|| stream(bootstrap))
+}
+
+/// Fragment: `div[data-working-plan-dock]`.
+pub fn plan_dock_html(bootstrap: &ShellBootstrap) -> String {
+    ssr_render_to_html(|| working_plan_dock(bootstrap))
 }
 
 /// Full cosmos markup (SSR tests).

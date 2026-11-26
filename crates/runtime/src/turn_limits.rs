@@ -151,6 +151,10 @@ pub const KREWOS_MAX_CONCURRENT_TURNS_ENV: &str = "KREWOS_MAX_CONCURRENT_TURNS";
 pub const KREWOS_MAX_CONCURRENT_TOOL_CALLS_ENV: &str = "KREWOS_MAX_CONCURRENT_TOOL_CALLS";
 /// Env override for [`TurnToolCallsMax`].
 pub const KREWOS_TURN_TOOL_CALLS_MAX_ENV: &str = "KREWOS_TURN_TOOL_CALLS_MAX";
+/// Env override for [`ContextMaxChars`].
+pub const KREWOS_CONTEXT_MAX_CHARS_ENV: &str = "KREWOS_CONTEXT_MAX_CHARS";
+/// Env override for [`ToolLoopMaxChars`].
+pub const KREWOS_TOOL_LOOP_MAX_CHARS_ENV: &str = "KREWOS_TOOL_LOOP_MAX_CHARS";
 
 macro_rules! bounded_usize_limit {
     ($(#[$doc:meta])* $name:ident, default = $default:expr, min = $min:expr, max = $max:expr) => {
@@ -214,6 +218,20 @@ bounded_usize_limit!(
     min = 1,
     max = 5000
 );
+bounded_usize_limit!(
+    /// Soft UTF-8 character budget for compiled inter-turn prompt context (system + history).
+    ContextMaxChars,
+    default = 160_000,
+    min = 16_000,
+    max = 2_000_000
+);
+bounded_usize_limit!(
+    /// Soft UTF-8 character budget for compiled prompt + accumulated intra-turn tool rounds.
+    ToolLoopMaxChars,
+    default = 320_000,
+    min = 32_000,
+    max = 4_000_000
+);
 
 /// All turn ceilings, resolved once at startup and carried by [`crate::RuntimeApiState`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -227,15 +245,29 @@ pub struct TurnLimits {
     pub max_concurrent_turns: MaxConcurrentTurns,
     pub max_concurrent_tool_calls: MaxConcurrentToolCalls,
     pub turn_tool_calls_max: TurnToolCallsMax,
+    pub context_max_chars: ContextMaxChars,
+    pub tool_loop_max_chars: ToolLoopMaxChars,
 }
 
-/// Truncate one MCP tool result before the next model message.
+impl TurnLimits {
+    /// Effective intra-turn tool-loop character budget (never smaller than `context_max_chars`).
+    #[must_use]
+    pub const fn effective_tool_loop_max_chars(&self) -> usize {
+        let ctx = self.context_max_chars.get();
+        let loop_max = self.tool_loop_max_chars.get();
+        if loop_max >= ctx { loop_max } else { ctx }
+    }
+}
+
+/// Truncate one MCP tool result before the next model message while preserving head + tail
+/// and explicit omission volume metadata (UTF-8 scalar safe, always ending with `\n[truncated]`).
 pub fn truncate_mcp_tool_result_text(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
+    let total_chars = text.chars().count();
+    if total_chars <= max_chars {
         return text.to_string();
     }
-    let head: String = text.chars().take(max_chars).collect();
-    format!("{head}\n[truncated]")
+    let (bounded, _, _) = crate::tool_context_ledger::cap_head_tail_with_metadata(text, max_chars);
+    format!("{bounded}\n[truncated]")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -261,6 +293,8 @@ impl Default for TurnLimits {
             max_concurrent_turns: MaxConcurrentTurns::DEFAULT,
             max_concurrent_tool_calls: MaxConcurrentToolCalls::DEFAULT,
             turn_tool_calls_max: TurnToolCallsMax::DEFAULT,
+            context_max_chars: ContextMaxChars::DEFAULT,
+            tool_loop_max_chars: ToolLoopMaxChars::DEFAULT,
         }
     }
 }
@@ -335,6 +369,22 @@ impl TurnLimits {
                 TurnToolCallsMax::new,
             )?
             .unwrap_or(defaults.turn_tool_calls_max),
+            context_max_chars: parse_limit(
+                &lookup,
+                KREWOS_CONTEXT_MAX_CHARS_ENV,
+                ContextMaxChars::MIN,
+                ContextMaxChars::MAX,
+                ContextMaxChars::new,
+            )?
+            .unwrap_or(defaults.context_max_chars),
+            tool_loop_max_chars: parse_limit(
+                &lookup,
+                KREWOS_TOOL_LOOP_MAX_CHARS_ENV,
+                ToolLoopMaxChars::MIN,
+                ToolLoopMaxChars::MAX,
+                ToolLoopMaxChars::new,
+            )?
+            .unwrap_or(defaults.tool_loop_max_chars),
         })
     }
 }
@@ -528,7 +578,37 @@ mod tests {
         let exact = "é".repeat(8000);
         assert!(!truncate_mcp_tool_result_text(&exact, 8000).contains("[truncated]"));
         let cut = truncate_mcp_tool_result_text(&"é".repeat(8001), 8000);
-        assert_eq!(cut.chars().count(), 8000 + "\n[truncated]".chars().count());
+        assert!(cut.ends_with("\n[truncated]"));
+        assert!(cut.contains("truncated"));
+        assert!(cut.contains("8001 chars"));
+        assert!(cut.chars().count() <= 8000 + "\n[truncated]".chars().count());
+    }
+
+    #[test]
+    fn context_and_tool_loop_char_budgets_parse_and_validate() {
+        let defaults = TurnLimits::from_lookup(lookup_from(&[])).expect("defaults");
+        assert_eq!(defaults.context_max_chars.get(), 160_000);
+        assert_eq!(defaults.tool_loop_max_chars.get(), 320_000);
+        assert_eq!(defaults.effective_tool_loop_max_chars(), 320_000);
+
+        let custom = TurnLimits::from_lookup(lookup_from(&[
+            (KREWOS_CONTEXT_MAX_CHARS_ENV, "240000"),
+            (KREWOS_TOOL_LOOP_MAX_CHARS_ENV, "180000"),
+        ]))
+        .expect("valid custom");
+        assert_eq!(custom.context_max_chars.get(), 240_000);
+        assert_eq!(custom.tool_loop_max_chars.get(), 180_000);
+        assert_eq!(custom.effective_tool_loop_max_chars(), 240_000);
+
+        for (var, bad) in [
+            (KREWOS_CONTEXT_MAX_CHARS_ENV, "15999"),
+            (KREWOS_CONTEXT_MAX_CHARS_ENV, "2000001"),
+            (KREWOS_TOOL_LOOP_MAX_CHARS_ENV, "31999"),
+            (KREWOS_TOOL_LOOP_MAX_CHARS_ENV, "4000001"),
+        ] {
+            let err = TurnLimits::from_lookup(lookup_from(&[(var, bad)])).expect_err(bad);
+            assert!(matches!(err, TurnLimitsError::OutOfRange { var: v, .. } if v == var));
+        }
     }
 
     #[test]

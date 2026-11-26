@@ -145,10 +145,13 @@ fn mcp_config_rejects_command_and_url_together() {
 fn truncate_marker_rules() {
     let short = "x".repeat(8000);
     assert!(!truncate_mcp_tool_result_text(&short, 8000).contains("[truncated]"));
-    let long = "y".repeat(8001);
+    let long = format!("HEAD-{}TAIL", "y".repeat(8001));
     let cut = truncate_mcp_tool_result_text(&long, 8000);
     assert!(cut.ends_with("\n[truncated]"));
-    assert_eq!(cut.chars().count(), 8000 + "\n[truncated]".chars().count());
+    assert!(cut.starts_with("HEAD-"));
+    assert!(cut.contains("TAIL\n[truncated]"));
+    assert!(cut.contains("truncated"));
+    assert!(cut.chars().count() <= 8000 + "\n[truncated]".chars().count());
 }
 
 #[test]
@@ -160,8 +163,8 @@ fn truncate_counts_unicode_scalars_not_bytes() {
     let one_over = "é".repeat(8001);
     let cut = truncate_mcp_tool_result_text(&one_over, 8000);
     assert!(cut.ends_with("\n[truncated]"));
-    assert_eq!(cut.chars().count(), 8000 + "\n[truncated]".chars().count());
-    assert_eq!(cut.chars().take(8000).collect::<String>(), "é".repeat(8000));
+    assert!(cut.contains("8001 chars"));
+    assert!(cut.chars().count() <= 8000 + "\n[truncated]".chars().count());
 }
 
 fn mcp_result_max_lookup(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
@@ -360,9 +363,10 @@ async fn case4_long_page_truncated_short_canal_reply() {
         .content
         .clone();
     assert!(tool_body.ends_with("\n[truncated]"));
-    assert_eq!(
-        tool_body.chars().count(),
-        MCP_TOOL_RESULT_MAX_CHARS_DEFAULT + "\n[truncated]".chars().count()
+    assert!(tool_body.contains("truncated"));
+    assert!(
+        tool_body.chars().count()
+            <= MCP_TOOL_RESULT_MAX_CHARS_DEFAULT + "\n[truncated]".chars().count()
     );
 }
 

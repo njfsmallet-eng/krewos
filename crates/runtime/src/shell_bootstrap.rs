@@ -10,7 +10,8 @@ use krewos_web::agents_model::AgentListItem;
 use krewos_web::bootstrap::{
     CircleSummary, CosmosView, DraftView, LiveTurnView, MessageAttachmentView,
     PermissionApprovalCardView, PresenceView, ShellBootstrap, TranscriptRole, TranscriptRow,
-    UiNotice, VaultRequestItemView, VaultSecretRequestView, WhisperView, WorkspaceEditPillView,
+    UiNotice, VaultRequestItemView, VaultSecretRequestView, WhisperView, WorkingPlanStepView,
+    WorkingPlanView, WorkspaceEditPillView,
 };
 
 use crate::api_state::RuntimeApiState;
@@ -510,6 +511,66 @@ fn load_from_store(
         None => Vec::new(),
     };
 
+    let active_working_plans: Vec<WorkingPlanView> = match active_thread_id.as_deref() {
+        Some(tid) => {
+            let candidate_agents: Vec<String> = match &view {
+                CosmosView::Field => Vec::new(),
+                CosmosView::Intimate(agent_id) => vec![agent_id.clone()],
+                CosmosView::Circle(circle_tid) => circles
+                    .iter()
+                    .find(|c| c.id == *circle_tid)
+                    .map(|c| c.member_ids.clone())
+                    .unwrap_or_default(),
+            };
+            let scrub = |raw: &str, redactor: &crate::vault::VaultRedactor| -> String {
+                if redactor.is_empty() {
+                    raw.to_string()
+                } else {
+                    redactor.redact_text(raw)
+                }
+            };
+            candidate_agents
+                .into_iter()
+                .filter_map(|aid| {
+                    let plan = store.get_working_plan(tid, &aid).ok()??;
+                    if plan.is_effectively_empty() {
+                        return None;
+                    }
+                    let redactor_opt = redactors_by_agent.entry(aid.clone()).or_insert_with(|| {
+                        store
+                            .resolve_vault_secrets_for_agent(&aid, &vault_key)
+                            .ok()
+                            .map(|secrets| crate::vault::VaultRedactor::new(&secrets))
+                    });
+                    // Fail closed: if Vault decryption failed, hide raw plan text from UI.
+                    let redactor = redactor_opt.as_ref()?;
+                    Some(WorkingPlanView {
+                        agent_id: plan.agent_id,
+                        objective: scrub(&plan.objective, redactor),
+                        constraints: plan
+                            .constraints
+                            .iter()
+                            .map(|c| scrub(c, redactor))
+                            .collect(),
+                        steps: plan
+                            .steps
+                            .into_iter()
+                            .map(|s| WorkingPlanStepView {
+                                id: s.id,
+                                title: scrub(&s.title, redactor),
+                                status: s.status.as_str().to_string(),
+                                note: s.note.map(|n| scrub(&n, redactor)),
+                            })
+                            .collect(),
+                        notes: scrub(&plan.notes, redactor),
+                        updated_at: plan.updated_at,
+                    })
+                })
+                .collect()
+        }
+        None => Vec::new(),
+    };
+
     Ok(ShellBootstrap {
         view,
         agents,
@@ -534,6 +595,7 @@ fn load_from_store(
         pending_approvals_count,
         permissions_hue,
         recent_workspace_edits,
+        active_working_plans,
     })
 }
 

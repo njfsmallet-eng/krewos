@@ -2,7 +2,12 @@
 const fs = require("fs");
 const path = require("path");
 const { spawn, execFileSync } = require("child_process");
-const { dlopen, FFIType, ptr } = require("bun:ffi");
+let dlopen = null;
+let FFIType = null;
+let ptr = null;
+try {
+  ({ dlopen, FFIType, ptr } = require("bun:ffi"));
+} catch (_) {}
 
 const PROFILES_ROOT = process.env.KREWOS_BROWSER_PROFILES_DIR || "/var/lib/krewos-browser/profiles";
 const RUN_DIR = path.join(path.dirname(PROFILES_ROOT), "run");
@@ -17,35 +22,37 @@ if (!globalThis.__krewosCdpPipes) {
 }
 
 let x11 = null;
-for (const candidate of [
-  "/usr/lib/x86_64-linux-gnu/libX11.so.6",
-  "/usr/lib/aarch64-linux-gnu/libX11.so.6",
-  "libX11.so.6",
-]) {
-  try {
-    x11 = dlopen(candidate, {
-      XOpenDisplay: { args: [FFIType.cstring], returns: FFIType.ptr },
-      XCloseDisplay: { args: [FFIType.ptr], returns: FFIType.i32 },
-      XDefaultScreen: { args: [FFIType.ptr], returns: FFIType.i32 },
-      XDisplayWidth: { args: [FFIType.ptr, FFIType.i32], returns: FFIType.i32 },
-      XDisplayHeight: { args: [FFIType.ptr, FFIType.i32], returns: FFIType.i32 },
-      XDefaultRootWindow: { args: [FFIType.ptr], returns: FFIType.u64 },
-      XSetWindowBackground: { args: [FFIType.ptr, FFIType.u64, FFIType.u64], returns: FFIType.i32 },
-      XClearWindow: { args: [FFIType.ptr, FFIType.u64], returns: FFIType.i32 },
-      XInternAtom: { args: [FFIType.ptr, FFIType.cstring, FFIType.i32], returns: FFIType.u64 },
-      XMoveResizeWindow: {
-        args: [FFIType.ptr, FFIType.u64, FFIType.i32, FFIType.i32, FFIType.u32, FFIType.u32],
-        returns: FFIType.i32,
-      },
-      XRaiseWindow: { args: [FFIType.ptr, FFIType.u64], returns: FFIType.i32 },
-      XLowerWindow: { args: [FFIType.ptr, FFIType.u64], returns: FFIType.i32 },
-      XSetInputFocus: { args: [FFIType.ptr, FFIType.u64, FFIType.i32, FFIType.u64], returns: FFIType.i32 },
-      XSendEvent: { args: [FFIType.ptr, FFIType.u64, FFIType.i32, FFIType.i64, FFIType.ptr], returns: FFIType.i32 },
-      XSync: { args: [FFIType.ptr, FFIType.i32], returns: FFIType.i32 },
-    });
-    break;
-  } catch (_) {
-    x11 = null;
+if (dlopen && FFIType) {
+  for (const candidate of [
+    "/usr/lib/x86_64-linux-gnu/libX11.so.6",
+    "/usr/lib/aarch64-linux-gnu/libX11.so.6",
+    "libX11.so.6",
+  ]) {
+    try {
+      x11 = dlopen(candidate, {
+        XOpenDisplay: { args: [FFIType.cstring], returns: FFIType.ptr },
+        XCloseDisplay: { args: [FFIType.ptr], returns: FFIType.i32 },
+        XDefaultScreen: { args: [FFIType.ptr], returns: FFIType.i32 },
+        XDisplayWidth: { args: [FFIType.ptr, FFIType.i32], returns: FFIType.i32 },
+        XDisplayHeight: { args: [FFIType.ptr, FFIType.i32], returns: FFIType.i32 },
+        XDefaultRootWindow: { args: [FFIType.ptr], returns: FFIType.u64 },
+        XSetWindowBackground: { args: [FFIType.ptr, FFIType.u64, FFIType.u64], returns: FFIType.i32 },
+        XClearWindow: { args: [FFIType.ptr, FFIType.u64], returns: FFIType.i32 },
+        XInternAtom: { args: [FFIType.ptr, FFIType.cstring, FFIType.i32], returns: FFIType.u64 },
+        XMoveResizeWindow: {
+          args: [FFIType.ptr, FFIType.u64, FFIType.i32, FFIType.i32, FFIType.u32, FFIType.u32],
+          returns: FFIType.i32,
+        },
+        XRaiseWindow: { args: [FFIType.ptr, FFIType.u64], returns: FFIType.i32 },
+        XLowerWindow: { args: [FFIType.ptr, FFIType.u64], returns: FFIType.i32 },
+        XSetInputFocus: { args: [FFIType.ptr, FFIType.u64, FFIType.i32, FFIType.u64], returns: FFIType.i32 },
+        XSendEvent: { args: [FFIType.ptr, FFIType.u64, FFIType.i32, FFIType.i64, FFIType.ptr], returns: FFIType.i32 },
+        XSync: { args: [FFIType.ptr, FFIType.i32], returns: FFIType.i32 },
+      });
+      break;
+    } catch (_) {
+      x11 = null;
+    }
   }
 }
 
@@ -116,7 +123,37 @@ function resolveProfileDir(agentId) {
   return path.join(PROFILES_ROOT, sanitizeAgentId(agentId));
 }
 
+const RESERVED_INTERNAL_LOOPBACK_PORTS = new Set([3000, 5900, 8080, 8443, 8931, 9222]);
+const LOCAL_DEV_URL_RE = /^(https?|wss?):\/\/(localhost|127\.0\.0\.1|\[::1\]):(\d+)(?:[/?#]|$)/i;
+
+function isReservedInternalLoopbackPort(port) {
+  if (!Number.isInteger(port) || port < 1024 || port > 65535) return true;
+  if (RESERVED_INTERNAL_LOOPBACK_PORTS.has(port)) return true;
+  const runtimePort = Number.parseInt(process.env.KREWOS_RUNTIME_PORT || "", 10);
+  if (Number.isInteger(runtimePort) && runtimePort > 0 && port === runtimePort) return true;
+  return false;
+}
+
+function isAllowedLocalDevUrl(rawUrl) {
+  const s = String(rawUrl || "").trim();
+  if (!s || /[\x00-\x1f\x7f]/.test(s)) return false;
+  const match = LOCAL_DEV_URL_RE.exec(s);
+  if (!match) return false;
+  const port = Number.parseInt(match[3], 10);
+  if (isReservedInternalLoopbackPort(port)) return false;
+  let parsed;
+  try {
+    parsed = new URL(s);
+  } catch (_) {
+    return false;
+  }
+  if (parsed.username || parsed.password) return false;
+  const parsedPort = Number.parseInt(parsed.port || "", 10);
+  return parsedPort === port;
+}
+
 function isBlockedBrowserTargetUrl(rawUrl) {
+  if (isAllowedLocalDevUrl(rawUrl)) return false;
   const s = String(rawUrl || "").trim();
   if (!s || s === "about:blank") return false;
   let parsed;
@@ -168,6 +205,62 @@ function isBlockedBrowserTargetUrl(rawUrl) {
   ) {
     return true;
   }
+  return false;
+}
+
+/**
+ * Full request-level SSRF + Private Network Access guard:
+ * - Always blocks reserved internal ports (KrewOS :3000, Nginx :8080/:8443, MCP :8931, CDP :9222,
+ *   VNC :5900, privileged <1024), cloud metadata endpoints, `*.localhost`, and obfuscated loopback.
+ * - Allows clean local dev server URLs (`http(s)/ws(s)://(localhost|127.0.0.1|[::1]):<dev_port>`)
+ *   ONLY for direct navigation or same-class local-dev requests, blocking external websites from
+ *   performing drive-by fetches, iframes, or 30x redirects into local dev servers.
+ */
+function isBlockedBrowserRequest(req) {
+  const targetUrl = typeof req.url === "function" ? req.url() : String(req || "");
+  if (!isAllowedLocalDevUrl(targetUrl)) {
+    return isBlockedBrowserTargetUrl(targetUrl);
+  }
+
+  let prev = typeof req.redirectedFrom === "function" ? req.redirectedFrom() : null;
+  while (prev) {
+    const prevUrl = typeof prev.url === "function" ? prev.url() : "";
+    if (prevUrl && !isAllowedLocalDevUrl(prevUrl)) {
+      return true;
+    }
+    prev = typeof prev.redirectedFrom === "function" ? prev.redirectedFrom() : null;
+  }
+
+  const isNav = typeof req.isNavigationRequest === "function" ? Boolean(req.isNavigationRequest()) : false;
+  const frame = typeof req.frame === "function" ? req.frame() : null;
+  const parentFrame = frame && typeof frame.parentFrame === "function" ? frame.parentFrame() : null;
+  const frameUrl = frame && typeof frame.url === "function" ? String(frame.url() || "") : "";
+  const parentUrl =
+    parentFrame && typeof parentFrame.url === "function" ? String(parentFrame.url() || "") : "";
+
+  if (parentUrl && parentUrl !== "about:blank" && !isAllowedLocalDevUrl(parentUrl)) {
+    return true;
+  }
+  if (!isNav && frameUrl && frameUrl !== "about:blank" && !isAllowedLocalDevUrl(frameUrl)) {
+    return true;
+  }
+
+  const rawHeaders = typeof req.headers === "function" ? req.headers() || {} : {};
+  const origin = String(rawHeaders.origin || rawHeaders.Origin || "").trim();
+  const referer = String(rawHeaders.referer || rawHeaders.Referer || "").trim();
+  if (origin) {
+    if (origin.toLowerCase() === "null") {
+      if (!isNav || parentFrame) {
+        if (!isAllowedLocalDevUrl(frameUrl)) return true;
+      }
+    } else if (!isAllowedLocalDevUrl(origin)) {
+      return true;
+    }
+  }
+  if (referer && !isAllowedLocalDevUrl(referer)) {
+    return true;
+  }
+
   return false;
 }
 
@@ -523,8 +616,7 @@ async function spawnAgentEntry(agentId, profileDir, cwd, config, clientInfo, pwD
     const browserContext =
       browser.contexts()[0] ?? (await browser.newContext(config.browser?.contextOptions));
     await browserContext.route("**/*", async (route) => {
-      const targetUrl = route.request().url();
-      if (isBlockedBrowserTargetUrl(targetUrl)) {
+      if (isBlockedBrowserRequest(route.request())) {
         try {
           await route.abort("blockedbyclient");
         } catch (_) {}
@@ -655,4 +747,7 @@ module.exports = {
   ensureHealthServer,
   resolveCall,
   shutdownAll,
+  isAllowedLocalDevUrl,
+  isBlockedBrowserTargetUrl,
+  isBlockedBrowserRequest,
 };

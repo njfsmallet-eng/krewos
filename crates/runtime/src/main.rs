@@ -133,7 +133,8 @@ async fn async_main() {
     };
     let api_state = runtime_api_state_with_settings(event_bus, store, settings)
         .with_routine_tools(true)
-        .with_vault_tools(true);
+        .with_vault_tools(true)
+        .with_context_tools(true);
     if let Some(cfg) = api_state.shell_exec_config() {
         if let Some(gid) = cfg.workspace_gid() {
             krewos_runtime::shell_exec::ensure_runtime_in_workspace_group(gid);

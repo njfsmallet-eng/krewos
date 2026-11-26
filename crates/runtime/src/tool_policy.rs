@@ -163,6 +163,18 @@ impl TurnToolPolicy {
         self
     }
 
+    pub(crate) fn with_working_plan_tools(mut self) -> Self {
+        self.builtins
+            .insert(crate::working_plan::UPDATE_PLAN_TOOL_NAME);
+        self
+    }
+
+    pub(crate) fn with_thread_history_tools(mut self) -> Self {
+        self.builtins
+            .insert(crate::thread_history_tool::SEARCH_THREAD_HISTORY_TOOL_NAME);
+        self
+    }
+
     /// `true` when `tool_name` is offered on this wake through `gateway`.
     ///
     /// Caller-configured routes that enforce their own policy (an explicit per-call grant

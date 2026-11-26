@@ -597,15 +597,24 @@ impl SqliteStore {
     }
 
     /// Bounded messages for `thread_id` starting at `watermark_id` (inclusive, so callers that
-    /// split after the watermark see it at index 0), capped to the most recent `limit` rows when
-    /// the tail exceeds `limit`. Falls back to the latest `limit` rows when `watermark_id` is
-    /// `None` or not found in `thread_id`.
+    /// Load messages at or after `watermark_id` in chronological order (including the watermark row
+    /// so callers that split after the watermark see it at index 0), capped to the most recent
+    /// `limit` real conversation rows (excluding internal `[Permissions: ...]` / `[Vault: ...]`
+    /// `system` continuations from the `limit` quota) plus any active-task system continuations
+    /// persisted after the latest `user` row (capped at 64). Falls back to the latest `limit` rows
+    /// when `watermark_id` is `None` or not found in `thread_id`.
     pub fn list_messages_for_thread_from_watermark(
         &self,
         thread_id: &str,
         watermark_id: Option<&str>,
         limit: usize,
     ) -> Result<Vec<Message>, StoreError> {
+        const ACTIVE_CONTINUATION_SQL_LIMIT: i64 = 64;
+        const NON_INTERNAL_SYSTEM_PREDICATE: &str =
+            "NOT (role = 'system' AND (body LIKE '[Permissions:%' OR body LIKE '[Vault:%'))";
+        const INTERNAL_SYSTEM_PREDICATE: &str =
+            "(role = 'system' AND (body LIKE '[Permissions:%' OR body LIKE '[Vault:%'))";
+
         let cap = limit.max(1) as i64;
         let watermark_msg = match watermark_id.map(str::trim).filter(|id| !id.is_empty()) {
             Some(wm_id) => self
@@ -621,16 +630,15 @@ impl SqliteStore {
             None => None,
         };
         let mut rows: Vec<Message> = if let Some(ref wm) = watermark_msg {
-            let mut stmt = self
-                .conn
-                .prepare(
-                    "SELECT id, thread_id, role, body, created_at, agent_id, turn_status FROM messages
-                     WHERE thread_id = ?1
-                       AND (created_at > ?2 OR (created_at = ?2 AND id >= ?3))
-                     ORDER BY created_at DESC, id DESC
-                     LIMIT ?4",
-                )
-                .map_err(map_sqlite_error)?;
+            let sql = format!(
+                "SELECT id, thread_id, role, body, created_at, agent_id, turn_status FROM messages
+                 WHERE thread_id = ?1
+                   AND {NON_INTERNAL_SYSTEM_PREDICATE}
+                   AND (created_at > ?2 OR (created_at = ?2 AND id >= ?3))
+                 ORDER BY created_at DESC, id DESC
+                 LIMIT ?4"
+            );
+            let mut stmt = self.conn.prepare(&sql).map_err(map_sqlite_error)?;
             let mapped = stmt
                 .query_map(
                     params![thread_id, wm.created_at, wm.id, cap],
@@ -641,15 +649,14 @@ impl SqliteStore {
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(map_sqlite_error)?
         } else {
-            let mut stmt = self
-                .conn
-                .prepare(
-                    "SELECT id, thread_id, role, body, created_at, agent_id, turn_status FROM messages
-                     WHERE thread_id = ?1
-                     ORDER BY created_at DESC, id DESC
-                     LIMIT ?2",
-                )
-                .map_err(map_sqlite_error)?;
+            let sql = format!(
+                "SELECT id, thread_id, role, body, created_at, agent_id, turn_status FROM messages
+                 WHERE thread_id = ?1
+                   AND {NON_INTERNAL_SYSTEM_PREDICATE}
+                 ORDER BY created_at DESC, id DESC
+                 LIMIT ?2"
+            );
+            let mut stmt = self.conn.prepare(&sql).map_err(map_sqlite_error)?;
             let mapped = stmt
                 .query_map(params![thread_id, cap], map_message_row)
                 .map_err(map_sqlite_error)?;
@@ -658,9 +665,73 @@ impl SqliteStore {
                 .map_err(map_sqlite_error)?
         };
         rows.reverse();
+
+        // Also attach active-task internal system continuations persisted after the latest human
+        // `user` row (or after the watermark when no human row exists yet) so multi-step approval
+        // resumes always see their continuation chain without starving historical user/assistant rows.
+        let latest_user_anchor: Option<(&str, &str)> = rows
+            .iter()
+            .rev()
+            .find(|m| m.role == MessageRole::User)
+            .map(|m| (m.created_at.as_str(), m.id.as_str()))
+            .or_else(|| {
+                watermark_msg
+                    .as_ref()
+                    .map(|wm| (wm.created_at.as_str(), wm.id.as_str()))
+            });
+        let mut active_continuations: Vec<Message> = if let Some((ts, id)) = latest_user_anchor {
+            let sql = format!(
+                "SELECT id, thread_id, role, body, created_at, agent_id, turn_status FROM messages
+                 WHERE thread_id = ?1
+                   AND {INTERNAL_SYSTEM_PREDICATE}
+                   AND (created_at > ?2 OR (created_at = ?2 AND id > ?3))
+                 ORDER BY created_at DESC, id DESC
+                 LIMIT ?4"
+            );
+            let mut stmt = self.conn.prepare(&sql).map_err(map_sqlite_error)?;
+            let mapped = stmt
+                .query_map(
+                    params![thread_id, ts, id, ACTIVE_CONTINUATION_SQL_LIMIT],
+                    map_message_row,
+                )
+                .map_err(map_sqlite_error)?;
+            mapped
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(map_sqlite_error)?
+        } else {
+            let sql = format!(
+                "SELECT id, thread_id, role, body, created_at, agent_id, turn_status FROM messages
+                 WHERE thread_id = ?1
+                   AND {INTERNAL_SYSTEM_PREDICATE}
+                 ORDER BY created_at DESC, id DESC
+                 LIMIT ?2"
+            );
+            let mut stmt = self.conn.prepare(&sql).map_err(map_sqlite_error)?;
+            let mapped = stmt
+                .query_map(
+                    params![thread_id, ACTIVE_CONTINUATION_SQL_LIMIT],
+                    map_message_row,
+                )
+                .map_err(map_sqlite_error)?;
+            mapped
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(map_sqlite_error)?
+        };
+        active_continuations.reverse();
+        if !active_continuations.is_empty() {
+            rows.extend(active_continuations);
+            rows.sort_by(|a, b| {
+                a.created_at
+                    .cmp(&b.created_at)
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+            rows.dedup_by(|a, b| a.id == b.id);
+        }
+
         if let Some(wm) = watermark_msg
             && rows.first().map(|m| m.id.as_str()) != Some(wm.id.as_str())
         {
+            rows.retain(|m| m.id != wm.id);
             rows.insert(0, wm);
         }
         Ok(rows)

@@ -791,7 +791,18 @@ fn tool_result_text_for_model(
         return truncate_mcp_tool_result_text(&text, mcp_result_max);
     }
     match outcome {
-        GatewayOutcome::Executed { .. } => raw.to_string(),
+        GatewayOutcome::Executed { .. } => {
+            let serialized = raw.to_string();
+            if serialized.chars().count() <= mcp_result_max {
+                serialized
+            } else {
+                let (bounded, _, _) = crate::tool_context_ledger::cap_head_tail_with_metadata(
+                    &serialized,
+                    mcp_result_max,
+                );
+                bounded
+            }
+        }
         GatewayOutcome::Refused { reason, .. } => {
             if *reason == "permission_denied" && raw.get("error").is_some() {
                 raw.to_string()
@@ -1864,11 +1875,19 @@ pub async fn run_one_turn(
         && gateway.as_ref().is_some_and(|gw| gw.has_terminal_manager());
     let offer_workspace_tools =
         request.shell_exec.is_some() && gateway.as_ref().is_some_and(|gw| gw.has_workspace_tools());
+    let offer_working_plan_tools = gateway
+        .as_ref()
+        .is_some_and(|gw| gw.has_working_plan_handler());
+    let offer_thread_history_tools = gateway
+        .as_ref()
+        .is_some_and(|gw| gw.has_thread_history_handler());
     let tools_offered = ingress_tools_offered(&request)
         || offer_routine_tools
         || offer_vault_tools
         || offer_terminal_tools
-        || offer_workspace_tools;
+        || offer_workspace_tools
+        || offer_working_plan_tools
+        || offer_thread_history_tools;
     let mut tool_policy = TurnToolPolicy::for_request(&request);
     if offer_routine_tools {
         tool_policy = tool_policy.with_routine_tools();
@@ -1881,6 +1900,12 @@ pub async fn run_one_turn(
     }
     if offer_workspace_tools {
         tool_policy = tool_policy.with_workspace_tools();
+    }
+    if offer_working_plan_tools {
+        tool_policy = tool_policy.with_working_plan_tools();
+    }
+    if offer_thread_history_tools {
+        tool_policy = tool_policy.with_thread_history_tools();
     }
     let shared_budget = gateway
         .as_ref()
@@ -1911,6 +1936,8 @@ pub async fn run_one_turn(
             request.shell_exec.is_some(),
             offer_routine_tools,
             offer_vault_tools,
+            offer_working_plan_tools,
+            offer_thread_history_tools,
             request.dm_persist_store.clone(),
             request.group_canal_thread_id.clone(),
         ),
@@ -1954,11 +1981,23 @@ pub async fn run_one_turn(
                 serde_json::Value::Array(vec![crate::terminal::terminal_openai_tool_wire()])
             }),
         );
-        let all_builtin_tools = merge_openai_tool_offers(
+        let all_workspace_and_core_tools = merge_openai_tool_offers(
             agent_routine_vault_and_terminal_tools,
             offer_workspace_tools.then(|| {
                 serde_json::Value::Array(crate::workspace_tools::workspace_tools_openai_wire())
             }),
+        );
+        let mut memory_context_tools: Vec<Value> = Vec::new();
+        if offer_working_plan_tools {
+            memory_context_tools.push(crate::working_plan::update_plan_openai_tool_wire());
+        }
+        if offer_thread_history_tools {
+            memory_context_tools
+                .push(crate::thread_history_tool::search_thread_history_openai_tool_wire());
+        }
+        let all_builtin_tools = merge_openai_tool_offers(
+            all_workspace_and_core_tools,
+            (!memory_context_tools.is_empty()).then_some(Value::Array(memory_context_tools)),
         );
         let openai_tools =
             merge_openai_tool_offers(all_builtin_tools, request.mcp_openai_tools.clone()).and_then(
@@ -2023,28 +2062,28 @@ pub async fn run_one_turn(
                 {
                     base_messages = rebuilt_base;
                 }
+                let tool_loop_max_chars = gateway.tool_loop_max_chars();
                 let compacted_rounds_chars =
                     crate::compile_turn_messages::compacted_tool_loop_rounds_chars(
                         &tool_loop_rounds,
                     );
                 let base_chars: usize = base_messages.iter().map(|m| m.content.len()).sum();
-                let step_base = if base_chars.saturating_add(compacted_rounds_chars)
-                    > crate::compile_turn_messages::TOOL_LOOP_MESSAGES_MAX_CHARS
-                {
-                    if let Some(rebuilder) = &context_rebuilder {
-                        rebuilder(compacted_rounds_chars)
-                            .await
-                            .unwrap_or_else(|| base_messages.clone())
+                let step_base =
+                    if base_chars.saturating_add(compacted_rounds_chars) > tool_loop_max_chars {
+                        if let Some(rebuilder) = &context_rebuilder {
+                            rebuilder(compacted_rounds_chars)
+                                .await
+                                .unwrap_or_else(|| base_messages.clone())
+                        } else {
+                            base_messages.clone()
+                        }
                     } else {
                         base_messages.clone()
-                    }
-                } else {
-                    base_messages.clone()
-                };
+                    };
                 crate::compile_turn_messages::rebuild_tool_loop_messages_with_pinned_tail(
                     &step_base,
                     &tool_loop_rounds,
-                    crate::compile_turn_messages::TOOL_LOOP_MESSAGES_MAX_CHARS,
+                    tool_loop_max_chars,
                     pinned_non_system_tail,
                 )
             };
@@ -2658,6 +2697,12 @@ fn builtin_tool_audit_token(tool_name: &str) -> Option<&'static str> {
         SHELL_EXEC_TOOL_NAME => Some(SHELL_EXEC_AUDIT_TOKEN),
         crate::terminal::TERMINAL_TOOL_NAME => Some(crate::terminal::TERMINAL_TOOL_AUDIT_TOKEN),
         crate::vault::REQUEST_SECRET_TOOL_NAME => Some(crate::vault::REQUEST_SECRET_AUDIT_TOKEN),
+        crate::working_plan::UPDATE_PLAN_TOOL_NAME => {
+            Some(crate::working_plan::WORKING_PLAN_AUDIT_TOKEN)
+        }
+        crate::thread_history_tool::SEARCH_THREAD_HISTORY_TOOL_NAME => {
+            Some(crate::thread_history_tool::THREAD_HISTORY_AUDIT_TOKEN)
+        }
         _ => None,
     }
 }
@@ -2697,6 +2742,8 @@ fn ingress_default_tool_gateway(
     offer_shell_exec: bool,
     offer_routine_tools: bool,
     offer_vault_tools: bool,
+    offer_working_plan_tools: bool,
+    offer_thread_history_tools: bool,
     dm_persist_store: Option<SqliteService>,
     group_canal_thread_id: Option<String>,
 ) -> Option<OneTurnToolGateway> {
@@ -2706,6 +2753,8 @@ fn ingress_default_tool_gateway(
         && !offer_shell_exec
         && !offer_routine_tools
         && !offer_vault_tools
+        && !offer_working_plan_tools
+        && !offer_thread_history_tools
     {
         return None;
     }
@@ -2719,8 +2768,12 @@ fn ingress_default_tool_gateway(
         SHELL_EXEC_AUDIT_TOKEN
     } else if offer_routine_tools {
         crate::routines::ROUTINE_TOOL_AUDIT_TOKEN
-    } else {
+    } else if offer_vault_tools {
         crate::vault::REQUEST_SECRET_AUDIT_TOKEN
+    } else if offer_working_plan_tools {
+        crate::working_plan::WORKING_PLAN_AUDIT_TOKEN
+    } else {
+        crate::thread_history_tool::THREAD_HISTORY_AUDIT_TOKEN
     };
     Some(OneTurnToolGateway {
         decision: Some(ToolDecision {
