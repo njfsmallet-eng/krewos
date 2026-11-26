@@ -310,6 +310,10 @@ macro_rules! runtime_api_routes_with_prefix {
                 post(agents::post_reset_agent_browser_profile),
             )
             .route(
+                concat!($prefix, "/agents/:agent_id/browser/navigate"),
+                post(agents::post_navigate_agent_browser),
+            )
+            .route(
                 concat!($prefix, "/agents/:agent_id/threads"),
                 get(agents_threads::list_agent_threads),
             )

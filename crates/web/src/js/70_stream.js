@@ -1125,11 +1125,81 @@
     return -1;
   }
 
+  const BARE_URL_RE = /(?:https?:\/\/[^\s<>"]+)|(?:(?:localhost|127\.0\.0\.1|\[::1\]):\d+(?:\/[^\s<>"]*)?)/gi;
+  const LOCAL_DEV_HOSTPORT_RE = /^(?:localhost|127\.0\.0\.1|\[::1\]):(\d+)(?:[/?#]|$)/i;
+  const HTTP_SCHEME_RE = /^https?:\/\//i;
+  const HTTP_SCHEME_PREFIX = "http:" + "//";
+
+  function parseLocalDevHostPortUrl(candidate) {
+    const m = LOCAL_DEV_HOSTPORT_RE.exec(candidate);
+    if (!m) return null;
+    const port = Number.parseInt(m[1], 10);
+    if (!Number.isInteger(port) || port <= 0 || port > 65535) return null;
+    const full = `${HTTP_SCHEME_PREFIX}${candidate}`;
+    return isSafeMarkdownUrl(full) ? full : null;
+  }
+
+  function extractInlineCodeLinkUrl(raw) {
+    const trimmed = String(raw ?? "").trim();
+    if (!trimmed || /\s/.test(trimmed) || hasControlChars(trimmed)) return null;
+    if (HTTP_SCHEME_RE.test(trimmed)) {
+      const after = trimmed.slice(trimmed.indexOf("://") + 3);
+      const host = after.split(/[/?#]/)[0];
+      return host && isSafeMarkdownUrl(trimmed) ? trimmed : null;
+    }
+    return parseLocalDevHostPortUrl(trimmed);
+  }
+
+  function trimTrailingUrlPunct(token) {
+    let s = token;
+    while (s.length > 0) {
+      const last = s[s.length - 1];
+      const strip =
+        ".,;:!?»\"'…".includes(last) ||
+        (last === ")" && (s.match(/\)/g) || []).length > (s.match(/\(/g) || []).length) ||
+        (last === "]" && (s.match(/\]/g) || []).length > (s.match(/\[/g) || []).length) ||
+        (last === "}" && (s.match(/\}/g) || []).length > (s.match(/\{/g) || []).length);
+      if (strip) s = s.slice(0, -1);
+      else break;
+    }
+    return s;
+  }
+
+  function appendPlainTextWithAutolinks(parent, text, inLink) {
+    if (!text) return;
+    if (inLink) {
+      parent.append(text);
+      return;
+    }
+    BARE_URL_RE.lastIndex = 0;
+    let cursor = 0;
+    let match = null;
+    while ((match = BARE_URL_RE.exec(text)) !== null) {
+      const start = match.index;
+      if (start > 0 && !/[\s(\[{"'«—–]/.test(text[start - 1])) continue;
+      const clean = trimTrailingUrlPunct(match[0]);
+      if (!clean) continue;
+      const href = HTTP_SCHEME_RE.test(clean)
+        ? isSafeMarkdownUrl(clean)
+          ? clean
+          : null
+        : parseLocalDevHostPortUrl(clean);
+      if (!href) continue;
+      if (start > cursor) parent.append(text.slice(cursor, start));
+      const linkEl = document.createElement("a");
+      linkEl.setAttribute("href", href);
+      linkEl.textContent = clean;
+      parent.append(linkEl);
+      cursor = start + clean.length;
+    }
+    if (cursor < text.length) parent.append(text.slice(cursor));
+  }
+
   function appendMarkdownInlines(parent, text, inLink) {
     let buf = "";
     const flushText = () => {
       if (buf.length > 0) {
-        parent.append(buf);
+        appendPlainTextWithAutolinks(parent, buf, inLink);
         buf = "";
       }
     };
@@ -1187,7 +1257,16 @@
           }
           const codeEl = document.createElement("code");
           codeEl.textContent = rawCode;
-          parent.append(codeEl);
+          const codeHref = !inLink ? extractInlineCodeLinkUrl(rawCode) : null;
+          if (codeHref) {
+            const linkEl = document.createElement("a");
+            linkEl.setAttribute("href", codeHref);
+            linkEl.className = "utterance__code-link";
+            linkEl.append(codeEl);
+            parent.append(linkEl);
+          } else {
+            parent.append(codeEl);
+          }
           i = closeAt + tickLen;
           continue;
         }

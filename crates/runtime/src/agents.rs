@@ -255,6 +255,98 @@ pub async fn post_reset_agent_browser_profile(
     }
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BrowserNavigateRequest {
+    pub url: String,
+}
+
+const MAX_BROWSER_NAVIGATE_URL_BYTES: usize = 4_096;
+
+/// `POST /api/agents/{id}/browser/navigate` — focus the agent's isolated Chromium window and
+/// navigate it to an explicit HTTP(S) URL clicked by the operator in the UI.
+///
+/// Enforces the same SSRF & reserved-port guardrail as agent `browser_navigate` tool calls.
+pub async fn post_navigate_agent_browser(
+    State(state): State<RuntimeApiState>,
+    ApiPath(agent_id): ApiPath<String>,
+    raw_body: Bytes,
+) -> impl IntoResponse {
+    let body: BrowserNavigateRequest = match parse_json_body(&raw_body) {
+        Ok(parsed) => parsed,
+        Err(resp) => return *resp,
+    };
+    let url = body.url.trim();
+    if url.is_empty() || url.len() > MAX_BROWSER_NAVIGATE_URL_BYTES {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_browser_url",
+            "A valid HTTP(S) URL is required.",
+        );
+    }
+    let lower = url.to_ascii_lowercase();
+    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_browser_url",
+            "Only http:// and https:// URLs can be opened in the embedded browser.",
+        );
+    }
+    if crate::permissions::engine::is_forbidden_browser_url(url) {
+        return api_error(
+            StatusCode::FORBIDDEN,
+            "forbidden_browser_url",
+            "Navigation to local files, reserved internal services, or cloud metadata endpoints is blocked. For local dev previews, use http(s)://localhost:<port>, http(s)://127.0.0.1:<port>, or http(s)://[::1]:<port> on a port in 1024-65535 excluding reserved ports (3000, 5900, 8080, 8443, 8931, 9222).",
+        );
+    }
+
+    let check_id = agent_id.clone();
+    let agent = match state
+        .call_store(move |store| store.get_agent(&check_id))
+        .await
+    {
+        Ok(agent) => agent,
+        Err(err) => return store_error_response(err),
+    };
+
+    let Some(mcp_client) = state.mcp_transport_client() else {
+        return api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "browser_unavailable",
+            "Browser MCP sidecar is not configured or not connected.",
+        );
+    };
+
+    if let Err(err) = state
+        .ensure_agent_workspace_dir(&agent_id, Some(agent.sandbox_uid))
+        .await
+    {
+        tracing::warn!(
+            agent_id = %agent_id,
+            error = %err,
+            "agent.browser_navigate.workspace_dir_provision_failed"
+        );
+    }
+
+    match mcp_client.navigate_agent_browser(&agent_id, url).await {
+        Ok(tab) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": true,
+                "agent_id": agent_id,
+                "url": tab.as_ref().map(|t| t.url.as_str()).unwrap_or(url),
+                "title": tab.as_ref().map(|t| t.title.as_str()).unwrap_or(""),
+            })),
+        )
+            .into_response(),
+        Err(detail) => api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "browser_navigate_failed",
+            &detail,
+        ),
+    }
+}
+
 /// `GET /api/threads/{id}/whispers` — private peer PMs of a canal, oldest first.
 pub async fn list_thread_whispers(
     State(state): State<RuntimeApiState>,

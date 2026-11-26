@@ -25,13 +25,221 @@ pub fn render_markdown(source: &str) -> String {
     let options =
         Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
     let mut links = Vec::new();
+    let mut in_code_block = false;
     let events = Parser::new_ext(source, options)
-        .filter_map(|event| sanitize(event, &mut links))
+        .flat_map(|event| match sanitize(event, &mut links) {
+            Some(clean) => linkify_event(clean, &links, &mut in_code_block),
+            None => Vec::new(),
+        })
         .flat_map(wrap_table)
         .flat_map(wrap_code_block);
     let mut out = String::with_capacity(source.len().saturating_mul(3) / 2);
     html::push_html(&mut out, events);
     out
+}
+
+fn escape_html_attr(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '"' => out.push_str("&quot;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn parse_local_dev_host_port_url(candidate: &str) -> Option<String> {
+    let authority = candidate.split(['/', '?', '#']).next().unwrap_or("");
+    let port_str = if let Some(rest) = authority.strip_prefix("[::1]:") {
+        rest
+    } else if let Some((host, port)) = authority.split_once(':') {
+        if !(host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1") {
+            return None;
+        }
+        port
+    } else {
+        return None;
+    };
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let port: u16 = port_str.parse().ok()?;
+    if port == 0 {
+        return None;
+    }
+    let full = format!("http://{candidate}");
+    is_safe_url(&full).then_some(full)
+}
+
+/// If an inline code span contains a standalone safe HTTP(S) URL (or local dev `host:port`),
+/// return the normalized target `href` so clicking the code chip opens it directly in Browser.
+fn extract_inline_code_link_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        let after = trimmed
+            .split_once("://")
+            .map(|(_, rest)| rest)
+            .unwrap_or("");
+        let host = after.split(['/', '?', '#']).next().unwrap_or("");
+        if !host.is_empty() && is_safe_url(trimmed) {
+            return Some(trimmed.to_string());
+        }
+        return None;
+    }
+    parse_local_dev_host_port_url(trimmed)
+}
+
+fn is_url_boundary_before(ch: char) -> bool {
+    ch.is_whitespace() || matches!(ch, '(' | '[' | '{' | '<' | '"' | '\'' | '«' | '—' | '–')
+}
+
+fn trim_trailing_url_punctuation(token: &str) -> &str {
+    let mut end = token.len();
+    while end > 0 {
+        let slice = &token[..end];
+        let Some(last) = slice.chars().next_back() else {
+            break;
+        };
+        let strip = match last {
+            '.' | ',' | ';' | ':' | '!' | '?' | '»' | '"' | '\'' | '…' => true,
+            ')' => slice.matches(')').count() > slice.matches('(').count(),
+            ']' => slice.matches(']').count() > slice.matches('[').count(),
+            '}' => slice.matches('}').count() > slice.matches('{').count(),
+            _ => false,
+        };
+        if strip {
+            end -= last.len_utf8();
+        } else {
+            break;
+        }
+    }
+    &token[..end]
+}
+
+fn find_next_bare_url(text: &str, from: usize) -> Option<(usize, usize, String)> {
+    let bytes = text.as_bytes();
+    let mut i = from;
+    while i < bytes.len() {
+        let tail = &text[i..];
+        let boundary_ok = i == 0
+            || text[..i]
+                .chars()
+                .next_back()
+                .is_some_and(is_url_boundary_before);
+        if boundary_ok {
+            let is_http = tail
+                .get(..7)
+                .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+                || tail
+                    .get(..8)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("https://"));
+            let is_local = !is_http
+                && (tail
+                    .get(..10)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("localhost:"))
+                    || tail.starts_with("127.0.0.1:")
+                    || tail.starts_with("[::1]:"));
+            if is_http || is_local {
+                let raw_len = tail
+                    .find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\''))
+                    .unwrap_or(tail.len());
+                let raw_tok = &tail[..raw_len];
+                let clean = trim_trailing_url_punctuation(raw_tok);
+                let href = if is_http {
+                    let after = clean.split_once("://").map(|(_, r)| r).unwrap_or("");
+                    let host = after.split(['/', '?', '#']).next().unwrap_or("");
+                    (!host.is_empty() && is_safe_url(clean)).then(|| clean.to_string())
+                } else {
+                    parse_local_dev_host_port_url(clean)
+                };
+                if let Some(target_url) = href {
+                    return Some((i, i + clean.len(), target_url));
+                }
+            }
+        }
+        let step = tail.chars().next().map_or(1, char::len_utf8);
+        i += step;
+    }
+    None
+}
+
+fn linkify_event<'a>(
+    event: Event<'a>,
+    links: &[Opened],
+    in_code_block: &mut bool,
+) -> Vec<Event<'a>> {
+    match &event {
+        Event::Start(Tag::CodeBlock(_)) => {
+            *in_code_block = true;
+            return vec![event];
+        }
+        Event::End(TagEnd::CodeBlock) => {
+            *in_code_block = false;
+            return vec![event];
+        }
+        _ => {}
+    }
+    let in_link = links.iter().any(|opened| matches!(opened, Opened::Link));
+    if in_link || *in_code_block {
+        return vec![event];
+    }
+    match event {
+        Event::Code(raw) => {
+            if let Some(href) = extract_inline_code_link_url(&raw) {
+                let open_tag = format!(
+                    "<a href=\"{}\" class=\"utterance__code-link\">",
+                    escape_html_attr(&href)
+                );
+                vec![
+                    Event::Html(CowStr::Boxed(open_tag.into_boxed_str())),
+                    Event::Code(raw),
+                    Event::Html(CowStr::Borrowed("</a>")),
+                ]
+            } else {
+                vec![Event::Code(raw)]
+            }
+        }
+        Event::Text(raw) => {
+            let mut cursor = 0usize;
+            let mut out = Vec::new();
+            while let Some((start, end, href)) = find_next_bare_url(&raw, cursor) {
+                if start > cursor {
+                    out.push(Event::Text(CowStr::Boxed(
+                        raw[cursor..start].to_string().into_boxed_str(),
+                    )));
+                }
+                let display = raw[start..end].to_string();
+                out.push(Event::Start(Tag::Link {
+                    link_type: LinkType::Autolink,
+                    dest_url: CowStr::Boxed(href.into_boxed_str()),
+                    title: CowStr::Borrowed(""),
+                    id: CowStr::Borrowed(""),
+                }));
+                out.push(Event::Text(CowStr::Boxed(display.into_boxed_str())));
+                out.push(Event::End(TagEnd::Link));
+                cursor = end;
+            }
+            if out.is_empty() {
+                vec![Event::Text(raw)]
+            } else {
+                if cursor < raw.len() {
+                    out.push(Event::Text(CowStr::Boxed(
+                        raw[cursor..].to_string().into_boxed_str(),
+                    )));
+                }
+                out
+            }
+        }
+        other => vec![other],
+    }
 }
 
 /// Wrap parsed Markdown tables in a scrollable container so `<table>` keeps `display: table`.
@@ -294,5 +502,53 @@ mod tests {
     fn image_inside_link_does_not_nest_anchors() {
         let html = render_markdown("[![alt](https://e.com/i.png)](https://e.com)");
         assert_eq!(html, "<p><a href=\"https://e.com\">alt</a></p>\n");
+    }
+
+    #[test]
+    fn inline_code_urls_and_bare_urls_become_clickable_without_affecting_code_blocks() {
+        let html = render_markdown(
+            "La webapp est lancée sur `http://localhost:8000` et aussi sur `127.0.0.1:8000/demo`.\n\
+             Voir aussi http://localhost:5173/app, (https://docs.rs/axum) et localhost:4000.\n\
+             Reste code : `NOTES.md`, `foo:8000`, `127.0.0.1`.\n\n\
+             ```bash\ncurl http://localhost:8000\n```",
+        );
+        assert!(
+            html.contains(
+                "<a href=\"http://localhost:8000\" class=\"utterance__code-link\"><code>http://localhost:8000</code></a>"
+            ),
+            "{html}"
+        );
+        assert!(
+            html.contains(
+                "<a href=\"http://127.0.0.1:8000/demo\" class=\"utterance__code-link\"><code>127.0.0.1:8000/demo</code></a>"
+            ),
+            "{html}"
+        );
+        assert!(
+            html.contains("<a href=\"http://localhost:5173/app\">http://localhost:5173/app</a>,"),
+            "{html}"
+        );
+        assert!(
+            html.contains("(<a href=\"https://docs.rs/axum\">https://docs.rs/axum</a>)"),
+            "{html}"
+        );
+        assert!(
+            html.contains("<a href=\"http://localhost:4000\">localhost:4000</a>."),
+            "{html}"
+        );
+        assert!(
+            html.contains("<code>NOTES.md</code>, <code>foo:8000</code>, <code>127.0.0.1</code>."),
+            "non-URL inline code must stay plain code: {html}"
+        );
+        assert!(
+            html.contains("<code class=\"language-bash\">curl http://localhost:8000\n</code>"),
+            "fenced code blocks must never be linkified: {html}"
+        );
+        let nested = render_markdown("[`http://localhost:8000`](http://localhost:8000)");
+        assert_eq!(
+            nested.matches("<a ").count(),
+            1,
+            "inline code already inside a link must never nest anchors: {nested}"
+        );
     }
 }

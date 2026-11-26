@@ -630,7 +630,34 @@
 
 .utterance__text--markdown a {
   color: var(--glow);
-  text-underline-offset: 0.15em;
+  text-underline-offset: 0.18em;
+  text-decoration-thickness: 1px;
+  cursor: pointer;
+  transition: color 160ms var(--ease-out);
+}
+
+.utterance__text--markdown a:hover {
+  color: color-mix(in srgb, var(--glow) 78%, #ffffff);
+}
+
+.utterance__text--markdown a.utterance__code-link {
+  text-decoration: none;
+}
+
+.utterance__text--markdown a.utterance__code-link > code {
+  color: var(--glow);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--glow) 28%, transparent);
+  transition:
+    background-color 160ms var(--ease-out),
+    box-shadow 160ms var(--ease-out),
+    color 160ms var(--ease-out);
+}
+
+.utterance__text--markdown a.utterance__code-link:hover > code,
+.utterance__text--markdown a.utterance__code-link:focus-visible > code {
+  color: #ffffff;
+  background: color-mix(in srgb, var(--glow) 22%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--glow) 60%, transparent);
 }
 
 .utterance__text--markdown code {

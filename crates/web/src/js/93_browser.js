@@ -118,10 +118,23 @@
     if (typeof syncOrbitPause === "function") syncOrbitPause();
     $("[data-circles-browser]")?.setAttribute("data-tool-open", "");
     syncBrowserFrame(true, false);
-    await Promise.all([
-      refreshBrowser({ agent: preferredAgent }),
-      switchCosmosToAgent(preferredAgent),
-    ]);
+    if (opts.url && preferredAgent) {
+      const navPath = `/api/agents/${encodeURIComponent(preferredAgent)}/browser/navigate`;
+      const [navRes] = await Promise.all([
+        postJson(navPath, { url: opts.url }),
+        switchCosmosToAgent(preferredAgent),
+      ]);
+      const notice = !navRes.ok
+        ? (navRes.json && (navRes.json.detail || navRes.json.message || navRes.json.error)) ||
+          "Could not open URL in browser."
+        : "";
+      await refreshBrowser({ agent: preferredAgent, notice });
+    } else {
+      await Promise.all([
+        refreshBrowser({ agent: preferredAgent }),
+        switchCosmosToAgent(preferredAgent),
+      ]);
+    }
   }
 
   function closeBrowserModal(moveFocus = true) {
@@ -172,6 +185,37 @@
           event.preventDefault();
           await openBrowserModal({ agent });
           return;
+        }
+      }
+
+      const chatLink = target.closest(".utterance__text--markdown a[href]");
+      if (
+        chatLink &&
+        !event.metaKey &&
+        !event.ctrlKey &&
+        !event.shiftKey &&
+        !event.altKey &&
+        event.button === 0
+      ) {
+        const rawHref = (chatLink.getAttribute("href") || "").trim();
+        if (rawHref) {
+          let parsed = null;
+          try {
+            parsed = new URL(rawHref, window.location.href);
+          } catch (_) {
+            parsed = null;
+          }
+          if (
+            parsed &&
+            (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+            parsed.origin !== window.location.origin
+          ) {
+            const article = chatLink.closest("article[data-assistant-agent-id]");
+            const agent = article ? article.getAttribute("data-assistant-agent-id") || "" : "";
+            event.preventDefault();
+            await openBrowserModal({ agent, url: parsed.href });
+            return;
+          }
         }
       }
 

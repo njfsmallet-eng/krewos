@@ -1437,6 +1437,100 @@ impl McpTransportClient {
             .or_else(|| live_tabs.iter().find(|t| t.current).cloned()))
     }
 
+    /// Navigate `agent_id`'s isolated browser window directly to `url` (raising & focusing its
+    /// X11 window) on behalf of an explicit human click in the UI.
+    ///
+    /// Callers MUST validate `url` against [`crate::permissions::engine::is_forbidden_browser_url`]
+    /// before invoking this method.
+    pub async fn navigate_agent_browser(
+        &self,
+        agent_id: &str,
+        url: &str,
+    ) -> Result<Option<crate::browser_tabs::BrowserTabEntry>, String> {
+        let agent_id = agent_id.trim();
+        let url = url.trim();
+        if agent_id.is_empty() {
+            return Err("Agent ID is required.".to_string());
+        }
+        if url.is_empty() {
+            return Err("Target URL is required.".to_string());
+        }
+        let Some(server) = self
+            .servers
+            .iter()
+            .find(|s| server_advertises_tool(s, "browser_navigate"))
+        else {
+            return Err("Browser MCP sidecar is not configured or not connected.".to_string());
+        };
+
+        let nav_timeout = Some(Duration::from_secs(15));
+        let ui_timeout = Some(Duration::from_secs(4));
+        let agent_lock = server.browser_agent_lock(agent_id);
+        let _agent_guard = tokio::time::timeout(Duration::from_secs(5), agent_lock.lock())
+            .await
+            .map_err(|_| "Agent browser is currently busy; try again in a moment.".to_string())?;
+
+        let nav_args = scoped_internal_browser_args(json!({ "url": url }), agent_id, true, None);
+        let nav_res = match self
+            .call_internal_tool(server, "browser_navigate", nav_args, nav_timeout, None)
+            .await
+        {
+            Ok(v) => v,
+            Err(first_err) => {
+                if let Some(remote) = server.remote.as_ref() {
+                    remote.transport_dead_flag.store(true, Ordering::SeqCst);
+                    server.with_browser_tabs(|s| s.reset());
+                    self.call_internal_tool(
+                        server,
+                        "browser_navigate",
+                        scoped_internal_browser_args(json!({ "url": url }), agent_id, true, None),
+                        nav_timeout,
+                        None,
+                    )
+                    .await
+                    .map_err(|(_, detail)| format!("Could not navigate browser: {detail}"))?
+                } else {
+                    return Err(format!("Could not navigate browser: {}", first_err.1));
+                }
+            }
+        };
+        if nav_res
+            .get("isError")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            let detail = mcp_result_to_llm_text(&nav_res);
+            let brief = detail
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .unwrap_or("Navigation failed in browser.");
+            return Err(brief.to_string());
+        }
+
+        if server_advertises_tool(server, BROWSER_TABS_TOOL_NAME)
+            && let Ok(list_val) = self
+                .call_internal_tool(
+                    server,
+                    BROWSER_TABS_TOOL_NAME,
+                    scoped_internal_browser_args(json!({ "action": "list" }), agent_id, true, None),
+                    ui_timeout,
+                    None,
+                )
+                .await
+        {
+            let live_tabs = parse_browser_tabs(&mcp_result_to_llm_text(&list_val));
+            server.with_browser_tabs(|s| s.record_active_tab_for_agent(agent_id, &live_tabs));
+            return Ok(live_tabs
+                .iter()
+                .find(|t| t.current)
+                .or_else(|| live_tabs.first())
+                .cloned());
+        }
+
+        Ok(None)
+    }
+
     /// Wipe `agent_id`'s isolated browser profile (cookies, sessions, saved passwords, and tabs)
     /// and restart a clean `about:blank` browser window focused for `agent_id`.
     pub async fn reset_agent_browser_profile(

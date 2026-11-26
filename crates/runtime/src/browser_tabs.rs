@@ -606,6 +606,25 @@ impl BrowserTabState {
             .reconcile(live_tabs);
     }
 
+    /// Mark `agent_id`'s window as initialized and claim the currently active tab in `live_tabs`
+    /// (used after direct UI navigation so a subsequent `focus_agent_browser_tab` never mistakes
+    /// the freshly navigated tab for an orphan from a prior session).
+    pub fn record_active_tab_for_agent(&mut self, agent_id: &str, live_tabs: &[BrowserTabEntry]) {
+        let win = self.windows.entry(agent_id.to_string()).or_default();
+        win.initialized = true;
+        win.known_tab_count = Some(live_tabs.len());
+        if let Some(active) = live_tabs
+            .iter()
+            .find(|t| t.current)
+            .or_else(|| live_tabs.first())
+        {
+            win.slot = Some(AgentTabSlot {
+                index: active.index,
+                last_known_url: active.url.clone(),
+            });
+        }
+    }
+
     /// Reconcile against `live_tabs` and decide how to prepare `agent_id`'s tab in its isolated window.
     pub fn plan_ensure_agent_tab(
         &mut self,
@@ -662,6 +681,28 @@ impl BrowserTabState {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn record_active_tab_for_agent_marks_initialized_and_prevents_orphan_cleanup() {
+        let mut state = BrowserTabState::new();
+        let navigated = vec![BrowserTabEntry {
+            index: 0,
+            current: true,
+            title: "La Saucissomatique 3000".into(),
+            url: "http://localhost:8000/".into(),
+            crashed: false,
+        }];
+        state.record_active_tab_for_agent("live-coder", &navigated);
+        assert_eq!(
+            state.plan_initial_orphan_cleanup_for_agent("live-coder", &navigated),
+            None,
+            "freshly navigated tab must not be treated as an orphan on subsequent focus"
+        );
+        assert_eq!(
+            state.plan_ensure_agent_tab("live-coder", &navigated),
+            EnsureTabPlan::AlreadyCurrent { index: 0 }
+        );
+    }
 
     fn tab(index: usize, current: bool, title: &str, url: &str) -> BrowserTabEntry {
         BrowserTabEntry {

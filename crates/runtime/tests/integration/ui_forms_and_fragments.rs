@@ -712,3 +712,61 @@ async fn ui_plan_fragment_renders_active_working_plan_scrubs_secrets_and_hides_w
     assert!(cleared_reply.body.contains("hidden"));
     assert!(!cleared_reply.body.contains("data-working-plan-card"));
 }
+
+#[tokio::test]
+async fn api_browser_navigate_enforces_ssrf_guard_and_accepts_local_dev_ports() {
+    let db = store("api-browser-nav");
+    let agent = db.create_agent("Navigator").expect("agent");
+    let state = RuntimeApiState::new(RuntimeEventBus::new()).with_attached_sqlite_store(db);
+    let router = app(&state);
+
+    let post_nav = |url: &str| {
+        let router = router.clone();
+        let uri = format!("/api/agents/{}/browser/navigate", agent.id);
+        let payload = serde_json::json!({ "url": url }).to_string();
+        async move {
+            let resp = router
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(payload))
+                        .expect("request"),
+                )
+                .await
+                .expect("oneshot");
+            let status = resp.status();
+            let bytes = resp.into_body().collect().await.expect("body").to_bytes();
+            let body = String::from_utf8_lossy(&bytes).into_owned();
+            (status, body)
+        }
+    };
+
+    // 1. Non-HTTP(S) scheme rejected with 400
+    let (st_bad, body_bad) = post_nav("javascript:alert(1)").await;
+    assert_eq!(st_bad, StatusCode::BAD_REQUEST, "{body_bad}");
+    assert!(body_bad.contains("invalid_browser_url"), "{body_bad}");
+
+    // 2. Reserved internal ports & metadata rejected with 403
+    for blocked in [
+        "http://127.0.0.1:3000/api/vault",
+        "http://localhost:8080/ca.crt",
+        "https://localhost:8443/",
+        "http://127.0.0.1:8931/mcp",
+        "http://169.254.169.254:8000/",
+        "http://krewos.localhost:8000/",
+    ] {
+        let (st, body) = post_nav(blocked).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{blocked} -> {body}");
+        assert!(
+            body.contains("forbidden_browser_url"),
+            "{blocked} -> {body}"
+        );
+    }
+
+    // 3. Valid local dev port passes SSRF guard (returns 503 browser_unavailable without sidecar)
+    let (st_dev, body_dev) = post_nav("http://localhost:8000/").await;
+    assert_eq!(st_dev, StatusCode::SERVICE_UNAVAILABLE, "{body_dev}");
+    assert!(body_dev.contains("browser_unavailable"), "{body_dev}");
+}
