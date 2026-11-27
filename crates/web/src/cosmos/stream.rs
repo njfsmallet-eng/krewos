@@ -539,6 +539,9 @@ fn working_plan_card(
     let objective = plan.objective.trim().to_string();
     let show_objective_in_body = !objective.is_empty() && objective != headline;
     let count_label = (total > 0).then(|| format!("{done}/{total}"));
+    let verified_count = plan.verified_facts.len();
+    let verified_badge_label = (verified_count > 0).then(|| format!("{verified_count} verified"));
+    let has_meta = count_label.is_some() || verified_badge_label.is_some();
     let agent_badge = show_agent_name.then(|| bootstrap.display_name(&plan.agent_id));
     let base_style = speaker_style(bootstrap, &plan.agent_id);
     let style = if base_style.is_empty() {
@@ -588,6 +591,34 @@ fn working_plan_card(
         })
         .collect_view();
     let has_steps = !plan.steps.is_empty();
+    let has_verified_facts = !plan.verified_facts.is_empty();
+    let verified_facts_view = plan
+        .verified_facts
+        .iter()
+        .map(|fact| {
+            let key = fact.key.clone();
+            let value = fact.value.clone();
+            let badge = fact.badge.clone();
+            let ok_attr = if fact.ok { "true" } else { "false" };
+            let step_tag = fact
+                .step_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| format!("[{s}] "));
+            view! {
+                <li class="working-plan__fact" data-fact-ok=ok_attr>
+                    <span class="working-plan__fact-kv">
+                        {step_tag.map(|st| view! { <span class="working-plan__fact-step">{st}</span> })}
+                        <span class="working-plan__fact-key">{key}</span>
+                        <span class="working-plan__fact-eq">" = "</span>
+                        <span class="working-plan__fact-val">{value}</span>
+                    </span>
+                    <span class="working-plan__fact-badge">{badge}</span>
+                </li>
+            }
+        })
+        .collect_view();
     let agent_id = plan.agent_id.clone();
     let updated_at = plan.updated_at.clone();
 
@@ -606,12 +637,17 @@ fn working_plan_card(
                     <span class="working-plan__agent">{name}</span>
                 })}
                 <span class="working-plan__headline">{headline}</span>
-                {count_label.map(|label| view! {
+                {has_meta.then(|| view! {
                     <span class="working-plan__meta">
-                        <span class="working-plan__bar" aria-hidden="true">
-                            <span class="working-plan__bar-fill"></span>
-                        </span>
-                        <span class="working-plan__count" data-plan-count>{label}</span>
+                        {verified_badge_label.map(|vlabel| view! {
+                            <span class="working-plan__facts-pill" data-plan-facts-count>{vlabel}</span>
+                        })}
+                        {count_label.map(|label| view! {
+                            <span class="working-plan__bar" aria-hidden="true">
+                                <span class="working-plan__bar-fill"></span>
+                            </span>
+                            <span class="working-plan__count" data-plan-count>{label}</span>
+                        })}
                     </span>
                 })}
                 <svg
@@ -646,6 +682,9 @@ fn working_plan_card(
                 })}
                 {has_steps.then(|| view! {
                     <ol class="working-plan__steps" role="list">{steps}</ol>
+                })}
+                {has_verified_facts.then(|| view! {
+                    <ul class="working-plan__facts" data-plan-facts role="list">{verified_facts_view}</ul>
                 })}
                 {has_notes.then(|| view! {
                     <p class="working-plan__notes" data-plan-notes>{notes}</p>

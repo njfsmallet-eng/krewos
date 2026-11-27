@@ -174,7 +174,13 @@ pub fn evaluate_tool_call(input: &PolicyEvalInput<'_>) -> PolicyEvaluation {
 
     if matches!(
         input.tool_name,
-        "stay_silent" | "send_to_agent" | "send_dm_to_user" | "request_secret"
+        "stay_silent"
+            | "send_to_agent"
+            | "send_dm_to_user"
+            | "request_secret"
+            | "update_plan"
+            | "search_thread_history"
+            | "read_tool_archive"
     ) {
         return allow_core_tool(
             PermissionVector::Workspace,

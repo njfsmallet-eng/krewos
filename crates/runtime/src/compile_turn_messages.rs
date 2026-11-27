@@ -177,6 +177,69 @@ pub const THREAD_SUMMARY_SYSTEM_PREFIX: &str = "Thread summary:\n";
 /// Placeholder substituted inside compacted older tool results when a multi-step tool loop exceeds budget.
 pub const TOOL_OUTPUT_TRIMMED_PLACEHOLDER: &str = "[tool output trimmed for context budget]";
 
+/// Number of most recent tool-loop rounds whose `tool_results` stay verbatim before archive pruning.
+pub const RECENT_INTACT_TOOL_ROUNDS: usize = 2;
+
+/// Minimum character/byte size above which an older digested tool output is replaced by a compact
+/// SQLite `tool_archives` stub.
+pub const PRUNED_TOOL_RESULT_THRESHOLD_CHARS: usize = 1_200;
+
+const PRUNED_TOOL_HEAD_PREVIEW_CHARS: usize = 160;
+const PRUNED_TOOL_TAIL_PREVIEW_CHARS: usize = 120;
+
+fn flat_micro_preview(raw: &str, head_chars: usize, tail_chars: usize) -> String {
+    let flat = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let total = flat.chars().count();
+    if total <= head_chars + tail_chars + 8 {
+        return flat;
+    }
+    let head: String = flat.chars().take(head_chars).collect();
+    let tail: String = flat
+        .chars()
+        .skip(total.saturating_sub(tail_chars))
+        .collect();
+    format!("{head} ... {tail}")
+}
+
+/// Replace an oversized older `tool_result` with a deterministic 1-line stub referencing its
+/// persisted `tool_archives` row (`call_id`) and reminding the model to rely on `Verified facts`
+/// or `read_tool_archive` rather than re-running discovery commands.
+pub fn prune_digested_tool_output(call_id: Option<&str>, content: &str) -> String {
+    if content.len() <= PRUNED_TOOL_RESULT_THRESHOLD_CHARS {
+        return content.to_string();
+    }
+    let cid = call_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("?");
+    let parsed_json = serde_json::from_str::<serde_json::Value>(content).ok();
+    let exit_part = parsed_json
+        .as_ref()
+        .and_then(|v| v.get("exit_code"))
+        .and_then(serde_json::Value::as_i64)
+        .map(|code| format!(", exit={code}"))
+        .unwrap_or_default();
+    let body_for_stats = parsed_json
+        .as_ref()
+        .and_then(|v| {
+            v.get("stdout")
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.is_empty())
+                .or_else(|| v.get("text").and_then(serde_json::Value::as_str))
+        })
+        .unwrap_or(content);
+    let total_chars = content.chars().count();
+    let total_lines = body_for_stats.lines().count().max(1);
+    let preview = flat_micro_preview(
+        body_for_stats,
+        PRUNED_TOOL_HEAD_PREVIEW_CHARS,
+        PRUNED_TOOL_TAIL_PREVIEW_CHARS,
+    );
+    format!(
+        "[Output archived in SQLite as call_id={cid:?} ({total_chars} chars, {total_lines} lines{exit_part}) — Extracted facts stay pinned in Verified facts; call read_tool_archive(call_id={cid:?}, query=\"...\") only if specific raw lines are needed. Preview: {preview}]"
+    )
+}
+
 /// Shrink an oversized older tool output to a UTF-8-safe head + tail preview with explicit omitted
 /// volume metadata so reasoning models retain discovered identifiers and exit summaries even when
 /// raw tool dumps are compacted.
@@ -266,8 +329,78 @@ pub fn rebuild_tool_loop_messages_with_pinned_tail(
     max_chars: usize,
     pinned_non_system_tail: usize,
 ) -> Vec<ChatCompletionMessage> {
+    rebuild_tool_loop_messages_with_archive_pruning(
+        base_messages,
+        rounds,
+        max_chars,
+        pinned_non_system_tail,
+        false,
+    )
+}
+
+/// Rebuild the prompt message list for a subsequent tool-loop step (`step > 0`), optionally
+/// applying proactive asymmetric pruning on older digested tool outputs backed by `tool_archives`.
+///
+/// When `archive_pruning_enabled` is `true`, any oversized tool output (`> 1,200` chars) that is:
+/// - strictly older than the last `RECENT_INTACT_TOOL_ROUNDS` (2) rounds, OR
+/// - from a round strictly preceding an `update_plan` checkpoint round
+///
+/// is immediately replaced with [`prune_digested_tool_output`] so verbose infrastructure dumps
+/// never drown model attention across multi-step discovery & implementation loops.
+pub fn rebuild_tool_loop_messages_with_archive_pruning(
+    base_messages: &[ChatCompletionMessage],
+    rounds: &[ToolLoopRound],
+    max_chars: usize,
+    pinned_non_system_tail: usize,
+    archive_pruning_enabled: bool,
+) -> Vec<ChatCompletionMessage> {
     let mut base: Vec<ChatCompletionMessage> = base_messages.to_vec();
     let mut rounds: Vec<ToolLoopRound> = rounds.to_vec();
+
+    if archive_pruning_enabled && rounds.len() > 1 {
+        let last_plan_checkpoint_idx = rounds.iter().rposition(|r| {
+            r.assistant
+                .tool_calls
+                .iter()
+                .any(|tc| tc.tool_name == crate::working_plan::UPDATE_PLAN_TOOL_NAME)
+        });
+        let intact_tail_start = rounds.len().saturating_sub(RECENT_INTACT_TOOL_ROUNDS);
+        for (round_idx, round) in rounds.iter_mut().enumerate() {
+            let before_plan_checkpoint =
+                last_plan_checkpoint_idx.is_some_and(|cp_idx| round_idx < cp_idx);
+            let outside_intact_tail = round_idx < intact_tail_start;
+            if !before_plan_checkpoint && !outside_intact_tail {
+                continue;
+            }
+            for (msg_idx, tool_msg) in round.tool_results.iter_mut().enumerate() {
+                let tc_name = round
+                    .assistant
+                    .tool_calls
+                    .get(msg_idx)
+                    .map(|tc| tc.tool_name.as_str())
+                    .unwrap_or("");
+                if matches!(
+                    tc_name,
+                    crate::working_plan::UPDATE_PLAN_TOOL_NAME
+                        | crate::tool_archive_tool::READ_TOOL_ARCHIVE_TOOL_NAME
+                ) {
+                    continue;
+                }
+                let call_id = tool_msg.tool_call_id.as_deref().or_else(|| {
+                    round
+                        .assistant
+                        .tool_calls
+                        .get(msg_idx)
+                        .map(|tc| tc.call_id.as_str())
+                });
+                let pruned = prune_digested_tool_output(call_id, &tool_msg.content);
+                if pruned.len() < tool_msg.content.len() {
+                    tool_msg.content = pruned;
+                }
+            }
+        }
+    }
+
     let mut current_chars: usize = base.iter().map(|m| m.content.len()).sum::<usize>()
         + rounds.iter().map(ToolLoopRound::chars).sum::<usize>();
 
@@ -1918,5 +2051,75 @@ mod peer_trim_order_tests {
         assert_eq!(compiled[1].content, "Done.");
         assert_eq!(compiled[2].content, "Diagnostic?");
         assert!(compiled[3].content.contains("NOTES.md"));
+    }
+
+    #[test]
+    fn archive_pruning_shrinks_digested_outputs_before_plan_checkpoint_and_beyond_intact_tail() {
+        use crate::openai_compat::OpenAiCompatToolCall;
+
+        let base = vec![ChatCompletionMessage::system_user("user", "Audit VPC")];
+        let huge_aws_json = serde_json::json!({
+            "exit_code": 0,
+            "stdout": format!("HEAD_VPC_MARKER\n{}\nTAIL_VPC_MARKER", "  \"cidr\": \"10.0.1.0/24\",\n".repeat(120)),
+            "stderr": "",
+            "timed_out": false,
+            "truncated": false
+        })
+        .to_string();
+        assert!(huge_aws_json.len() > PRUNED_TOOL_RESULT_THRESHOLD_CHARS);
+
+        let round0 = ToolLoopRound {
+            assistant: ChatCompletionMessage::assistant_with_tool_calls(
+                String::new(),
+                vec![OpenAiCompatToolCall {
+                    call_id: "call-aws-7".into(),
+                    tool_name: "shell_exec".into(),
+                    arguments_json: r#"{"command":"aws ec2 describe-subnets"}"#.into(),
+                }],
+            ),
+            tool_results: vec![ChatCompletionMessage::tool_result(
+                "call-aws-7",
+                huge_aws_json.clone(),
+            )],
+        };
+        let round1_plan = ToolLoopRound {
+            assistant: ChatCompletionMessage::assistant_with_tool_calls(
+                String::new(),
+                vec![OpenAiCompatToolCall {
+                    call_id: "call-plan-8".into(),
+                    tool_name: crate::working_plan::UPDATE_PLAN_TOOL_NAME.into(),
+                    arguments_json: r#"{"action":"record_facts"}"#.into(),
+                }],
+            ),
+            tool_results: vec![ChatCompletionMessage::tool_result(
+                "call-plan-8",
+                r#"{"ok":true}"#,
+            )],
+        };
+
+        // Even with only 2 rounds (within RECENT_INTACT_TOOL_ROUNDS = 2) and plenty of char budget,
+        // `round0` precedes an `update_plan` checkpoint so its bulky stdout is immediately pruned!
+        let rebuilt = rebuild_tool_loop_messages_with_archive_pruning(
+            &base,
+            &[round0, round1_plan],
+            TOOL_LOOP_MESSAGES_MAX_CHARS,
+            1,
+            true,
+        );
+        let pruned_tool_msg = rebuilt
+            .iter()
+            .find(|m| m.tool_call_id.as_deref() == Some("call-aws-7"))
+            .expect("round0 tool_result");
+        assert!(
+            pruned_tool_msg
+                .content
+                .contains(r#"Output archived in SQLite as call_id="call-aws-7""#),
+            "unexpected pruned stub: {}",
+            pruned_tool_msg.content
+        );
+        assert!(pruned_tool_msg.content.contains("exit=0"));
+        assert!(pruned_tool_msg.content.contains("HEAD_VPC_MARKER"));
+        assert!(pruned_tool_msg.content.contains("TAIL_VPC_MARKER"));
+        assert!(pruned_tool_msg.content.len() < 800);
     }
 }

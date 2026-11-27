@@ -357,3 +357,51 @@ BEGIN
     WHERE NEW.role != 'system' AND length(trim(NEW.body)) > 0;
 END;
 
+-- Out-of-context full tool output archive (bounded ring buffer per (thread_id, agent_id)).
+CREATE TABLE IF NOT EXISTS tool_archives (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    call_id TEXT NOT NULL,
+    thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+    turn_id TEXT,
+    audit_seq INTEGER,
+    tool_name TEXT NOT NULL,
+    cmd_digest TEXT,
+    is_mutating INTEGER NOT NULL DEFAULT 0 CHECK (is_mutating IN (0, 1)),
+    ok INTEGER NOT NULL CHECK (ok IN (0, 1)),
+    exit_code INTEGER,
+    timed_out INTEGER NOT NULL DEFAULT 0 CHECK (timed_out IN (0, 1)),
+    raw_output TEXT NOT NULL,
+    char_len INTEGER NOT NULL,
+    line_count INTEGER NOT NULL,
+    truncated INTEGER NOT NULL DEFAULT 0 CHECK (truncated IN (0, 1)),
+    created_at TEXT NOT NULL,
+    UNIQUE (thread_id, agent_id, call_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_tool_archives_thread_agent_seq
+    ON tool_archives (thread_id, agent_id, seq DESC);
+
+CREATE INDEX IF NOT EXISTS idx_tool_archives_cmd_digest
+    ON tool_archives (thread_id, agent_id, cmd_digest, seq DESC)
+    WHERE cmd_digest IS NOT NULL;
+
+-- Runtime-attested verified facts scoped to (thread_id, agent_id).
+CREATE TABLE IF NOT EXISTS agent_verified_facts (
+    thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+    fact_key TEXT NOT NULL,
+    fact_value TEXT NOT NULL,
+    step_id TEXT,
+    source_call_id TEXT NOT NULL,
+    source_seq INTEGER,
+    source_tool_name TEXT NOT NULL,
+    source_ok INTEGER NOT NULL CHECK (source_ok IN (0, 1)),
+    source_exit_code INTEGER,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (thread_id, agent_id, fact_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_agent_verified_facts_thread_agent
+    ON agent_verified_facts (thread_id, agent_id, updated_at ASC);
+

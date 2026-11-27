@@ -893,6 +893,7 @@ pub async fn post_api_approval_approve(
             &bg_req.agent_id,
             Some(&bg_req.thread_id),
             bg_req.turn_id.as_deref(),
+            req_audit_seq,
             &bg_req.call_id,
             &bg_req.tool_name,
             &effective_args,
@@ -907,7 +908,7 @@ pub async fn post_api_approval_approve(
             res = exec_fut => Some(res),
         };
 
-        let Some((exec_ok, exec_summary, audit_summary)) = outcome else {
+        let Some((exec_ok, exec_summary, audit_summary, archive_entry)) = outcome else {
             state_for_bg
                 .terminal_manager()
                 .abort_running_exec_runs_for_agent(&bg_req.agent_id);
@@ -936,7 +937,7 @@ pub async fn post_api_approval_approve(
             return;
         };
 
-        if let Some(seq) = req_audit_seq {
+        if req_audit_seq.is_some() || archive_entry.is_some() {
             let audit_outcome = if exec_ok {
                 ToolAuditOutcome::Executed
             } else {
@@ -945,15 +946,21 @@ pub async fn post_api_approval_approve(
             let edited_args_for_audit = is_edited.then_some(scrubbed_args_for_audit);
             let _ = state_for_bg
                 .call_store(move |store| {
-                    store.finish_tool_audit_with_details(
-                        seq,
-                        audit_outcome,
-                        Some(exec_ok),
-                        None,
-                        None,
-                        Some(&audit_summary),
-                        edited_args_for_audit.as_ref(),
-                    )
+                    if let Some(seq) = req_audit_seq {
+                        store.finish_tool_audit_with_details(
+                            seq,
+                            audit_outcome,
+                            Some(exec_ok),
+                            None,
+                            None,
+                            Some(&audit_summary),
+                            edited_args_for_audit.as_ref(),
+                        )?;
+                    }
+                    if let Some(ref entry) = archive_entry {
+                        let _ = store.record_tool_archive(entry);
+                    }
+                    Ok(())
                 })
                 .await;
         }
@@ -973,6 +980,7 @@ pub async fn post_api_approval_approve(
         drop(cancel_guard);
 
         let msg = PermissionResumeAction::Approved {
+            call_id: bg_req.call_id,
             tool_name: bg_req.tool_name,
             approved_args: approved_args_scrubbed,
             was_edited: is_edited,
@@ -1165,13 +1173,14 @@ async fn execute_approved_tool_call(
     agent_id: &str,
     thread_id: Option<&str>,
     turn_id: Option<&str>,
+    audit_seq: Option<u64>,
     call_id: &str,
     tool_name: &str,
     arguments: &Value,
     scrubbed_arguments: &Value,
     secrets: Vec<crate::vault::ResolvedVaultSecret>,
     redactor: &VaultRedactor,
-) -> (bool, String, String) {
+) -> (bool, String, String, Option<crate::store::NewToolArchive>) {
     let _permit = state.tool_call_permits().clone().acquire_owned().await.ok();
     let timeout_secs = state
         .turn_limits()
@@ -1201,6 +1210,7 @@ async fn execute_approved_tool_call(
             (
                 gw.last_tool_end_ok().unwrap_or(false),
                 gw.last_tool_end_result_json(),
+                gw.last_shell_archive().cloned(),
             )
         } else if tool_name == crate::terminal::TERMINAL_TOOL_NAME {
             let mut gw = Gateway::new()
@@ -1212,6 +1222,7 @@ async fn execute_approved_tool_call(
             (
                 gw.last_tool_end_ok().unwrap_or(false),
                 gw.last_tool_end_result_json(),
+                None,
             )
         } else if crate::workspace_tools::is_workspace_tool_name(tool_name) {
             let mut gw = Gateway::new()
@@ -1239,16 +1250,18 @@ async fn execute_approved_tool_call(
             (
                 gw.last_tool_end_ok().unwrap_or(false),
                 gw.last_tool_end_result_json(),
+                None,
             )
         } else if crate::routines::is_routine_tool_name(tool_name) {
             let handler = crate::routines::build_routine_tool_handler(state.clone());
-            handler(
+            let (ok, val) = handler(
                 agent_id.to_string(),
                 thread_id.map(str::to_string),
                 tool_name.to_string(),
                 arguments.clone(),
             )
-            .await
+            .await;
+            (ok, val, None)
         } else if let Some(client) = state.mcp_transport_client() {
             if crate::browser_tabs::is_agent_scoped_browser_tool(tool_name)
                 && let Some(cfg) = shell_cfg_ref
@@ -1278,18 +1291,20 @@ async fn execute_approved_tool_call(
             (
                 gw.last_tool_end_ok().unwrap_or(false),
                 gw.last_tool_end_result_json(),
+                None,
             )
         } else {
             (
                 false,
                 json!({ "error": "tool_executor_unavailable", "tool_name": tool_name }),
+                None,
             )
         }
     };
 
-    let (ok, raw_val) =
+    let (ok, raw_val, shell_archive) =
         match tokio::time::timeout(Duration::from_secs(timeout_secs), inner_fut).await {
-            Ok(pair) => pair,
+            Ok(triple) => triple,
             Err(_) => {
                 state
                     .terminal_manager()
@@ -1297,6 +1312,7 @@ async fn execute_approved_tool_call(
                 (
                     false,
                     json!({ "error": "approved_tool_timed_out", "timeout_secs": timeout_secs }),
+                    None,
                 )
             }
         };
@@ -1310,12 +1326,32 @@ async fn execute_approved_tool_call(
         &raw_val,
         redactor,
     );
-    (ok, bounded, audit_summary)
+    let shell_arch_tuple =
+        shell_archive.map(|s| (s.raw_output, s.truncated, s.exit_code, s.timed_out));
+    let archive_entry = crate::tool_context_ledger::build_tool_archive_entry(
+        thread_id,
+        turn_id,
+        agent_id,
+        call_id,
+        tool_name,
+        arguments,
+        ok,
+        false,
+        &raw_val,
+        shell_arch_tuple.as_ref(),
+        redactor,
+    )
+    .map(|mut entry| {
+        entry.audit_seq = audit_seq;
+        entry
+    });
+    (ok, bounded, audit_summary, archive_entry)
 }
 
 #[derive(Debug, Clone)]
 enum PermissionResumeAction {
     Approved {
+        call_id: String,
         tool_name: String,
         approved_args: String,
         was_edited: bool,
@@ -1361,6 +1397,7 @@ impl PermissionResumeAction {
     fn continuation_message(&self) -> String {
         match self {
             Self::Approved {
+                call_id,
                 tool_name,
                 approved_args,
                 was_edited,
@@ -1373,11 +1410,11 @@ impl PermissionResumeAction {
                 let status_label = if *ok { "succeeded" } else { "failed" };
                 if *was_edited {
                     format!(
-                        "[Permissions: operator edited `{tool_name}` arguments to {approved_args} and approved execution. Execution {status_label}: {output_summary}.{batch_note} Continue the task from this result without repeating the executed command; if another command is needed next, invoke `{tool_name}` via a real tool call (never write pause text in your reply).]"
+                        "[Permissions: operator edited `{tool_name}` (call_id=\"{call_id}\", full output archived in tool_archives) arguments to {approved_args} and approved execution. Execution {status_label}: {output_summary}.{batch_note} Record any discovered ground-truth values with `update_plan` (`source_call_id: \"{call_id}\"`) or call `read_tool_archive` if output was truncated. Continue the task from this result without repeating the executed command; if another command is needed next, invoke `{tool_name}` via a real tool call (never write pause text in your reply).]"
                     )
                 } else {
                     format!(
-                        "[Permissions: operator approved `{tool_name}` with arguments {approved_args}. Execution {status_label}: {output_summary}.{batch_note} Continue the task from this result without repeating the executed command; if another command is needed next, invoke `{tool_name}` via a real tool call (never write pause text in your reply).]"
+                        "[Permissions: operator approved `{tool_name}` (call_id=\"{call_id}\", full output archived in tool_archives) with arguments {approved_args}. Execution {status_label}: {output_summary}.{batch_note} Record any discovered ground-truth values with `update_plan` (`source_call_id: \"{call_id}\"`) or call `read_tool_archive` if output was truncated. Continue the task from this result without repeating the executed command; if another command is needed next, invoke `{tool_name}` via a real tool call (never write pause text in your reply).]"
                     )
                 }
             }

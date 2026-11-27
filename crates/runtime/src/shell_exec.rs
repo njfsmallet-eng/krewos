@@ -91,6 +91,8 @@ pub const SHELL_EXEC_TIMEOUT_SECS_MAX: u64 = 3600;
 pub const SHELL_EXEC_OUTPUT_MAX_CHARS_DEFAULT: usize = 16_000;
 pub const SHELL_EXEC_OUTPUT_MAX_CHARS_MIN: usize = 256;
 pub const SHELL_EXEC_OUTPUT_MAX_CHARS_MAX: usize = 200_000;
+/// Per-stream capture ceiling used when recording full out-of-context `tool_archives` entries.
+pub const SHELL_EXEC_ARCHIVE_STREAM_MAX_CHARS: usize = 65_536;
 pub const SHELL_EXEC_NPROC_MAX_DEFAULT: u32 = 2048;
 pub const SHELL_EXEC_NPROC_MAX_LIMIT: u32 = 65_536;
 /// Open files per sandboxed process.
@@ -607,6 +609,8 @@ pub struct SandboxCommandSpec {
     pub workspace_identity: SandboxIdentity,
     pub timeout: Duration,
     pub output_max_chars: usize,
+    /// Optional larger per-stream capture limit for out-of-context `tool_archives` storage.
+    pub archive_output_max_chars: Option<usize>,
     /// Original agent command line (for timeout hints).
     pub user_command: String,
     /// Unique marker for [`KREWOS_SHELL_EXEC_ID_ENV`] (post-timeout `/proc` sweep).
@@ -704,6 +708,7 @@ impl SandboxCommandSpec {
             workspace_identity: config.workspace_identity(),
             timeout: config.timeout,
             output_max_chars: config.output_max_chars,
+            archive_output_max_chars: None,
             user_command: command.to_string(),
             exec_id,
             marker_kill_uid,
@@ -715,6 +720,12 @@ impl SandboxCommandSpec {
             .iter()
             .find(|(key, _)| key == name)
             .map(|(_, value)| value.as_str())
+    }
+
+    /// Enable extended per-stream output capture for SQLite `tool_archives` without changing the
+    /// model-facing `output_max_chars` truncation ceiling.
+    pub fn with_archive_output_max_chars(&mut self, max_chars: usize) {
+        self.archive_output_max_chars = Some(max_chars.max(self.output_max_chars));
     }
 
     /// Inject resolved Vault secrets into the child environment (never overriding reserved keys).
@@ -1752,6 +1763,9 @@ fn brew_lock_busy_outcome() -> ShellExecOutcome {
         stderr: BREW_LOCK_BUSY_MESSAGE.to_string(),
         timed_out: false,
         truncated: false,
+        archived_stdout: None,
+        archived_stderr: None,
+        archived_truncated: false,
     }
 }
 
@@ -1796,6 +1810,14 @@ pub fn shell_exec_command_from_arguments(
         .ok_or(ShellExecRejectReason::InvalidArguments)
 }
 
+/// Returns `true` when `arguments.force_rerun` is explicitly `true`.
+pub fn shell_exec_force_rerun_from_arguments(arguments: &Value) -> bool {
+    arguments
+        .get("force_rerun")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
 /// Schema guidance for the human-facing `description` argument of `shell_exec` / `terminal` `send`.
 pub const SHELL_COMMAND_DESCRIPTION_PARAM_HINT: &str = "One short sentence, in the user's language, describing what the command does and whether it reads or changes anything. Shown to the human on approval cards.";
 
@@ -1816,6 +1838,10 @@ pub fn shell_exec_openai_tool_wire() -> Value {
                     "description": {
                         "type": "string",
                         "description": SHELL_COMMAND_DESCRIPTION_PARAM_HINT
+                    },
+                    "force_rerun": {
+                        "type": "boolean",
+                        "description": "Optional: set true only when intentionally re-running an identical read-only command to observe live external state changes (e.g. rollout polling)."
                     }
                 },
                 "required": ["command", "description"],
@@ -1834,6 +1860,9 @@ pub struct ShellExecOutcome {
     pub stderr: String,
     pub timed_out: bool,
     pub truncated: bool,
+    pub archived_stdout: Option<String>,
+    pub archived_stderr: Option<String>,
+    pub archived_truncated: bool,
 }
 
 impl ShellExecOutcome {
@@ -1852,6 +1881,24 @@ impl ShellExecOutcome {
             "timed_out": self.timed_out,
             "truncated": self.truncated,
         })
+    }
+
+    /// Combined full text (`stdout` + optional `[stderr]` section) for `tool_archives` persistence.
+    pub fn archive_text_and_truncated(&self) -> (String, bool) {
+        let out = self.archived_stdout.as_deref().unwrap_or(&self.stdout);
+        let err = self.archived_stderr.as_deref().unwrap_or(&self.stderr);
+        let arch_trunc = if self.archived_stdout.is_some() || self.archived_stderr.is_some() {
+            self.archived_truncated
+        } else {
+            self.truncated
+        };
+        let combined = match (out.is_empty(), err.is_empty()) {
+            (false, true) => out.to_string(),
+            (true, false) => format!("[stderr]\n{err}"),
+            (false, false) => format!("{out}\n[stderr]\n{err}"),
+            (true, true) => String::new(),
+        };
+        (combined, arch_trunc)
     }
 }
 
@@ -2010,7 +2057,12 @@ async fn run_sandboxed_inner(
     let on_stderr = hooks.as_mut().and_then(|h| h.on_stderr.take());
     let mut kill_rx = hooks.map(|h| h.kill_rx);
 
-    let byte_cap = spec.output_max_chars.saturating_mul(4);
+    let reader_max_chars = spec
+        .archive_output_max_chars
+        .map_or(spec.output_max_chars, |arch| {
+            arch.max(spec.output_max_chars)
+        });
+    let byte_cap = reader_max_chars.saturating_mul(4);
     let stdout = child
         .stdout
         .take()
@@ -2080,11 +2132,18 @@ async fn run_sandboxed_inner(
     // Reap background leftovers (`cmd &`) so they cannot hold the pipes open.
     drop(process_guard);
 
-    let (stdout, stdout_truncated) = collect_output(stdout, spec.output_max_chars).await;
-    let (stderr, stderr_truncated) = collect_output(stderr, spec.output_max_chars).await;
+    let (stdout, stdout_truncated, archived_stdout, arch_out_trunc) =
+        collect_output_with_archive(stdout, spec.output_max_chars, spec.archive_output_max_chars)
+            .await;
+    let (stderr, stderr_truncated, mut archived_stderr, arch_err_trunc) =
+        collect_output_with_archive(stderr, spec.output_max_chars, spec.archive_output_max_chars)
+            .await;
     let mut stderr = stderr;
     if timed_out {
         append_brew_timeout_notice(&mut stderr, &spec.user_command);
+        if let Some(ref mut arch_err) = archived_stderr {
+            append_brew_timeout_notice(arch_err, &spec.user_command);
+        }
     }
     #[cfg(unix)]
     let signal = status.signal();
@@ -2097,6 +2156,9 @@ async fn run_sandboxed_inner(
         stderr,
         timed_out,
         truncated: stdout_truncated || stderr_truncated,
+        archived_stdout,
+        archived_stderr,
+        archived_truncated: arch_out_trunc || arch_err_trunc,
     })
 }
 
@@ -2988,13 +3050,19 @@ fn capped_stream_output(buffer: &CappedOutputBuffer, max_chars: usize) -> (Strin
     }
 }
 
-/// Await a pipe reader for a short grace period, then cap to `max_chars`.
-async fn collect_output(
+/// Await a pipe reader for a short grace period, then cap to `max_chars` (plus optional `archive_max_chars`).
+async fn collect_output_with_archive(
     reader: Option<(tokio::task::JoinHandle<()>, Arc<CappedOutputBuffer>)>,
     max_chars: usize,
-) -> (String, bool) {
+    archive_max_chars: Option<usize>,
+) -> (String, bool, Option<String>, bool) {
     let Some((mut handle, buffer)) = reader else {
-        return (String::new(), false);
+        return (
+            String::new(),
+            false,
+            archive_max_chars.map(|_| String::new()),
+            false,
+        );
     };
     let drain_timed_out = match tokio::time::timeout(OUTPUT_DRAIN_GRACE, &mut handle).await {
         Ok(Ok(())) => false,
@@ -3005,7 +3073,27 @@ async fn collect_output(
         }
     };
     let (text, truncated) = capped_stream_output(&buffer, max_chars);
-    (text, truncated || drain_timed_out)
+    let (archived_text, archived_truncated) = match archive_max_chars {
+        Some(arch_max) => {
+            let (arch, arch_trunc) = capped_stream_output(&buffer, arch_max.max(max_chars));
+            (Some(arch), arch_trunc || drain_timed_out)
+        }
+        None => (None, false),
+    };
+    (
+        text,
+        truncated || drain_timed_out,
+        archived_text,
+        archived_truncated,
+    )
+}
+
+async fn collect_output(
+    reader: Option<(tokio::task::JoinHandle<()>, Arc<CappedOutputBuffer>)>,
+    max_chars: usize,
+) -> (String, bool) {
+    let (text, truncated, _, _) = collect_output_with_archive(reader, max_chars, None).await;
+    (text, truncated)
 }
 
 const ALLOWED_BREW_SUBCOMMANDS: &[&str] = &[
@@ -5151,6 +5239,9 @@ mod tests {
             stderr: String::new(),
             timed_out: false,
             truncated: false,
+            archived_stdout: None,
+            archived_stderr: None,
+            archived_truncated: false,
         };
         assert!(outcome.succeeded());
         outcome.timed_out = true;

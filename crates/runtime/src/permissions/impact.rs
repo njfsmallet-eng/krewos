@@ -7,6 +7,8 @@
 //! a known read-only form and no output is redirected to a file. Anything recognized as mutating is
 //! `Modifies`; everything else is `Unknown`.
 
+use sha2::{Digest, Sha256};
+
 use super::shell_parser::{
     ParsedSubcommand, ShellParseOutcome, git_subcommand_and_args, parse_shell_command,
     program_basename_str,
@@ -71,6 +73,170 @@ pub fn classify_shell_impact(command: &str) -> ShellImpact {
         ShellImpact::Unknown
     } else {
         ShellImpact::ReadOnly
+    }
+}
+
+/// Programs whose output inherently depends on wall-clock time, live OS process tables, or active
+/// network sockets and therefore must never be short-circuited by duplicate-probe caching.
+const VOLATILE_READ_ONLY_PROGRAMS: &[&str] = &[
+    "date",
+    "uptime",
+    "ps",
+    "pgrep",
+    "lsof",
+    "top",
+    "htop",
+    "free",
+    "df",
+    "jobs",
+    "wait",
+    "sleep",
+    "netstat",
+    "ss",
+    "ping",
+    "traceroute",
+];
+
+fn subcommand_is_volatile_live_poll(sub: &ParsedSubcommand) -> bool {
+    let base = program_basename_str(&sub.program);
+    if VOLATILE_READ_ONLY_PROGRAMS.contains(&base) {
+        return true;
+    }
+    let args = sub.argv.get(1..).unwrap_or(&[]);
+    match base {
+        "kubectl" | "oc" => {
+            let pos = positionals(args, KUBECTL_VALUE_FLAGS);
+            match pos.first().copied() {
+                Some("wait" | "events" | "logs" | "top") => true,
+                Some("rollout") => matches!(pos.get(1).copied(), Some("status")),
+                _ => false,
+            }
+        }
+        "aws" => {
+            let pos = positionals(args, AWS_VALUE_FLAGS);
+            pos.get(1).copied() == Some("wait")
+        }
+        "gh" => {
+            let pos = positionals(args, &["-R", "--repo", "--hostname"]);
+            matches!(pos.get(1).copied(), Some("watch" | "checks"))
+        }
+        "docker" | "podman" | "nerdctl" => {
+            let pos = positionals(
+                args,
+                &[
+                    "--context",
+                    "-c",
+                    "--host",
+                    "-H",
+                    "--config",
+                    "--log-level",
+                    "-l",
+                ],
+            );
+            matches!(
+                pos.first().copied(),
+                Some("stats" | "top" | "events" | "logs")
+            )
+        }
+        _ => false,
+    }
+}
+
+fn canonicalize_shell_tokens_for_digest(command: &str) -> String {
+    let opts = brush_parser::TokenizerOptions::default();
+    match brush_parser::tokenize_str_with_options(command, &opts) {
+        Ok(tokens) => {
+            let mut parts: Vec<String> = Vec::with_capacity(tokens.len());
+            for tok in tokens {
+                match tok {
+                    brush_parser::Token::Operator(op, _) => {
+                        let trimmed = op.trim();
+                        if trimmed.is_empty() {
+                            if op.contains('\n') && parts.last().is_some_and(|last| last != ";") {
+                                parts.push(";".to_string());
+                            }
+                        } else {
+                            parts.push(trimmed.to_string());
+                        }
+                    }
+                    brush_parser::Token::Word(w, _) => {
+                        parts.push(w);
+                    }
+                }
+            }
+            while parts.last().is_some_and(|p| p == ";") {
+                parts.pop();
+            }
+            parts.join(" ")
+        }
+        Err(_) => command.split_whitespace().collect::<Vec<_>>().join(" "),
+    }
+}
+
+/// Compute a deterministic `sha256:<hex>` digest for a strictly `ReadOnly`, non-volatile shell
+/// discovery probe. Returns `None` for mutating, unknown, malformed, or live-polling commands.
+#[must_use]
+pub fn canonical_readonly_probe_digest(command: &str) -> Option<String> {
+    if classify_shell_impact(command) != ShellImpact::ReadOnly {
+        return None;
+    }
+    let ShellParseOutcome::Parsed { subcommands } = parse_shell_command(command) else {
+        return None;
+    };
+    if subcommands.is_empty() || subcommands.iter().any(subcommand_is_volatile_live_poll) {
+        return None;
+    }
+    let canonical = canonicalize_shell_tokens_for_digest(command);
+    if canonical.is_empty() {
+        return None;
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(canonical.as_bytes());
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(7 + digest.len() * 2);
+    hex.push_str("sha256:");
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    Some(hex)
+}
+
+/// Conservative classifier answering whether a tool invocation can mutate local workspace files,
+/// sandbox state, or external infrastructure (used to advance the duplicate-probe invalidation watermark).
+#[must_use]
+pub fn is_tool_call_mutating(tool_name: &str, arguments: &serde_json::Value) -> bool {
+    match tool_name {
+        "shell_exec" => arguments
+            .get("command")
+            .and_then(serde_json::Value::as_str)
+            .is_none_or(|cmd| classify_shell_impact(cmd) != ShellImpact::ReadOnly),
+        "write_file" | "edit_file" => true,
+        "list_files"
+        | "search_files"
+        | "read_file"
+        | "lsp"
+        | "update_plan"
+        | "search_thread_history"
+        | "read_tool_archive"
+        | "stay_silent"
+        | "send_to_agent"
+        | "send_dm_to_user"
+        | "request_secret"
+        | "routine_list" => false,
+        "terminal" => !matches!(
+            arguments.get("action").and_then(serde_json::Value::as_str),
+            Some("list" | "read")
+        ),
+        name if name.starts_with("browser_") => !matches!(
+            name,
+            "browser_snapshot"
+                | "browser_tabs"
+                | "browser_console_messages"
+                | "browser_network_requests"
+                | "browser_take_screenshot"
+        ),
+        _ => true,
     }
 }
 
@@ -1024,5 +1190,52 @@ mod tests {
                 "cargo test",
             ],
         );
+    }
+
+    #[test]
+    fn canonical_readonly_probe_digest_normalizes_whitespace_and_skips_volatile_or_mutating() {
+        use super::{canonical_readonly_probe_digest, is_tool_call_mutating};
+        use serde_json::json;
+
+        let d1 = canonical_readonly_probe_digest("aws ec2 describe-subnets --vpc-id vpc-123")
+            .expect("readonly aws probe digest");
+        let d2 =
+            canonical_readonly_probe_digest("  aws   ec2   describe-subnets   --vpc-id   vpc-123 ")
+                .expect("whitespace-normalized digest");
+        assert_eq!(d1, d2);
+
+        let d_pipe1 =
+            canonical_readonly_probe_digest("aws ec2 describe-subnets | jq '.Subnets[0]'")
+                .expect("jq filter 0");
+        let d_pipe2 =
+            canonical_readonly_probe_digest("aws ec2 describe-subnets | jq '.Subnets[1]'")
+                .expect("jq filter 1");
+        assert_ne!(
+            d_pipe1, d_pipe2,
+            "distinct jq expressions must produce distinct digests"
+        );
+
+        assert!(canonical_readonly_probe_digest("date -u").is_none());
+        assert!(canonical_readonly_probe_digest("kubectl rollout status deploy/api").is_none());
+        assert!(canonical_readonly_probe_digest("kubectl logs pod/api-0").is_none());
+        assert!(canonical_readonly_probe_digest("aws ec2 wait instance-running").is_none());
+
+        assert!(canonical_readonly_probe_digest("aws ec2 create-subnet --vpc-id vpc-1").is_none());
+        assert!(!is_tool_call_mutating(
+            "shell_exec",
+            &json!({ "command": "aws sts get-caller-identity" })
+        ));
+        assert!(is_tool_call_mutating(
+            "shell_exec",
+            &json!({ "command": "terraform apply -auto-approve" })
+        ));
+        assert!(is_tool_call_mutating(
+            "write_file",
+            &json!({ "path": "main.tf" })
+        ));
+        assert!(!is_tool_call_mutating(
+            "read_file",
+            &json!({ "path": "main.tf" })
+        ));
     }
 }

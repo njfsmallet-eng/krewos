@@ -532,8 +532,10 @@ fn load_from_store(
             candidate_agents
                 .into_iter()
                 .filter_map(|aid| {
-                    let plan = store.get_working_plan(tid, &aid).ok()??;
-                    if plan.is_effectively_empty() {
+                    let plan_opt = store.get_working_plan(tid, &aid).ok().flatten();
+                    let facts = store.list_verified_facts(tid, &aid).unwrap_or_default();
+                    let has_plan = plan_opt.as_ref().is_some_and(|p| !p.is_effectively_empty());
+                    if !has_plan && facts.is_empty() {
                         return None;
                     }
                     let redactor_opt = redactors_by_agent.entry(aid.clone()).or_insert_with(|| {
@@ -544,27 +546,67 @@ fn load_from_store(
                     });
                     // Fail closed: if Vault decryption failed, hide raw plan text from UI.
                     let redactor = redactor_opt.as_ref()?;
-                    Some(WorkingPlanView {
-                        agent_id: plan.agent_id,
-                        objective: scrub(&plan.objective, redactor),
-                        constraints: plan
-                            .constraints
-                            .iter()
-                            .map(|c| scrub(c, redactor))
-                            .collect(),
-                        steps: plan
-                            .steps
-                            .into_iter()
-                            .map(|s| WorkingPlanStepView {
-                                id: s.id,
-                                title: scrub(&s.title, redactor),
-                                status: s.status.as_str().to_string(),
-                                note: s.note.map(|n| scrub(&n, redactor)),
-                            })
-                            .collect(),
-                        notes: scrub(&plan.notes, redactor),
-                        updated_at: plan.updated_at,
-                    })
+                    let verified_facts: Vec<krewos_web::bootstrap::VerifiedFactView> = facts
+                        .into_iter()
+                        .map(|f| {
+                            let badge = match f.source_exit_code {
+                                Some(code) => format!("exit {code}"),
+                                None if f.source_ok => "ok".to_string(),
+                                None => "failed".to_string(),
+                            };
+                            krewos_web::bootstrap::VerifiedFactView {
+                                key: scrub(&f.fact_key, redactor),
+                                value: scrub(&f.fact_value, redactor),
+                                step_id: f.step_id.map(|s| scrub(&s, redactor)),
+                                badge,
+                                ok: f.source_ok,
+                            }
+                        })
+                        .collect();
+                    let latest_fact_ts = store
+                        .list_verified_facts(tid, &aid)
+                        .ok()
+                        .and_then(|rows| rows.last().map(|r| r.updated_at.clone()))
+                        .unwrap_or_default();
+                    if let Some(plan) = plan_opt.filter(|p| !p.is_effectively_empty()) {
+                        let updated_at = if latest_fact_ts > plan.updated_at {
+                            latest_fact_ts
+                        } else {
+                            plan.updated_at
+                        };
+                        Some(WorkingPlanView {
+                            agent_id: plan.agent_id,
+                            objective: scrub(&plan.objective, redactor),
+                            constraints: plan
+                                .constraints
+                                .iter()
+                                .map(|c| scrub(c, redactor))
+                                .collect(),
+                            steps: plan
+                                .steps
+                                .into_iter()
+                                .map(|s| WorkingPlanStepView {
+                                    id: s.id,
+                                    title: scrub(&s.title, redactor),
+                                    status: s.status.as_str().to_string(),
+                                    note: s.note.map(|n| scrub(&n, redactor)),
+                                })
+                                .collect(),
+                            verified_facts,
+                            notes: scrub(&plan.notes, redactor),
+                            updated_at,
+                        })
+                    } else {
+                        Some(WorkingPlanView {
+                            agent_id: aid,
+                            objective: "Verified state".to_string(),
+                            constraints: Vec::new(),
+                            steps: Vec::new(),
+                            verified_facts,
+                            notes: String::new(),
+                            updated_at: latest_fact_ts,
+                        })
+                    }
                 })
                 .collect()
         }

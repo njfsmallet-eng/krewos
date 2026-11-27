@@ -847,3 +847,303 @@ fn p2_migration_v12_to_v13_backfills_messages_fts_and_creates_working_plans() {
     assert_eq!(hits.len(), 1);
     assert!(hits[0].body.contains("ancienne décision"));
 }
+
+#[tokio::test]
+async fn p3_verified_facts_tool_archives_pruning_and_duplicate_probe_guard() {
+    use krewos_runtime::permissions::impact::canonical_readonly_probe_digest;
+    use krewos_runtime::shell_exec::SHELL_EXEC_TOOL_NAME;
+    use krewos_runtime::store::NewToolArchive;
+    use krewos_runtime::{READ_FILE_TOOL_NAME, READ_TOOL_ARCHIVE_TOOL_NAME};
+
+    let dir = TempDir::new().expect("tempdir");
+    let ws_root = dir.path().join("workspace");
+    std::fs::create_dir_all(&ws_root).expect("ws");
+    let store = SqliteStore::open(dir.path().join("p3_verified_state.sqlite")).expect("open");
+    store.migrate().expect("migrate");
+    assert_eq!(store.schema_version().expect("version"), 14);
+
+    let agent = store.create_agent("Ash").expect("agent");
+    let thread = store
+        .find_or_create_agent_owned_thread(&agent.id)
+        .expect("dm thread");
+
+    let agent_ws = ws_root.join(&agent.id);
+    std::fs::create_dir_all(&agent_ws).expect("agent ws");
+    let secret_val = "vault-aws-session-secret-554433";
+    let mut dump_lines = Vec::new();
+    dump_lines.push("{".to_string());
+    for i in 1..=260 {
+        if i == 130 {
+            dump_lines.push(format!(
+                "  \"PrivateSubnetId\": \"subnet-0middle777\", \"SessionSecret\": \"{secret_val}\","
+            ));
+        } else if i == 131 {
+            dump_lines.push("  \"AmiId\": \"ami-04060762724eee84a\",".to_string());
+        } else {
+            dump_lines.push(format!(
+                "  \"RoutePadding_{i:03}\": \"rtb-0000000000000{i:03}\","
+            ));
+        }
+    }
+    dump_lines.push("  \"Status\": \"available\"\n}".to_string());
+    std::fs::write(agent_ws.join("infra_dump.json"), dump_lines.join("\n")).expect("write dump");
+
+    // Seed a prior succeeded ReadOnly `shell_exec` probe in `tool_archives` for `(thread, Ash)`.
+    // Note: Ash has NO `Allow` rules, so `shell_exec` defaults to `* -> Ask`.
+    store
+        .record_tool_archive(&NewToolArchive {
+            call_id: "call-aws-prior".into(),
+            thread_id: thread.id.clone(),
+            agent_id: agent.id.clone(),
+            turn_id: Some("turn-seed".into()),
+            audit_seq: Some(3),
+            tool_name: SHELL_EXEC_TOOL_NAME.into(),
+            cmd_digest: canonical_readonly_probe_digest(
+                "aws ec2 describe-subnets --vpc-id vpc-123",
+            ),
+            is_mutating: false,
+            ok: true,
+            exit_code: Some(0),
+            timed_out: false,
+            raw_output: "{\"Subnets\":[{\"SubnetId\":\"subnet-0middle777\"}]}\n".into(),
+            truncated: false,
+        })
+        .expect("seed prior shell archive");
+
+    let stub = StubByokProvider::with_sequential_replies_and_tool_batches(
+        vec![
+            // Turn 1 (5 steps: read_file -> update_plan(facts) -> read_tool_archive + dup shell_exec -> write_file -> reply)
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+            "Discovery locked in and main.tf written.".into(),
+            // Turn 2 (1 step: re-run same shell_exec AFTER write_file mutation -> must NOT short-circuit, parks on Ask!)
+            String::new(),
+        ],
+        vec![
+            // Step 0: read verbose 12 KiB infra_dump.json
+            vec![ToolCallRequest {
+                call_id: "c-read-dump".into(),
+                tool_name: READ_FILE_TOOL_NAME.into(),
+                arguments: json!({ "path": "infra_dump.json", "limit": 300 }),
+            }],
+            // Step 1: mark s1 done and pin verified facts anchored to `c-read-dump`
+            vec![ToolCallRequest {
+                call_id: "c-plan-pin".into(),
+                tool_name: UPDATE_PLAN_TOOL_NAME.into(),
+                arguments: json!({
+                    "action": "set",
+                    "objective": "Provision VPC route in Terraform",
+                    "steps": [
+                        { "id": "s1", "title": "Inspect VPC & AMI", "status": "done" },
+                        { "id": "s2", "title": "Write Terraform route", "status": "in_progress" }
+                    ],
+                    "facts": [
+                        {
+                            "key": "vpc.private_subnet",
+                            "value": format!("subnet-0middle777 {secret_val}"),
+                            "source_call_id": "c-read-dump",
+                            "step_id": "s1"
+                        },
+                        {
+                            "key": "ami.al2023",
+                            "value": "ami-04060762724eee84a",
+                            "source_call_id": "c-read-dump",
+                            "step_id": "s1"
+                        }
+                    ]
+                }),
+            }],
+            // Step 2: query `read_tool_archive` for middle line AND attempt duplicate ReadOnly `shell_exec`
+            vec![
+                ToolCallRequest {
+                    call_id: "c-read-arch".into(),
+                    tool_name: READ_TOOL_ARCHIVE_TOOL_NAME.into(),
+                    arguments: json!({
+                        "call_id": "c-read-dump",
+                        "query": "subnet-0middle777",
+                        "context_lines": 1
+                    }),
+                },
+                ToolCallRequest {
+                    call_id: "c-dup-probe".into(),
+                    tool_name: SHELL_EXEC_TOOL_NAME.into(),
+                    arguments: json!({
+                        "command": "  aws   ec2   describe-subnets   --vpc-id vpc-123 ",
+                        "description": "Re-verify subnets"
+                    }),
+                },
+            ],
+            // Step 3: mutate workspace (`write_file` advances mutation watermark!)
+            vec![ToolCallRequest {
+                call_id: "c-write-tf".into(),
+                tool_name: WRITE_FILE_TOOL_NAME.into(),
+                arguments: json!({
+                    "path": "main.tf",
+                    "content": "resource \"aws_route\" \"private\" {}\n",
+                    "overwrite": true
+                }),
+            }],
+            // Step 4: final reply for Turn 1
+            vec![],
+            // Turn 2, Step 0: run same probe AFTER `write_file` mutation -> cache invalidated, parks on Ask!
+            vec![ToolCallRequest {
+                call_id: "c-post-mutate-probe".into(),
+                tool_name: SHELL_EXEC_TOOL_NAME.into(),
+                arguments: json!({
+                    "command": "aws ec2 describe-subnets --vpc-id vpc-123",
+                    "description": "Re-check subnets after writing main.tf"
+                }),
+            }],
+        ],
+    )
+    .with_prompt_capture();
+    let probe = stub.clone();
+
+    let state = RuntimeApiState::with_server_byok_and_sqlite_store(
+        RuntimeEventBus::new(),
+        ByokCredentials::new("env-default", "sk-test"),
+        store,
+    )
+    .with_shell_exec_config(Some(ShellExecConfig::new(
+        SandboxIdentity::Inherit,
+        ws_root,
+    )))
+    .with_context_tools(true)
+    .with_ingress_stub_sequential_provider(stub);
+    let app = store_api_test_router(state.clone());
+    seed_vault_secret(&app, &agent.id, "AWS_SESSION_SECRET", secret_val).await;
+
+    let (st1, r1) = post_json(
+        &app,
+        "/api/turns",
+        json!({
+            "agent_id": agent.id,
+            "thread_id": thread.id,
+            "message": "Discover VPC state and write main.tf."
+        }),
+    )
+    .await;
+    assert_eq!(st1, StatusCode::OK, "Turn 1 failed: {r1}");
+
+    let prompts = probe.captured_prompts();
+    assert_eq!(
+        prompts.len(),
+        5,
+        "Turn 1 must complete in 5 LLM passes without parking on duplicate probe"
+    );
+
+    // At Step 2 (immediately after `update_plan`), `tail_system` MUST already project `Verified facts`
+    // AND Round 0's bulky `c-read-dump` tool output MUST be asymmetrically pruned!
+    let step2_prompt = &prompts[2];
+    let step2_plan_block = step2_prompt
+        .iter()
+        .find(|m| m.role == "system" && m.content.starts_with(WORKING_PLAN_SYSTEM_PREFIX))
+        .expect("Step 2 must immediately refresh active plan + verified facts in tail_system");
+    assert!(step2_plan_block.content.contains("Verified facts"));
+    assert!(
+        step2_plan_block
+            .content
+            .contains("[s1] vpc.private_subnet =")
+    );
+    assert!(step2_plan_block.content.contains("ami-04060762724eee84a"));
+    assert!(
+        step2_plan_block.content.contains("[verified: read_file #"),
+        "harness must stamp true tool provenance: {}",
+        step2_plan_block.content
+    );
+    assert!(step2_plan_block.content.contains("Phase guardrail:"));
+    assert!(
+        !step2_plan_block.content.contains(secret_val),
+        "Vault secret must never leak into projected Verified facts"
+    );
+
+    let pruned_dump_msg = step2_prompt
+        .iter()
+        .find(|m| m.tool_call_id.as_deref() == Some("c-read-dump"))
+        .expect("c-read-dump tool_result");
+    assert!(
+        pruned_dump_msg
+            .content
+            .contains(r#"Output archived in SQLite as call_id="c-read-dump""#),
+        "Round 0 output must be pruned after update_plan checkpoint: {}",
+        pruned_dump_msg.content
+    );
+    assert!(pruned_dump_msg.content.len() < 900);
+
+    // At Step 3, verify `read_tool_archive` returned line 131 cleanly (scrubbed) AND `c-dup-probe`
+    // was short-circuited BEFORE `Ask`!
+    let step3_prompt = &prompts[3];
+    let arch_res_raw = step3_prompt
+        .iter()
+        .find(|m| m.tool_call_id.as_deref() == Some("c-read-arch"))
+        .expect("c-read-arch result");
+    let arch_res: Value = serde_json::from_str(&arch_res_raw.content).expect("arch json");
+    assert_eq!(arch_res["ok"], json!(true));
+    assert_eq!(arch_res["matching_lines_count"], json!(1));
+    assert!(
+        arch_res["matches"]
+            .as_str()
+            .unwrap_or("")
+            .contains("subnet-0middle777")
+    );
+    assert!(!arch_res_raw.content.contains(secret_val));
+
+    let dup_res_raw = step3_prompt
+        .iter()
+        .find(|m| m.tool_call_id.as_deref() == Some("c-dup-probe"))
+        .expect("c-dup-probe result");
+    let dup_res: Value = serde_json::from_str(&dup_res_raw.content).expect("dup json");
+    assert_eq!(dup_res["deduplicated"], json!(true));
+    assert_eq!(dup_res["prior_call_id"], json!("call-aws-prior"));
+
+    // Confirm 0 pending approvals were created during Turn 1!
+    let tid_check1 = thread.id.clone();
+    let pending_after_t1 = state
+        .call_store(move |s| {
+            s.list_tool_approval_requests(
+                Some(&tid_check1),
+                Some(krewos_runtime::permissions::ToolApprovalStatus::Pending),
+                200,
+            )
+        })
+        .await
+        .expect("pending t1");
+    assert!(
+        pending_after_t1.is_empty(),
+        "duplicate ReadOnly probe must short-circuit BEFORE Ask without creating an approval card"
+    );
+
+    // Turn 2: `write_file` (`main.tf`) mutated workspace in Step 3 of Turn 1, so re-running the
+    // exact same `aws ec2 describe-subnets` command now bypasses dedup and properly parks on `Ask`!
+    let (st2, r2) = post_json(
+        &app,
+        "/api/turns",
+        json!({
+            "agent_id": agent.id,
+            "thread_id": thread.id,
+            "message": "Now re-check subnets after writing main.tf."
+        }),
+    )
+    .await;
+    assert_eq!(st2, StatusCode::OK, "Turn 2 failed: {r2}");
+
+    let tid_check2 = thread.id.clone();
+    let pending_after_t2 = state
+        .call_store(move |s| {
+            s.list_tool_approval_requests(
+                Some(&tid_check2),
+                Some(krewos_runtime::permissions::ToolApprovalStatus::Pending),
+                200,
+            )
+        })
+        .await
+        .expect("pending t2");
+    assert_eq!(
+        pending_after_t2.len(),
+        1,
+        "after a mutating tool (`write_file`), re-probing must NOT be suppressed and must park on Ask"
+    );
+    assert_eq!(pending_after_t2[0].call_id, "c-post-mutate-probe");
+}

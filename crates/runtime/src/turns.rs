@@ -2485,15 +2485,20 @@ async fn compact_thread_for_turn(
             };
             let agent_memory =
                 (!agent_memory_loaded.trim().is_empty()).then_some(agent_memory_loaded.as_str());
-            let active_plan_chars = store
+            let active_plan_doc = store
                 .get_working_plan(&plan_thread_id, &plan_agent_id)
                 .ok()
-                .flatten()
-                .and_then(|p| {
-                    crate::working_plan::render_working_plan_for_context(&p, &redactor_for_plan)
-                })
-                .map(|s| s.len())
-                .unwrap_or(0);
+                .flatten();
+            let active_facts = store
+                .list_verified_facts(&plan_thread_id, &plan_agent_id)
+                .unwrap_or_default();
+            let active_plan_chars = crate::working_plan::render_working_plan_and_facts_for_context(
+                active_plan_doc.as_ref(),
+                &active_facts,
+                &redactor_for_plan,
+            )
+            .map(|s| s.len())
+            .unwrap_or(0);
             let extra_overhead_chars = COMPACTION_STATIC_HINT_OVERHEAD_CHARS + active_plan_chars;
             let plan = if let Some(message_id) = plan_current_user_id.as_deref() {
                 plan_thread_compaction_at_turn_in_store(
@@ -2865,6 +2870,7 @@ fn compile_ingress_context(
         offer_vault_tools: state.vault_tools_enabled() && has_sqlite,
         offer_working_plan_tool: offer_context_tools,
         offer_thread_history_tool: offer_context_tools,
+        offer_tool_archive_tool: offer_context_tools,
         vault_inventory,
         routine_execution_hint: input.routine_execution_hint.as_deref(),
         available_skills,
@@ -2890,10 +2896,15 @@ fn compile_ingress_context(
     let mut active_plan = None;
     let mut tool_execution_ledger = None;
     if let (Some(store), Some(thread_id)) = (store, body.thread_id.as_deref()) {
-        if let Ok(Some(plan)) = store.get_working_plan(thread_id, agent_id) {
-            active_plan =
-                crate::working_plan::render_working_plan_for_context(&plan, &input.vault_redactor);
-        }
+        let plan_doc = store.get_working_plan(thread_id, agent_id).ok().flatten();
+        let verified_facts = store
+            .list_verified_facts(thread_id, agent_id)
+            .unwrap_or_default();
+        active_plan = crate::working_plan::render_working_plan_and_facts_for_context(
+            plan_doc.as_ref(),
+            &verified_facts,
+            &input.vault_redactor,
+        );
         let watermark_created_at: Option<&str> = compaction
             .as_ref()
             .filter(|c| !c.summary.trim().is_empty())
@@ -3310,6 +3321,20 @@ async fn execute_turn_llm(
                 let red = Arc::clone(&history_redactor);
                 Box::pin(async move {
                     crate::thread_history_tool::execute_search_thread_history_tool(
+                        &svc, &agent_id, &tid, &args, &red,
+                    )
+                    .await
+                })
+            }));
+            let archive_service = service.clone();
+            let archive_thread_id = thread_id_for_tools.clone();
+            let archive_redactor = Arc::clone(&vault_redactor_for_tools);
+            gateway = gateway.with_tool_archive_handler(Arc::new(move |agent_id, args| {
+                let svc = archive_service.clone();
+                let tid = archive_thread_id.clone();
+                let red = Arc::clone(&archive_redactor);
+                Box::pin(async move {
+                    crate::tool_archive_tool::execute_read_tool_archive_tool(
                         &svc, &agent_id, &tid, &args, &red,
                     )
                     .await
@@ -4679,6 +4704,7 @@ struct TurnHintFlags<'a> {
     offer_vault_tools: bool,
     offer_working_plan_tool: bool,
     offer_thread_history_tool: bool,
+    offer_tool_archive_tool: bool,
     vault_inventory: Option<String>,
     routine_execution_hint: Option<&'a str>,
     /// Workspace skills discovered for the acting agent (when not already active in `messages[0]`).
@@ -4726,6 +4752,9 @@ fn turn_system_hints(flags: TurnHintFlags<'_>) -> TurnSystemHints {
     }
     if flags.offer_thread_history_tool {
         trailing.push(crate::thread_history_tool::THREAD_HISTORY_TOOL_SYSTEM_HINT.to_string());
+    }
+    if flags.offer_tool_archive_tool {
+        trailing.push(crate::tool_archive_tool::TOOL_ARCHIVE_TOOL_SYSTEM_HINT.to_string());
     }
     if let Some(vault_inventory) = flags.vault_inventory {
         trailing.push(vault_inventory);

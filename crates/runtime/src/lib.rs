@@ -66,6 +66,7 @@ mod thread_messages;
 mod thread_turn_queue;
 mod threads_create;
 mod threads_mutate;
+pub mod tool_archive_tool;
 mod tool_bus;
 mod tool_call_bus;
 pub mod tool_context_ledger;
@@ -132,12 +133,14 @@ pub use agents::{
 pub use api_state::RuntimeApiState;
 pub use compile_turn_messages::{
     COMPILED_MESSAGES_MAX_CHARS, CompileTranscriptOptions, CompileTurnInput, CurrentTurnInput,
-    PeerInboxCompileInput, THREAD_HISTORY_MAX_MESSAGES, THREAD_SUMMARY_SYSTEM_PREFIX,
-    TOOL_LOOP_MESSAGES_MAX_CHARS, ToolLoopRound, TurnSystemHints, compact_tool_output_for_budget,
+    PRUNED_TOOL_RESULT_THRESHOLD_CHARS, PeerInboxCompileInput, RECENT_INTACT_TOOL_ROUNDS,
+    THREAD_HISTORY_MAX_MESSAGES, THREAD_SUMMARY_SYSTEM_PREFIX, TOOL_LOOP_MESSAGES_MAX_CHARS,
+    ToolLoopRound, TurnSystemHints, compact_tool_output_for_budget,
     compacted_tool_loop_rounds_chars, compile_turn, compile_turn_messages,
     compile_turn_messages_with_compaction, compile_would_exceed_soft_caps,
-    peer_inbox_compile_block_chars, rebuild_tool_loop_messages,
-    rebuild_tool_loop_messages_with_pinned_tail, thread_summary_system_content,
+    peer_inbox_compile_block_chars, prune_digested_tool_output, rebuild_tool_loop_messages,
+    rebuild_tool_loop_messages_with_archive_pruning, rebuild_tool_loop_messages_with_pinned_tail,
+    thread_summary_system_content,
 };
 pub use dream_ops::{
     DREAM_FACT_MAX_CHARS, DREAM_OPS_TOOL_NAME, DreamParseError, DropReason, PromptAliases,
@@ -226,12 +229,17 @@ pub use thread_history_tool::{
     SEARCH_THREAD_HISTORY_TOOL_NAME, THREAD_HISTORY_AUDIT_TOKEN, THREAD_HISTORY_TOOL_SYSTEM_HINT,
     execute_search_thread_history_tool, search_thread_history_openai_tool_wire,
 };
+pub use tool_archive_tool::{
+    READ_TOOL_ARCHIVE_TOOL_NAME, TOOL_ARCHIVE_AUDIT_TOKEN, TOOL_ARCHIVE_TOOL_SYSTEM_HINT,
+    execute_read_tool_archive_tool, read_tool_archive_openai_tool_wire,
+};
 pub use tool_bus::RuntimeEventBus;
 pub use tool_context_ledger::{
     APPROVED_TOOL_RESULT_MAX_CHARS, APPROVED_TOOL_STREAM_MAX_CHARS, MAX_TOOL_LEDGER_ENTRIES,
-    TOOL_LEDGER_MAX_CHARS, VERIFIED_TOOL_LEDGER_SYSTEM_PREFIX, cap_head_tail_with_metadata,
-    coalesce_active_system_continuations, format_bounded_approved_tool_result,
-    render_verified_tool_ledger, summarize_tool_execution_for_audit,
+    TOOL_LEDGER_MAX_CHARS, VERIFIED_TOOL_LEDGER_SYSTEM_PREFIX, build_tool_archive_entry,
+    cap_head_tail_with_metadata, coalesce_active_system_continuations,
+    format_bounded_approved_tool_result, render_verified_tool_ledger,
+    summarize_tool_execution_for_audit,
 };
 pub use turns::{
     FORBIDDEN_INGRESS_TITLE_SUBSTRINGS, INGRESS_PARENT_MESSAGE_ID, INGRESS_THREAD_TITLE_MAX_LEN,
@@ -241,9 +249,11 @@ pub use turns::{
 };
 pub use turns::{TurnIngressResult, run_turn_ingress};
 pub use working_plan::{
-    PlanStep, PlanStepStatus, UPDATE_PLAN_TOOL_NAME, WORKING_PLAN_AUDIT_TOKEN,
-    WORKING_PLAN_SYSTEM_HINT, WORKING_PLAN_SYSTEM_PREFIX, WorkingPlan, execute_working_plan_tool,
-    render_working_plan_for_context, update_plan_openai_tool_wire,
+    PlanStep, PlanStepStatus, UPDATE_PLAN_TOOL_NAME, VERIFIED_FACTS_RENDER_MAX_CHARS,
+    VERIFIED_FACTS_SECTION_HEADER, WORKING_PLAN_AUDIT_TOKEN, WORKING_PLAN_SYSTEM_HINT,
+    WORKING_PLAN_SYSTEM_PREFIX, WorkingPlan, execute_working_plan_tool, format_verified_fact_badge,
+    render_working_plan_and_facts_for_context, render_working_plan_for_context,
+    update_plan_openai_tool_wire,
 };
 pub use workspace_agents_md::{
     LoadedWorkspaceAgentsMd, WORKSPACE_AGENTS_MD_FILE_NAME, WORKSPACE_AGENTS_MD_MAX_CHARS,

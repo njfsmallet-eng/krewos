@@ -773,25 +773,60 @@ fn mcp_tool_result_max_chars(request: &OneTurnRequest) -> usize {
 fn tool_result_text_for_model(
     gateway: &Gateway,
     outcome: &GatewayOutcome,
+    call_id: &str,
     tool_name: &str,
     tool_gateway: &OneTurnToolGateway,
     mcp_result_max: usize,
+    archive_offered: bool,
 ) -> String {
     let is_mcp = tool_gateway
         .mcp_transport
         .as_ref()
         .is_some_and(|client| client.has_tool(tool_name));
-    let raw = gateway.last_tool_end_result_json();
+    let mut raw = gateway.last_tool_end_result_json();
     if is_mcp {
         let text = raw
             .get("text")
             .and_then(|v| v.as_str())
             .map(str::to_string)
             .unwrap_or_else(|| raw.to_string());
-        return truncate_mcp_tool_result_text(&text, mcp_result_max);
+        let body = if archive_offered {
+            format!("[call_id=\"{call_id}\"]\n{text}")
+        } else {
+            text
+        };
+        return truncate_mcp_tool_result_text(&body, mcp_result_max);
     }
     match outcome {
         GatewayOutcome::Executed { .. } => {
+            let is_meta_context_tool = matches!(
+                tool_name,
+                crate::working_plan::UPDATE_PLAN_TOOL_NAME
+                    | crate::tool_archive_tool::READ_TOOL_ARCHIVE_TOOL_NAME
+                    | crate::SEARCH_THREAD_HISTORY_TOOL_NAME
+            );
+            if archive_offered
+                && !is_meta_context_tool
+                && let Some(obj) = raw.as_object_mut()
+            {
+                // Providers such as the OpenAI Responses API hide the transport envelope's
+                // `call_id` from the model's visible text stream; stamping `call_id` directly in
+                // the JSON payload lets `update_plan(facts)` cite `source_call_id` in one pass.
+                obj.entry("call_id".to_string())
+                    .or_insert_with(|| Value::String(call_id.to_string()));
+                if obj.get("truncated").and_then(Value::as_bool) == Some(true) {
+                    obj.insert(
+                        "archived_call_id".into(),
+                        Value::String(call_id.to_string()),
+                    );
+                    obj.insert(
+                        "archive_hint".into(),
+                        Value::String(
+                            "Full output is archived in SQLite; call `read_tool_archive` with `call_id` to inspect omitted lines without re-running `shell_exec`.".into(),
+                        ),
+                    );
+                }
+            }
             let serialized = raw.to_string();
             if serialized.chars().count() <= mcp_result_max {
                 serialized
@@ -948,6 +983,35 @@ async fn execute_one_agent_tool(
                 return outcome;
             }
             crate::permissions::PermissionEffect::Ask => {
+                if tool_call.tool_name == SHELL_EXEC_TOOL_NAME
+                    && !crate::shell_exec::shell_exec_force_rerun_from_arguments(
+                        &tool_call.arguments,
+                    )
+                    && let Some(digest) = tool_call
+                        .arguments
+                        .get("command")
+                        .and_then(Value::as_str)
+                        .and_then(crate::permissions::impact::canonical_readonly_probe_digest)
+                    && let Some(sink) = &audit_sink
+                    && let Some(prior) = sink
+                        .find_duplicate_shell_probe(acting_agent_id, &digest)
+                        .await
+                {
+                    return short_circuit_duplicate_shell_probe(
+                        gateway,
+                        &tool_call,
+                        acting_agent_id,
+                        group_canal_thread_id,
+                        debug_turn_id,
+                        &audit_token,
+                        &audited_arguments,
+                        audit_sink.as_ref(),
+                        &prior,
+                        bus,
+                        mcp_result_max_chars,
+                    )
+                    .await;
+                }
                 let Some(thread_id) = perm_ctx.thread_id.clone() else {
                     let outcome = gateway.refuse_permission_denied(
                         &tool_call,
@@ -1146,6 +1210,35 @@ async fn execute_one_agent_tool(
         }
     }
 
+    if offered
+        && tool_call.tool_name == SHELL_EXEC_TOOL_NAME
+        && !crate::shell_exec::shell_exec_force_rerun_from_arguments(&tool_call.arguments)
+        && let Some(digest) = tool_call
+            .arguments
+            .get("command")
+            .and_then(Value::as_str)
+            .and_then(crate::permissions::impact::canonical_readonly_probe_digest)
+        && let Some(sink) = &audit_sink
+        && let Some(prior) = sink
+            .find_duplicate_shell_probe(acting_agent_id, &digest)
+            .await
+    {
+        return short_circuit_duplicate_shell_probe(
+            gateway,
+            &tool_call,
+            acting_agent_id,
+            group_canal_thread_id,
+            debug_turn_id,
+            &audit_token,
+            &audited_arguments,
+            audit_sink.as_ref(),
+            &prior,
+            bus,
+            mcp_result_max_chars,
+        )
+        .await;
+    }
+
     let audit_seq = match &audit_sink {
         None => None,
         Some(sink) => {
@@ -1211,6 +1304,7 @@ async fn execute_one_agent_tool(
     let mut live = Some(&mut live_guard);
     let call_id = tool_call.call_id.clone();
     let tool_name = tool_call.tool_name.clone();
+    let raw_arguments_for_archive = tool_call.arguments.clone();
     let mcp_client = tool_gateway.mcp_transport.as_deref();
     let per_call = per_call_wall_timeout(tool_name.as_str(), shell_exec, mcp_client);
     let max_wall = budget.effective_timeout(per_call);
@@ -1379,19 +1473,142 @@ async fn execute_one_agent_tool(
     }
     if let (Some(sink), Some(seq)) = (audit_sink.as_ref(), audit_seq) {
         let (status, ok, refusal) = audit_outcome(&outcome, timed_out, interrupted, gateway);
+        let result_json = gateway.last_tool_end_result_json();
         let summary = crate::tool_context_ledger::summarize_tool_execution_for_audit(
             &tool_name,
             &audited_arguments,
             ok.unwrap_or(false),
-            &gateway.last_tool_end_result_json(),
+            &result_json,
             gateway.vault_redactor(),
         );
+        let archive_entry = if matches!(
+            status,
+            ToolAuditOutcome::Executed | ToolAuditOutcome::Failed | ToolAuditOutcome::TimedOut
+        ) {
+            let shell_arch_tuple = gateway
+                .last_shell_archive()
+                .map(|s| (s.raw_output.clone(), s.truncated, s.exit_code, s.timed_out));
+            crate::tool_context_ledger::build_tool_archive_entry(
+                sink.thread_id(),
+                debug_turn_id,
+                acting_agent_id,
+                &call_id,
+                &tool_name,
+                &raw_arguments_for_archive,
+                ok.unwrap_or(false),
+                timed_out,
+                &result_json,
+                shell_arch_tuple.as_ref(),
+                gateway.vault_redactor(),
+            )
+        } else {
+            None
+        };
         if let Err(error) = sink
-            .finish_with_summary(seq, status, ok, refusal, Some(summary))
+            .finish_with_summary_and_archive(seq, status, ok, refusal, Some(summary), archive_entry)
             .await
         {
             tracing::warn!(error = %error, tool_name = %tool_name, "tool audit completion failed");
         }
+    }
+    outcome
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn short_circuit_duplicate_shell_probe(
+    gateway: &mut Gateway,
+    tool_call: &ToolCallRequest,
+    acting_agent_id: &str,
+    group_canal_thread_id: Option<&str>,
+    debug_turn_id: Option<&str>,
+    audit_token: &str,
+    audited_arguments: &Value,
+    audit_sink: Option<&crate::tool_policy::ToolAuditSink>,
+    prior: &crate::store::ToolArchiveMeta,
+    bus: &RuntimeEventBus,
+    mcp_result_max_chars: usize,
+) -> GatewayOutcome {
+    let audit_seq = match audit_sink {
+        None => None,
+        Some(sink) => match sink
+            .record(
+                acting_agent_id,
+                &tool_call.call_id,
+                &tool_call.tool_name,
+                audit_token,
+                ToolAuditDecision::Allowed,
+                None,
+                audited_arguments,
+            )
+            .await
+        {
+            Ok(seq) => Some(seq),
+            Err(error) => {
+                tracing::warn!(error = %error, "tool audit write failed for deduplicated probe");
+                return gateway.refuse_audit_unavailable(tool_call, audit_token);
+            }
+        },
+    };
+    let result_json = serde_json::json!({
+        "deduplicated": true,
+        "exit_code": 0,
+        "signal": Value::Null,
+        "stdout": "",
+        "stderr": "",
+        "timed_out": false,
+        "truncated": false,
+        "prior_call_id": prior.call_id,
+        "char_len": prior.char_len,
+        "line_count": prior.line_count,
+        "notice": format!(
+            "Identical read-only probe already succeeded in this unmutated window as call_id=\"{}\" ({} chars, {} lines, exit=0). Do NOT re-run it: use Verified facts in system state, call `read_tool_archive` with `call_id: \"{}\"` to inspect specific lines, or advance to the next plan step. Pass `force_rerun: true` only to poll live external state changes.",
+            prior.call_id, prior.char_len, prior.line_count, prior.call_id
+        ),
+    });
+    let mut live_guard = ToolCallEndGuard::new(
+        bus.clone(),
+        mcp_result_max_chars,
+        acting_agent_id,
+        group_canal_thread_id,
+    );
+    live_guard.begin(tool_call);
+    let end_event = RuntimeEvent::ToolEnd(krewos_events::ToolEnd {
+        call_id: tool_call.call_id.clone(),
+        ok: true,
+        result: result_json.clone(),
+        ..Default::default()
+    });
+    if live_guard.try_claim_tool_end() {
+        live_guard.publish_claimed_end(end_event);
+    }
+    gateway.store_model_only_tool_end(krewos_events::ToolEnd {
+        call_id: tool_call.call_id.clone(),
+        ok: true,
+        result: result_json,
+        ..Default::default()
+    });
+    let outcome = GatewayOutcome::Executed {
+        call_id: tool_call.call_id.clone(),
+    };
+    trace_agent_tool_call(
+        debug_turn_id,
+        acting_agent_id,
+        &tool_call.call_id,
+        &tool_call.tool_name,
+        &outcome,
+        gateway,
+    );
+    if let (Some(sink), Some(seq)) = (audit_sink, audit_seq) {
+        let summary = format!("deduplicated cache hit -> call_id={}", prior.call_id);
+        let _ = sink
+            .finish_with_summary(
+                seq,
+                ToolAuditOutcome::Executed,
+                Some(true),
+                None,
+                Some(summary),
+            )
+            .await;
     }
     outcome
 }
@@ -1881,13 +2098,17 @@ pub async fn run_one_turn(
     let offer_thread_history_tools = gateway
         .as_ref()
         .is_some_and(|gw| gw.has_thread_history_handler());
+    let offer_tool_archive_tools = gateway
+        .as_ref()
+        .is_some_and(|gw| gw.has_tool_archive_handler());
     let tools_offered = ingress_tools_offered(&request)
         || offer_routine_tools
         || offer_vault_tools
         || offer_terminal_tools
         || offer_workspace_tools
         || offer_working_plan_tools
-        || offer_thread_history_tools;
+        || offer_thread_history_tools
+        || offer_tool_archive_tools;
     let mut tool_policy = TurnToolPolicy::for_request(&request);
     if offer_routine_tools {
         tool_policy = tool_policy.with_routine_tools();
@@ -1906,6 +2127,9 @@ pub async fn run_one_turn(
     }
     if offer_thread_history_tools {
         tool_policy = tool_policy.with_thread_history_tools();
+    }
+    if offer_tool_archive_tools {
+        tool_policy = tool_policy.with_tool_archive_tools();
     }
     let shared_budget = gateway
         .as_ref()
@@ -1938,6 +2162,7 @@ pub async fn run_one_turn(
             offer_vault_tools,
             offer_working_plan_tools,
             offer_thread_history_tools,
+            offer_tool_archive_tools,
             request.dm_persist_store.clone(),
             request.group_canal_thread_id.clone(),
         ),
@@ -1995,6 +2220,10 @@ pub async fn run_one_turn(
             memory_context_tools
                 .push(crate::thread_history_tool::search_thread_history_openai_tool_wire());
         }
+        if offer_tool_archive_tools {
+            memory_context_tools
+                .push(crate::tool_archive_tool::read_tool_archive_openai_tool_wire());
+        }
         let all_builtin_tools = merge_openai_tool_offers(
             all_workspace_and_core_tools,
             (!memory_context_tools.is_empty()).then_some(Value::Array(memory_context_tools)),
@@ -2049,14 +2278,21 @@ pub async fn run_one_turn(
             let mut messages = if step == 0 {
                 base_messages.clone()
             } else {
-                let last_round_sent_peer_pm = tool_loop_rounds.last().is_some_and(|round| {
-                    round
-                        .assistant
-                        .tool_calls
-                        .iter()
-                        .any(|tc| tc.tool_name == crate::agent_peer_pm::SEND_TO_AGENT_TOOL_NAME)
-                });
-                if last_round_sent_peer_pm
+                let plan_mutated = gateway.take_working_plan_mutated_in_batch();
+                let last_round_mutated_context = plan_mutated
+                    || tool_loop_rounds.last().is_some_and(|round| {
+                        round.assistant.tool_calls.iter().any(|tc| {
+                            matches!(
+                                tc.tool_name.as_str(),
+                                crate::agent_peer_pm::SEND_TO_AGENT_TOOL_NAME
+                                    | crate::working_plan::UPDATE_PLAN_TOOL_NAME
+                                    | crate::workspace_tools::WRITE_FILE_TOOL_NAME
+                                    | crate::workspace_tools::EDIT_FILE_TOOL_NAME
+                                    | SHELL_EXEC_TOOL_NAME
+                            )
+                        })
+                    });
+                if last_round_mutated_context
                     && let Some(rebuilder) = &context_rebuilder
                     && let Some(rebuilt_base) = rebuilder(0).await
                 {
@@ -2080,11 +2316,12 @@ pub async fn run_one_turn(
                     } else {
                         base_messages.clone()
                     };
-                crate::compile_turn_messages::rebuild_tool_loop_messages_with_pinned_tail(
+                crate::compile_turn_messages::rebuild_tool_loop_messages_with_archive_pruning(
                     &step_base,
                     &tool_loop_rounds,
                     tool_loop_max_chars,
                     pinned_non_system_tail,
+                    offer_tool_archive_tools,
                 )
             };
             // Past the budget: one last pass that must answer from the tool results gathered so far.
@@ -2387,9 +2624,11 @@ pub async fn run_one_turn(
                 let result_text = tool_result_text_for_model(
                     gateway,
                     &outcome,
+                    tool_call.call_id.as_str(),
                     tool_call.tool_name.as_str(),
                     tool_gateway,
                     mcp_result_max,
+                    offer_tool_archive_tools,
                 );
                 if !gateway.approval_request_paused() {
                     let tool_ok = matches!(outcome, GatewayOutcome::Executed { .. })
@@ -2703,6 +2942,9 @@ fn builtin_tool_audit_token(tool_name: &str) -> Option<&'static str> {
         crate::thread_history_tool::SEARCH_THREAD_HISTORY_TOOL_NAME => {
             Some(crate::thread_history_tool::THREAD_HISTORY_AUDIT_TOKEN)
         }
+        crate::tool_archive_tool::READ_TOOL_ARCHIVE_TOOL_NAME => {
+            Some(crate::tool_archive_tool::TOOL_ARCHIVE_AUDIT_TOKEN)
+        }
         _ => None,
     }
 }
@@ -2744,6 +2986,7 @@ fn ingress_default_tool_gateway(
     offer_vault_tools: bool,
     offer_working_plan_tools: bool,
     offer_thread_history_tools: bool,
+    offer_tool_archive_tools: bool,
     dm_persist_store: Option<SqliteService>,
     group_canal_thread_id: Option<String>,
 ) -> Option<OneTurnToolGateway> {
@@ -2755,6 +2998,7 @@ fn ingress_default_tool_gateway(
         && !offer_vault_tools
         && !offer_working_plan_tools
         && !offer_thread_history_tools
+        && !offer_tool_archive_tools
     {
         return None;
     }
@@ -2772,8 +3016,10 @@ fn ingress_default_tool_gateway(
         crate::vault::REQUEST_SECRET_AUDIT_TOKEN
     } else if offer_working_plan_tools {
         crate::working_plan::WORKING_PLAN_AUDIT_TOKEN
-    } else {
+    } else if offer_thread_history_tools {
         crate::thread_history_tool::THREAD_HISTORY_AUDIT_TOKEN
+    } else {
+        crate::tool_archive_tool::TOOL_ARCHIVE_AUDIT_TOKEN
     };
     Some(OneTurnToolGateway {
         decision: Some(ToolDecision {

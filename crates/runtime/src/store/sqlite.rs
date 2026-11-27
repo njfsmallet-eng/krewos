@@ -28,6 +28,12 @@ pub use permissions::{MAX_PERMISSION_MATCHER_CHARS, MAX_WORKSPACE_EDIT_JOURNAL_P
 use rusqlite::{Connection, Error as SqlError, OptionalExtension, params};
 pub use thread_history::{ThreadHistoryMessageHit, ThreadHistoryToolHit};
 pub use threads::{Thread, ThreadCompactionState, ThreadKind};
+pub use tool_archives::{
+    FactSourceProof, MAX_TOOL_ARCHIVES_PER_THREAD_AGENT, MAX_VERIFIED_FACTS_PER_PLAN,
+    NewToolArchive, TOOL_ARCHIVE_MAX_CHARS, TOOL_ARCHIVE_STREAM_MAX_CHARS, ToolArchiveMeta,
+    ToolArchiveRow, VERIFIED_FACT_KEY_MAX_CHARS, VERIFIED_FACT_VALUE_MAX_CHARS, VerifiedFact,
+    VerifiedFactInput, normalize_verified_fact_key,
+};
 pub use tool_audit::{
     NewToolAudit, TOOL_AUDIT_ARGUMENTS_MAX_CHARS, ToolAuditDecision, ToolAuditOutcome, ToolAuditRow,
 };
@@ -57,6 +63,7 @@ mod permissions;
 mod routines;
 mod thread_history;
 mod threads;
+mod tool_archives;
 mod tool_audit;
 mod turns;
 mod vault;

@@ -180,6 +180,16 @@ pub struct TurnPermissionContext {
     pub remaining_batch_tools: Vec<String>,
 }
 
+/// Captured extended output from the most recent `shell_exec` run on [`Gateway`] (already
+/// scrubbed through `VaultRedactor`) for persistence in `tool_archives`.
+#[derive(Debug, Clone)]
+pub struct ShellArchiveCapture {
+    pub exit_code: Option<i32>,
+    pub timed_out: bool,
+    pub raw_output: String,
+    pub truncated: bool,
+}
+
 /// Fail-closed gateway between policy and tool execution.
 #[derive(Default)]
 pub struct Gateway {
@@ -219,6 +229,12 @@ pub struct Gateway {
     working_plan_handler: Option<ThreadScopedToolHandler>,
     /// Optional handler for built-in `search_thread_history` archived-recall tool.
     thread_history_handler: Option<ThreadScopedToolHandler>,
+    /// Optional handler for built-in `read_tool_archive` out-of-context raw output tool.
+    tool_archive_handler: Option<ThreadScopedToolHandler>,
+    /// Extended Vault-scrubbed raw stream capture from the most recent `shell_exec` call.
+    last_shell_archive: Option<ShellArchiveCapture>,
+    /// Set to `true` when `update_plan` ran in the current tool batch so `agent_loop` refreshes `tail_system`.
+    working_plan_mutated_in_batch: bool,
     /// Resolved Vault secrets for the acting agent (injected into `shell_exec` env + `target_path` files).
     vault_secrets: Vec<crate::vault::ResolvedVaultSecret>,
     /// Multi-encoding output redactor built from `vault_secrets`.
@@ -244,6 +260,7 @@ pub struct Gateway {
 fn clear_gateway_call_batch(gateway: &mut Gateway) {
     gateway.bus_events.clear();
     gateway.model_only_tool_end = None;
+    gateway.last_shell_archive = None;
 }
 
 impl std::fmt::Debug for Gateway {
@@ -425,6 +442,24 @@ impl Gateway {
 
     pub(crate) fn has_thread_history_handler(&self) -> bool {
         self.thread_history_handler.is_some()
+    }
+
+    /// Attach a handler for built-in `read_tool_archive` raw tool output reader.
+    pub fn with_tool_archive_handler(mut self, handler: ThreadScopedToolHandler) -> Self {
+        self.tool_archive_handler = Some(handler);
+        self
+    }
+
+    pub(crate) fn has_tool_archive_handler(&self) -> bool {
+        self.tool_archive_handler.is_some()
+    }
+
+    pub fn last_shell_archive(&self) -> Option<&ShellArchiveCapture> {
+        self.last_shell_archive.as_ref()
+    }
+
+    pub(crate) fn take_working_plan_mutated_in_batch(&mut self) -> bool {
+        std::mem::take(&mut self.working_plan_mutated_in_batch)
     }
 
     pub(crate) fn has_vault_request_handler(&self) -> bool {
@@ -634,6 +669,36 @@ impl Gateway {
             );
         }
         refused
+    }
+
+    /// Execute a synthetic allow-path tool call whose result JSON is already determined by the
+    /// harness (e.g. a deduplicated read-only `shell_exec` probe hit in `tool_archives`).
+    pub fn finish_synthetic_executed_with_live(
+        &mut self,
+        request: ToolCallRequest,
+        audit_token: &str,
+        ok: bool,
+        result: Value,
+        live: &mut Option<&mut ToolCallEndGuard>,
+    ) -> GatewayOutcome {
+        clear_gateway_call_batch(self);
+        self.trace = GatewayTrace::default();
+        self.record_audit(audit_token);
+        self.trace.audit_before_execute = true;
+        self.begin_tool_execution(&request, live);
+        self.record_tool_end(
+            RuntimeEvent::ToolEnd(ToolEnd {
+                call_id: request.call_id.clone(),
+                ok,
+                result,
+                ..Default::default()
+            }),
+            live,
+        );
+        self.trace.executed = true;
+        GatewayOutcome::Executed {
+            call_id: request.call_id,
+        }
     }
 
     pub(crate) fn store_model_only_tool_end(&mut self, mut end: ToolEnd) {
@@ -1020,6 +1085,7 @@ impl Gateway {
         let mut spec =
             SandboxCommandSpec::build(config, &workdir, &command, |name| std::env::var(name).ok());
         spec.with_vault_env(&self.vault_secrets);
+        spec.with_archive_output_max_chars(crate::store::TOOL_ARCHIVE_STREAM_MAX_CHARS);
         if let Some(max) = call_timeout_max {
             spec.timeout = config.timeout().min(max);
         }
@@ -1041,7 +1107,21 @@ impl Gateway {
             );
         }
         let (ok, result) = match outcome_res {
-            Ok(outcome) => (outcome.succeeded(), outcome.to_json()),
+            Ok(outcome) => {
+                let (raw_arch, arch_trunc) = outcome.archive_text_and_truncated();
+                let scrubbed_arch = if self.vault_redactor.is_empty() {
+                    raw_arch
+                } else {
+                    self.vault_redactor.redact_text(&raw_arch)
+                };
+                self.last_shell_archive = Some(ShellArchiveCapture {
+                    exit_code: outcome.exit_code,
+                    timed_out: outcome.timed_out,
+                    raw_output: scrubbed_arch,
+                    truncated: arch_trunc,
+                });
+                (outcome.succeeded(), outcome.to_json())
+            }
             Err(err) => {
                 tracing::warn!(error = %err, "shell_exec sandbox failed");
                 (false, json!({ "error": "shell_exec_spawn_failed" }))
@@ -1437,6 +1517,9 @@ impl Gateway {
             self.begin_tool_execution(&request, live);
             let (ok, result) =
                 handler(acting_agent_id.to_string(), request.arguments.clone()).await;
+            if ok {
+                self.working_plan_mutated_in_batch = true;
+            }
             self.record_tool_end(
                 RuntimeEvent::ToolEnd(ToolEnd {
                     call_id: request.call_id.clone(),
@@ -1454,6 +1537,28 @@ impl Gateway {
 
         if request.tool_name == crate::thread_history_tool::SEARCH_THREAD_HISTORY_TOOL_NAME
             && let Some(handler) = self.thread_history_handler.clone()
+        {
+            self.trace.audit_before_execute = true;
+            self.begin_tool_execution(&request, live);
+            let (ok, result) =
+                handler(acting_agent_id.to_string(), request.arguments.clone()).await;
+            self.record_tool_end(
+                RuntimeEvent::ToolEnd(ToolEnd {
+                    call_id: request.call_id.clone(),
+                    ok,
+                    result,
+                    ..Default::default()
+                }),
+                live,
+            );
+            self.trace.executed = true;
+            return GatewayOutcome::Executed {
+                call_id: request.call_id,
+            };
+        }
+
+        if request.tool_name == crate::tool_archive_tool::READ_TOOL_ARCHIVE_TOOL_NAME
+            && let Some(handler) = self.tool_archive_handler.clone()
         {
             self.trace.audit_before_execute = true;
             self.begin_tool_execution(&request, live);

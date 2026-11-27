@@ -11,7 +11,9 @@ use crate::agent_loop::{OneTurnRequest, OneTurnToolGateway};
 use crate::agent_peer_pm::SEND_TO_AGENT_TOOL_NAME;
 use crate::agent_silence::STAY_SILENT_TOOL_NAME;
 use crate::shell_exec::SHELL_EXEC_TOOL_NAME;
-use crate::store::{NewToolAudit, StoreError, ToolAuditDecision, ToolAuditOutcome};
+use crate::store::{
+    NewToolArchive, NewToolAudit, StoreError, ToolArchiveMeta, ToolAuditDecision, ToolAuditOutcome,
+};
 use crate::store_service::SqliteService;
 
 /// Audit token recorded when the shared policy refuses a tool that was not offered.
@@ -94,6 +96,24 @@ impl ToolAuditSink {
         refusal: Option<(String, String)>,
         result_summary: Option<String>,
     ) -> Result<(), StoreError> {
+        self.finish_with_summary_and_archive(seq, outcome, ok, refusal, result_summary, None)
+            .await
+            .map(|_| ())
+    }
+
+    /// Complete a pending audit row and optionally persist an out-of-context `tool_archives` row
+    /// in a single SQLite executor submission.
+    pub(crate) async fn finish_with_summary_and_archive(
+        &self,
+        seq: u64,
+        outcome: ToolAuditOutcome,
+        ok: Option<bool>,
+        refusal: Option<(String, String)>,
+        result_summary: Option<String>,
+        archive: Option<NewToolArchive>,
+    ) -> Result<Option<ToolArchiveMeta>, StoreError> {
+        let fallback_turn = self.turn_id.clone();
+        let fallback_thread = self.thread_id.clone();
         self.service
             .submit(move |store| {
                 let (reason, rule) = match &refusal {
@@ -108,9 +128,51 @@ impl ToolAuditSink {
                     rule,
                     result_summary.as_deref(),
                     None,
-                )
+                )?;
+                let mut archived_meta = None;
+                if let Some(mut entry) = archive {
+                    if entry.turn_id.is_none() {
+                        entry.turn_id = fallback_turn;
+                    }
+                    if entry.thread_id.is_empty()
+                        && let Some(tid) = fallback_thread
+                    {
+                        entry.thread_id = tid;
+                    }
+                    entry.audit_seq = Some(seq);
+                    if let Ok(meta) = store.record_tool_archive(&entry) {
+                        archived_meta = meta;
+                    }
+                }
+                Ok(archived_meta)
             })?
             .await
+    }
+
+    /// Query `tool_archives` for a prior identical `ReadOnly` `shell_exec` probe that succeeded
+    /// after the most recent mutating call in `(thread_id, agent_id)`.
+    pub(crate) async fn find_duplicate_shell_probe(
+        &self,
+        agent_id: &str,
+        cmd_digest: &str,
+    ) -> Option<ToolArchiveMeta> {
+        let thread_id = self.thread_id.as_deref()?.trim();
+        if thread_id.is_empty() || cmd_digest.trim().is_empty() {
+            return None;
+        }
+        let tid = thread_id.to_string();
+        let aid = agent_id.to_string();
+        let digest = cmd_digest.to_string();
+        self.service
+            .submit(move |store| store.find_unmutated_duplicate_shell_archive(&tid, &aid, &digest))
+            .ok()?
+            .await
+            .ok()
+            .flatten()
+    }
+
+    pub(crate) fn thread_id(&self) -> Option<&str> {
+        self.thread_id.as_deref()
     }
 }
 
@@ -172,6 +234,12 @@ impl TurnToolPolicy {
     pub(crate) fn with_thread_history_tools(mut self) -> Self {
         self.builtins
             .insert(crate::thread_history_tool::SEARCH_THREAD_HISTORY_TOOL_NAME);
+        self
+    }
+
+    pub(crate) fn with_tool_archive_tools(mut self) -> Self {
+        self.builtins
+            .insert(crate::tool_archive_tool::READ_TOOL_ARCHIVE_TOOL_NAME);
         self
     }
 

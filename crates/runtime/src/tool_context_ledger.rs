@@ -364,6 +364,25 @@ pub fn summarize_tool_execution_for_audit(
                 )
             }
         }
+        crate::tool_archive_tool::READ_TOOL_ARCHIVE_TOOL_NAME => {
+            if !ok {
+                let err = scrubbed_result
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("failed");
+                format!("error={}", single_line_preview(err, 120))
+            } else {
+                let mode = scrubbed_result
+                    .get("mode")
+                    .and_then(Value::as_str)
+                    .unwrap_or("read");
+                let cid = scrubbed_result
+                    .get("call_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("*");
+                format!("archive {mode} call_id={cid:?}")
+            }
+        }
         _ => {
             if !ok {
                 if let Some(err) = scrubbed_result.get("error").and_then(Value::as_str) {
@@ -532,7 +551,128 @@ fn is_ledger_excluded_tool(tool_name: &str) -> bool {
             | crate::agent_peer_pm::SEND_TO_AGENT_TOOL_NAME
             | crate::agent_dm::SEND_DM_TO_USER_TOOL_NAME
             | crate::working_plan::UPDATE_PLAN_TOOL_NAME
+            | crate::tool_archive_tool::READ_TOOL_ARCHIVE_TOOL_NAME
     )
+}
+
+fn is_archive_excluded_tool(tool_name: &str) -> bool {
+    matches!(
+        tool_name,
+        crate::agent_silence::STAY_SILENT_TOOL_NAME
+            | crate::agent_peer_pm::SEND_TO_AGENT_TOOL_NAME
+            | crate::agent_dm::SEND_DM_TO_USER_TOOL_NAME
+            | crate::working_plan::UPDATE_PLAN_TOOL_NAME
+            | crate::thread_history_tool::SEARCH_THREAD_HISTORY_TOOL_NAME
+            | crate::tool_archive_tool::READ_TOOL_ARCHIVE_TOOL_NAME
+            | crate::vault::REQUEST_SECRET_TOOL_NAME
+    )
+}
+
+/// Construct a Vault-scrubbed [`crate::store::NewToolArchive`] for a finalized tool execution.
+///
+/// Returns `None` for coordination/meta tools (`update_plan`, `read_tool_archive`, `stay_silent`,
+/// etc.), deduplicated cache hits, or calls without a thread scope.
+#[allow(clippy::too_many_arguments)]
+pub fn build_tool_archive_entry(
+    thread_id: Option<&str>,
+    turn_id: Option<&str>,
+    agent_id: &str,
+    call_id: &str,
+    tool_name: &str,
+    arguments: &Value,
+    ok: bool,
+    timed_out: bool,
+    result_json: &Value,
+    shell_archive_capture: Option<&(String, bool, Option<i32>, bool)>,
+    redactor: &VaultRedactor,
+) -> Option<crate::store::NewToolArchive> {
+    let tid = thread_id?.trim();
+    if tid.is_empty()
+        || call_id.trim().is_empty()
+        || is_archive_excluded_tool(tool_name)
+        || result_json.get("deduplicated").and_then(Value::as_bool) == Some(true)
+        || result_json.get("status").and_then(Value::as_str) == Some("awaiting_approval")
+    {
+        return None;
+    }
+
+    let is_mutating = crate::permissions::impact::is_tool_call_mutating(tool_name, arguments);
+    let cmd_digest = if tool_name == crate::shell_exec::SHELL_EXEC_TOOL_NAME {
+        arguments
+            .get("command")
+            .and_then(Value::as_str)
+            .and_then(crate::permissions::impact::canonical_readonly_probe_digest)
+    } else {
+        None
+    };
+
+    let (raw_unscrubbed, truncated, exit_code, effective_timed_out) =
+        if tool_name == crate::shell_exec::SHELL_EXEC_TOOL_NAME {
+            if let Some((arch_text, arch_trunc, arch_exit, arch_to)) = shell_archive_capture {
+                (
+                    arch_text.clone(),
+                    *arch_trunc,
+                    *arch_exit,
+                    timed_out || *arch_to,
+                )
+            } else {
+                let out = result_json
+                    .get("stdout")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let err = result_json
+                    .get("stderr")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let combined = match (out.is_empty(), err.is_empty()) {
+                    (false, true) => out.to_string(),
+                    (true, false) => format!("[stderr]\n{err}"),
+                    (false, false) => format!("{out}\n[stderr]\n{err}"),
+                    (true, true) => String::new(),
+                };
+                let exit = result_json
+                    .get("exit_code")
+                    .and_then(Value::as_i64)
+                    .and_then(|c| i32::try_from(c).ok());
+                let trunc = result_json
+                    .get("truncated")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let to = timed_out
+                    || result_json
+                        .get("timed_out")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                (combined, trunc, exit, to)
+            }
+        } else if let Some(text) = result_json.get("text").and_then(Value::as_str) {
+            (text.to_string(), false, None, timed_out)
+        } else if let Some(content) = result_json.get("content").and_then(Value::as_str) {
+            let trunc = result_json
+                .get("truncated")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            (content.to_string(), trunc, None, timed_out)
+        } else {
+            (result_json.to_string(), false, None, timed_out)
+        };
+
+    let scrubbed_output = scrub_str(&raw_unscrubbed, redactor);
+    Some(crate::store::NewToolArchive {
+        call_id: call_id.trim().to_string(),
+        thread_id: tid.to_string(),
+        agent_id: agent_id.to_string(),
+        turn_id: turn_id.map(str::to_string),
+        audit_seq: None,
+        tool_name: tool_name.to_string(),
+        cmd_digest,
+        is_mutating,
+        ok,
+        exit_code,
+        timed_out: effective_timed_out,
+        raw_output: scrubbed_output,
+        truncated,
+    })
 }
 
 /// Filter `workspace_edit_journal` rows to those created strictly after a `StoreTimestamp` watermark
