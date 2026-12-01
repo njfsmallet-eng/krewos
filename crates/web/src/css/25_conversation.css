@@ -205,7 +205,27 @@
     0 0 14px hsl(var(--sigil-hue, 200) 78% 62% / 0.55);
 }
 
-.cosmos[data-view="circle"] .field .constellation:has(.star[data-in-view="true"]:is([data-agent-state="thinking"], [data-agent-state="tool"], [data-agent-state="speaking"])) .star[data-in-view="true"]:is([data-agent-state="idle"], [data-agent-state="queued"]) {
+.cosmos[data-view="intimate"] .field .star[data-agent-state="awaiting_approval"] .sigil__name,
+.cosmos[data-view="circle"] .field .star[data-agent-state="awaiting_approval"] .sigil__name {
+  color: #fde7b8;
+  text-shadow:
+    0 1px 2px var(--void),
+    0 0 5px var(--void),
+    0 2px 10px var(--void),
+    0 0 15px rgb(251 182 54 / 0.52);
+}
+
+.cosmos[data-view="intimate"] .field .star[data-agent-state="error"] .sigil__name,
+.cosmos[data-view="circle"] .field .star[data-agent-state="error"] .sigil__name {
+  color: #f6c6bc;
+  text-shadow:
+    0 1px 2px var(--void),
+    0 0 5px var(--void),
+    0 2px 10px var(--void),
+    0 0 14px rgb(228 84 56 / 0.45);
+}
+
+.cosmos[data-view="circle"] .field .constellation:has(.star[data-in-view="true"]:is([data-agent-state="thinking"], [data-agent-state="tool"], [data-agent-state="speaking"], [data-agent-state="awaiting_approval"])) .star[data-in-view="true"]:is([data-agent-state="idle"], [data-agent-state="queued"]) {
   opacity: 0.72;
 }
 

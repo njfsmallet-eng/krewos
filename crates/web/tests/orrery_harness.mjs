@@ -524,10 +524,25 @@ if (distTo2 > 0.25) {
 if (!body2.visible || body1.visible) {
   fail("intimate: only the focused agent's 3D body may be visible in intimate view");
 }
+// Intimate 1:1 zenith lock: working, awaiting_approval, dreaming, queued, and error must NEVER translate the planet or its label vertically.
+placeOrbits(15, sky);
+const intimateIdleY = parseFloat(stars[2].style.getPropertyValue("--y"));
+const intimateIdlePosY = body2.position.y;
+for (const st of ["thinking", "tool", "speaking", "awaiting_approval", "dreaming", "queued", "error"]) {
+  sky.setPresence("agent-2", st);
+  for (let i = 0; i < 30; i += 1) frame(15);
+  const stY = parseFloat(stars[2].style.getPropertyValue("--y"));
+  if (Math.abs(body2.position.y - intimateIdlePosY) > 1e-4 || Math.abs(stY - intimateIdleY) > 0.05) {
+    fail(
+      `intimate zenith lock: agent-2 translated vertically in state '${st}' (posY=${body2.position.y} vs ${intimateIdlePosY}, --y=${stY} vs ${intimateIdleY})`,
+    );
+  }
+}
+sky.setPresence("agent-2", "idle");
+for (let i = 0; i < 95; i += 1) frame(15);
 
 // Circle view: members (agent-1, agent-2, agent-3) gather into a 3D panoramic council arc (y > 0.5)
-// while non-members stay on the orbital plane, whisper w1 is drawn in 3D, and camera stays steady
-// when different council members speak or are gazed at.
+// while non-members stay on the orbital plane, and camera stays steady when council members speak.
 currentView = "circle";
 currentViewId = "c1";
 for (let i = 0; i < 100; i += 1) frame(20);
@@ -569,7 +584,7 @@ if (Math.abs(m3X - m1X) < 1.0) {
 const steadyCircleCam = sky.cameraState();
 if (sky.setPresence) sky.setPresence("agent-1", "speaking");
 if (typeof sky.isActive !== "function" || !sky.isActive()) {
-  fail("circle: sky.isActive() must return true while workMix is transitioning into speaking stance");
+  fail("circle: sky.isActive() must return true while activeMix is transitioning into speaking stance");
 }
 for (let i = 0; i < 45; i += 1) frame(20);
 const afterSpeakCam = sky.cameraState();
@@ -585,27 +600,125 @@ const activeSpeakGroup = circleBodies.get("agent-1");
 const idlePeerGroup = circleBodies.get("agent-2");
 const activeStarY = parseFloat(stars[1].style.getPropertyValue("--y"));
 const idleStarY = parseFloat(stars[2].style.getPropertyValue("--y"));
-if (!(activeStarY > idleStarY + 1.0 && Math.abs(activeSpeakGroup.scale.x - idlePeerGroup.scale.x) <= 1e-4)) {
+const camDistOf = (grp) =>
+  Math.hypot(
+    afterSpeakCam.position.x - grp.position.x,
+    afterSpeakCam.position.y - grp.position.y,
+    afterSpeakCam.position.z - grp.position.z,
+  );
+if (Math.abs(activeStarY - idleStarY) > 0.35) {
   fail(
-    `circle: working agent-1 should step down relative to idle agent-2 without scaling (--y=${activeStarY} vs ${idleStarY}, scale=${activeSpeakGroup.scale.x} vs ${idlePeerGroup.scale.x})`,
+    `circle: active agent-1 must stay horizontally aligned with council horizon without sagging down (--y=${activeStarY} vs ${idleStarY})`,
   );
 }
-for (let i = 0; i < 60; i += 1) frame(20);
-if (sky.isActive()) {
-  fail("circle: sky.isActive() must return false once workMix has settled so steady-state speaking/thinking drops to ~22 FPS");
+if (!(camDistOf(activeSpeakGroup) < camDistOf(idlePeerGroup) - 0.35)) {
+  fail(
+    `circle: active agent-1 must advance along camera sightline in Z depth (dist=${camDistOf(activeSpeakGroup)} vs peer=${camDistOf(idlePeerGroup)})`,
+  );
 }
+let agent1Impostor = null;
+let agent2Impostor = null;
+activeSpeakGroup.traverse((child) => {
+  if (child.material?.uniforms?.uBodyType !== undefined && child !== activeSpeakGroup.children[0]) {
+    if (!agent1Impostor) agent1Impostor = child;
+  }
+});
+idlePeerGroup.traverse((child) => {
+  if (child.material?.uniforms?.uBodyType !== undefined && child !== idlePeerGroup.children[0]) {
+    if (!agent2Impostor) agent2Impostor = child;
+  }
+});
+if (!agent1Impostor?.material?.uniforms?.uStateMix || !agent2Impostor?.material?.uniforms?.uAuxMix) {
+  fail("circle: celestial body impostors must expose uStateMix and uAuxMix vec4 uniforms");
+}
+if (!(agent2Impostor.material.uniforms.uAuxMix.value.w > 0.35)) {
+  fail(
+    `circle: idle peer agent-2 should receive subtle council penumbra (peerDim > 0.35) while agent-1 speaks, got ${agent2Impostor.material.uniforms.uAuxMix.value.w}`,
+  );
+}
+// pulseBody on streaming message.delta boosts vocal airglow (uStateMix.z) smoothly; pulseWhisper adds no 3D clutter.
+const baseSpeakGlow = agent1Impostor.material.uniforms.uStateMix.value.z;
+sky.pulseBody("agent-1", 1.0);
+for (let i = 0; i < 6; i += 1) frame(20);
+const pulsedSpeakGlow = agent1Impostor.material.uniforms.uStateMix.value.z;
+if (!(pulsedSpeakGlow > baseSpeakGlow + 0.08)) {
+  fail(`speaking: sky.pulseBody() must boost vocal airglow uStateMix.z (before=${baseSpeakGlow}, after=${pulsedSpeakGlow})`);
+}
+sky.pulseWhisper("agent-1", "agent-2");
+for (let i = 0; i < 95; i += 1) frame(20);
+if (sky.isActive()) {
+  fail("circle: sky.isActive() must return false once steady-state speaking envelope and pulse have settled");
+}
+
+// Anti-strobe carrier + ballistic tool impulse contract:
+// A 1-frame (16ms) flash `tool` call between `thinking` phases must NEVER dip `activeMix` (`uStateMix.x`),
+// and must fire a ballistic `toolPulse` (`uStateMix.y`) that decays smoothly over ~750ms instead of popping off.
+sky.setPresence("agent-1", "thinking");
+for (let i = 0; i < 40; i += 1) frame(20);
+const carrierBeforeTool = agent1Impostor.material.uniforms.uStateMix.value.x;
+if (!(carrierBeforeTool > 0.85)) {
+  fail(`anti-strobe: expected carrier activeMix > 0.85 in thinking, got ${carrierBeforeTool}`);
+}
+sky.setPresence("agent-1", "tool");
+frame(20); // Only 16ms in `tool` (like a fast read_file / lsp call)!
+const peakToolPulse = agent1Impostor.material.uniforms.uStateMix.value.y;
+sky.setPresence("agent-1", "thinking");
+let minCarrierDuringChain = 1.0;
+for (let i = 0; i < 15; i += 1) {
+  frame(20);
+  minCarrierDuringChain = Math.min(
+    minCarrierDuringChain,
+    agent1Impostor.material.uniforms.uStateMix.value.x,
+  );
+}
+const midDecayToolPulse = agent1Impostor.material.uniforms.uStateMix.value.y;
+if (!(peakToolPulse > 0.85 && midDecayToolPulse > 0.25 && midDecayToolPulse < peakToolPulse)) {
+  fail(
+    `anti-strobe: 16ms tool call must fire ballistic toolPulse with >=750ms physical decay (peak=${peakToolPulse}, at +240ms=${midDecayToolPulse})`,
+  );
+}
+if (!(minCarrierDuringChain > 0.85)) {
+  fail(`anti-strobe: carrier activeMix dipped during thinking->tool->thinking chain (min=${minCarrierDuringChain})`);
+}
+
+// awaiting_approval: Annular Eclipse & Amber Diamond Ring + relativistic time-dilation stasis (~0.08x spin & moons).
+sky.setPresence("agent-1", "awaiting_approval");
+for (let i = 0; i < 65; i += 1) frame(20);
+const holdVal = agent1Impostor.material.uniforms.uStateMix.value.w;
+if (!(holdVal > 0.9)) {
+  fail(`awaiting_approval: expected holdMix (uStateMix.w) > 0.9, got ${holdVal}`);
+}
+const spinHold0 = agent1Impostor.material.uniforms.uSpinPhase.value;
+for (let i = 0; i < 20; i += 1) frame(20);
+const spinHoldDelta = agent1Impostor.material.uniforms.uSpinPhase.value - spinHold0;
+if (!(spinHoldDelta > 0 && spinHoldDelta < 0.065)) {
+  fail(`awaiting_approval: expected relativistic time-dilation stasis on uSpinPhase (0 < delta < 0.065 over 320ms), got ${spinHoldDelta}`);
+}
+
+// Secondary states: queued (uAuxMix.x) and error (uAuxMix.z).
+sky.setPresence("agent-1", "queued");
+for (let i = 0; i < 45; i += 1) frame(20);
+if (!(agent1Impostor.material.uniforms.uAuxMix.value.x > 0.85)) {
+  fail(`queued: expected queuedMix (uAuxMix.x) > 0.85, got ${agent1Impostor.material.uniforms.uAuxMix.value.x}`);
+}
+sky.setPresence("agent-1", "error");
+for (let i = 0; i < 45; i += 1) frame(20);
+if (!(agent1Impostor.material.uniforms.uAuxMix.value.z > 0.85)) {
+  fail(`error: expected errorMix (uAuxMix.z) > 0.85, got ${agent1Impostor.material.uniforms.uAuxMix.value.z}`);
+}
+
 sky.setPresence("agent-1", "idle");
 if (!sky.isActive()) {
-  fail("circle: sky.isActive() must return true while workMix transitions back to idle");
+  fail("circle: sky.isActive() must return true while state envelopes transition back to idle");
 }
-for (let i = 0; i < 90; i += 1) frame(20);
+for (let i = 0; i < 120; i += 1) frame(20);
 if (sky.isActive()) {
   fail("circle: sky.isActive() must settle back to false after returning to idle");
 }
 
-// Dreaming must have zero displacement and only a subtle slowdown + dimming.
+// Dreaming must have zero displacement, subtle dimming, and nocturnal bioluminescence (uAuxMix.y).
 sky.setPresence("agent-1", "dreaming");
-for (let i = 0; i < 45; i += 1) frame(20);
+for (let i = 0; i < 50; i += 1) frame(20);
 if (
   Math.abs(activeSpeakGroup.position.y - idlePeerGroup.position.y) > 1e-4 ||
   Math.abs(activeSpeakGroup.position.z - idlePeerGroup.position.z) > 1e-4
@@ -614,19 +727,19 @@ if (
     `dreaming: agent-1 must not move when dreaming (y=${activeSpeakGroup.position.y} vs ${idlePeerGroup.position.y}, z=${activeSpeakGroup.position.z} vs ${idlePeerGroup.position.z})`,
   );
 }
-let agent1Impostor = null;
-activeSpeakGroup.traverse((child) => {
-  if (child.material?.uniforms?.uBodyType !== undefined && child !== activeSpeakGroup.children[0]) {
-    if (!agent1Impostor) agent1Impostor = child;
-  }
-});
-if (!agent1Impostor || !(agent1Impostor.material.uniforms.uEclipse.value < 0.92)) {
-  fail(`dreaming: expected subtle dimming (uEclipse < 0.92), got ${agent1Impostor?.material.uniforms.uEclipse.value}`);
+if (
+  !agent1Impostor ||
+  !(agent1Impostor.material.uniforms.uEclipse.value < 0.92) ||
+  !(agent1Impostor.material.uniforms.uAuxMix.value.y > 0.85)
+) {
+  fail(
+    `dreaming: expected subtle dimming (uEclipse < 0.92) and dreamMix > 0.85, got eclipse=${agent1Impostor?.material.uniforms.uEclipse.value}, dreamMix=${agent1Impostor?.material.uniforms.uAuxMix.value.y}`,
+  );
 }
 sky.setPresence("agent-1", "idle");
-for (let i = 0; i < 60; i += 1) frame(20);
+for (let i = 0; i < 95; i += 1) frame(20);
 
-// Verify pure celestial bodies: no fake Saturn rippleMesh, no toolProbe, no dreamMotes, no surface effect clutter.
+// Verify pure raymarched astrophysics: no extra meshes, no 2D 8-dash yellow ring, and all raymarched state phenomena present.
 let extraEffectFound = false;
 drawn.traverse((object) => {
   if (object.userData?.isToolProbe || object.userData?.isDreamMotes) {
@@ -634,6 +747,7 @@ drawn.traverse((object) => {
   }
   if (object.material && typeof object.material.fragmentShader === "string") {
     if (
+      object.material.fragmentShader.includes("cos(holdAng * 8.0)") ||
       object.material.fragmentShader.includes("smoothstep(0.56, 0.64, r)") ||
       object.material.fragmentShader.includes("thinkWave") ||
       object.material.fragmentShader.includes("scanBand") ||
@@ -645,7 +759,20 @@ drawn.traverse((object) => {
   }
 });
 if (extraEffectFound) {
-  fail("scene: extra effect meshes (toolProbe, dreamMotes, rippleMesh) and shader surface effects must be removed");
+  fail("scene: legacy 2D dashed yellow hold ring (cos(holdAng * 8.0)) and extra effect meshes must be removed");
+}
+for (const requiredToken of [
+  "uStateMix",
+  "evalDiamondEclipse",
+  "evalPolarAurora",
+  "evalSubCloudStorm",
+  "evalVocalAirglow",
+  "evalNoctilucentDream",
+  "evalGeomagneticStorm",
+]) {
+  if (!agent1Impostor.material.fragmentShader.includes(requiredToken)) {
+    fail(`shader: BODY_FRAGMENT missing astrophysical state raymarching token '${requiredToken}'`);
+  }
 }
 
 const sunGroup = circleBodies.get("agent-0");

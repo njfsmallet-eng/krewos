@@ -1,7 +1,7 @@
 
-  /* ---- sigil: 3D WebGL activity pulses on streaming deltas and whispers ---- */
+  /* ---- sigil: 3D WebGL vocal airglow pulses on streaming deltas ---- */
 
-  const BEAT_GAP_MS = 180;
+  const BEAT_GAP_MS = 140;
   const lastBeat = new Map();
 
   function beat(event) {
@@ -13,9 +13,7 @@
 
   onEvent("message.delta", beat);
   onEvent("dm.sent", (event) => {
-    if (event.to_agent_id) {
-      orreryView()?.pulseWhisper(event.agent_id, event.to_agent_id);
-    } else {
+    if (!event.to_agent_id) {
       orreryView()?.pulseBody(event.agent_id, 1.2);
     }
   });

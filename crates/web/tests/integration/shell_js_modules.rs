@@ -83,6 +83,10 @@ fn served_bundle_obfuscates_glsl_shaders_and_uniforms() {
         "sigmaCassini",
         "attenMacro",
         "troposphericGlow",
+        "uStateMix",
+        "evalDiamondEclipse",
+        "evalPolarAurora",
+        "evalSubCloudStorm",
     ] {
         assert!(
             !SHELL_PROGRESSIVE_JS.contains(secret_shader_token),
@@ -798,6 +802,41 @@ fn gas_giant_celestial_bodies_render_asymmetric_bands_great_vortex_polar_hood_an
             "float diskHazeWeight = isRocky ? (0.26 + 0.92 * fresnel) : (0.76 + 0.48 * fresnel);"
         ),
         "gas giants must not flood the disc centre with 0.76 jittered atmospheric haze"
+    );
+}
+
+#[test]
+fn sigil_presence_uses_astrophysical_raymarching_without_2d_dashed_ring_or_vertical_drop() {
+    let orrery = module("62_orrery");
+    let sigil = module("50_sigil");
+    for forbidden in [
+        "cos(holdAng * 8.0)",
+        "intimateStep",
+        "COUNCIL_HEIGHT - body.workMix",
+    ] {
+        assert!(
+            !orrery.contains(forbidden),
+            "legacy 2D dashed ring or vertical drop must be removed from 62_orrery.js: {forbidden}"
+        );
+    }
+    for required in [
+        "uniform vec4 uStateMix;",
+        "uniform vec4 uAuxMix;",
+        "evalDiamondEclipse",
+        "evalPolarAurora",
+        "evalSubCloudStorm",
+        "evalVocalAirglow",
+        "evalNoctilucentDream",
+        "evalGeomagneticStorm",
+    ] {
+        assert!(
+            orrery.contains(required),
+            "62_orrery.js missing astrophysical state shader token: {required}"
+        );
+    }
+    assert!(
+        sigil.contains("onEvent(\"message.delta\", beat)") && !sigil.contains("pulseWhisper"),
+        "50_sigil.js must drive pulseBody on message.delta without triggering 3D whisper clutter"
     );
 }
 
