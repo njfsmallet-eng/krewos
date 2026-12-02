@@ -1889,9 +1889,6 @@
     }
     if (!event.result.to_agent_id) return;
     if (new URLSearchParams(viewSearch()).get("circle") === event.thread_id) {
-      if (typeof orreryView === "function") {
-        orreryView()?.pulseWhisper(event.agent_id || event.conversation_id, event.result.to_agent_id);
-      }
       refreshStream();
     }
   });

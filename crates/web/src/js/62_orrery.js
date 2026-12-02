@@ -1964,110 +1964,21 @@
       return vec4(hdr * hEase, vis);
     }
 
-    /* 3D Volumetric Polar Aurora Curtains aligned with tilted planetary magnetic axis (activeMix) */
-    vec4 evalPolarAurora(
-      vec3 ro,
-      vec3 rd,
-      float dPerp,
-      float limbAa,
-      float tSphere,
-      float eqPitch,
-      float tiltZ,
-      float spin,
-      float detailLod,
-      float activeMix,
-      float speakGlow,
-      vec3 vividHue,
-      float time
-    ) {
-      if (activeMix <= 0.002) return vec4(0.0);
-      vec2 aHit = intersectSphere(ro, rd, 1.165);
-      if (aHit.y < 0.0) return vec4(0.0);
-      float t0 = max(0.0, aHit.x);
-      float tClosest = clamp(-dot(ro, rd), t0, aHit.y);
-      float tFrontEnd = dPerp < 1.0 ? min(tSphere, tClosest) : tClosest;
-      float frontSpan = max(0.0, tFrontEnd - t0);
-      float backSpan = max(0.0, aHit.y - tClosest);
-      float backTrans = smoothstep(1.0 - limbAa * 0.95, 1.0 + limbAa * 0.95, dPerp);
-      if (frontSpan + backSpan * backTrans <= 1e-4) return vec4(0.0);
-
-      vec3 accCol = vec3(0.0);
-      for (int i = 0; i < 5; i++) {
-        bool isBack = (i >= 3);
-        float segSpan = isBack ? backSpan : frontSpan;
-        float segWeight = isBack ? backTrans : 1.0;
-        if (segSpan * segWeight > 1e-4) {
-          float fi = isBack ? (float(i - 3) + 0.5) * 0.5 : (float(i) + 0.5) * 0.3333333;
-          float tSample = (isBack ? tClosest : t0) + segSpan * fi;
-          vec3 sPos = ro + rd * tSample;
-          float r = length(sPos);
-          if (r > 1.003 && r < 1.165) {
-            float h = clamp((r - 1.004) / 0.161, 0.0, 1.0);
-            vec3 pMag = rotY(rotX(rotZ(sPos / max(r, 1e-4), -tiltZ), -eqPitch), -spin * 0.35 + time * 0.045);
-            float absLat = abs(pMag.y);
-            float ovalDist = (absLat - (0.77 - 0.04 * speakGlow)) / (0.115 + 0.025 * speakGlow);
-            float oval = exp(-ovalDist * ovalDist * 1.85) * smoothstep(0.46, 0.64, absLat);
-            if (oval > 0.002) {
-              vec2 wCurt = vec2(
-                fbm2(pMag * 3.1 + vec3(time * 0.09, 0.0, 0.0)),
-                fbm2(pMag * 3.1 + vec3(0.0, -time * 0.08, 4.3))
-              ) - 0.5;
-              float foldWave = sin((pMag.x * 5.6 + pMag.z * 4.8) + wCurt.x * 4.6 + time * 0.42);
-              float ribbonSheet = exp(-foldWave * foldWave * mix(1.4, 3.8, detailLod));
-              float rayPillars = 0.62 + 0.38 * mix(0.5, sin((pMag.x * 16.0 - pMag.z * 14.0) + wCurt.y * 6.5 - time * 0.85) * 0.5 + 0.5, detailLod);
-              float altProfile = smoothstep(0.0, 0.11, h) * exp(-h * 2.45) * (1.0 - smoothstep(0.82, 1.0, h));
-
-              vec3 colLow = mix(vec3(0.10, 0.96, 0.68), vividHue * 1.15 + vec3(0.06, 0.24, 0.18), 0.58);
-              vec3 colHigh = mix(vividHue, vec3(0.62, 0.30, 1.0), 0.46);
-              vec3 stepCol = mix(colLow, colHigh, smoothstep(0.12, 0.72, h));
-              float dtStep = segSpan * (isBack ? 0.5 : 0.3333333);
-              accCol += stepCol * (oval * ribbonSheet * rayPillars * altProfile) * dtStep * segWeight * 3.15;
-            }
-          }
-        }
-      }
-      accCol *= activeMix * (1.0 + 0.35 * speakGlow);
-      float vis = clamp(max(accCol.r, max(accCol.g, accCol.b)) * 0.62, 0.0, 0.86);
-      return vec4(accCol, vis);
-    }
-
-    /* Ballistic Sub-Cloud Convective Lightning & Ionospheric Discharge (toolPulse) */
-    vec3 evalSubCloudStorm(
-      vec3 q,
-      vec3 N,
-      vec3 V,
-      float detailLod,
-      float toolPulse,
-      vec3 vividHue,
-      float time
-    ) {
-      if (toolPulse <= 0.002) return vec3(0.0);
-      vec2 stormCell = voronoi3D(q * 3.8 + vec3(0.0, time * 0.18, 0.0), time * 1.6);
-      float cellCore = smoothstep(0.30, 0.04, stormCell.x);
-      float cellHalo = smoothstep(0.60, 0.08, stormCell.x);
-      float cellPhase = sin(time * 7.5 + stormCell.y * 19.0) * 0.5 + 0.5;
-      float flashGate = max(smoothstep(0.68, 0.98, toolPulse), smoothstep(0.50, 0.92, cellPhase) * toolPulse);
-      vec3 stormTint = mix(vividHue, vec3(0.58, 0.88, 1.0), 0.52);
-      vec3 coreTint = vec3(0.94, 0.98, 1.0);
-      float limbFavor = 0.55 + 0.45 * clamp(dot(N, V), 0.0, 1.0);
-      return (stormTint * cellHalo * 0.68 + coreTint * cellCore * mix(0.45, 1.35, detailLod)) * flashGate * limbFavor * toolPulse * 1.45;
-    }
-
-    /* Exospheric Vocal Airglow modulated by real-time message.delta beats (speakGlow) */
+    /* Exospheric Vocal & Active Airglow modulated by presence carrier, tool swells, and message.delta beats */
     vec4 evalVocalAirglow(
       float dPerp,
       vec3 vividHue,
       vec3 sunSpectral,
-      float speakGlow,
+      float airglowMix,
       float time
     ) {
-      if (speakGlow <= 0.002) return vec4(0.0);
+      if (airglowMix <= 0.002) return vec4(0.0);
       float hExo = max(0.0, dPerp - 0.985);
       float wave = 0.64 + 0.36 * sin(hExo * 26.0 - time * 4.2);
       float exoShell = exp(-hExo * 9.0) * smoothstep(0.84, 1.00, dPerp) * (1.0 - smoothstep(1.18, 1.32, dPerp));
       vec3 glowCol = mix(vividHue, mix(vec3(1.0), sunSpectral, 0.35), 0.28);
-      vec3 hdr = glowCol * exoShell * wave * speakGlow * 1.38;
-      return vec4(hdr, clamp(exoShell * speakGlow * 0.52, 0.0, 0.74));
+      vec3 hdr = glowCol * exoShell * wave * airglowMix * 1.38;
+      return vec4(hdr, clamp(exoShell * airglowMix * 0.52, 0.0, 0.74));
     }
 
     /* Nocturnal Bioluminescence & Iridescent Noctilucent Mesospheric Clouds (dreamMix) */
@@ -2123,6 +2034,11 @@
       float toolPulse = clamp(uStateMix.y, 0.0, 1.0);
       float speakGlow = clamp(uStateMix.z, 0.0, 1.0);
       float holdMix = clamp(uStateMix.w, 0.0, 1.0);
+      float airglowMix = clamp(
+        max(speakGlow, activeMix * 0.62 + max(toolPulse * 0.38, speakGlow * 0.42)),
+        0.0,
+        1.0
+      );
       float queuedMix = clamp(uAuxMix.x, 0.0, 1.0);
       float dreamMix = clamp(uAuxMix.y, 0.0, 1.0);
       float errorMix = clamp(uAuxMix.z, 0.0, 1.0);
@@ -2138,7 +2054,7 @@
       if (uBodyType == 0) {
         /* Helios Procedural Star: Photosphere (3D Voronoi granulation + Eddington limb darkening)
          * + Chromosphere & Volumetric Corona (3/7 steps + magnetic dipole loops + HDR bloom)
-         * + Petrova Ignition & Astrophysical Presence States (Total Solar Eclipse, Coronal Flares, Slumber) */
+         * + Petrova Ignition & Astrophysical Presence States (Total Solar Eclipse, Coronal Breath, Slumber) */
         vec3 ro = -cw * 4.2;
         vec3 rd = normalize(cw * 4.2 + (cu * p.x + cv * p.y) * 1.72);
         float pSunMix = clamp(max(uPetrovaContactA.w, uPetrovaContactB.w), 0.0, 1.0);
@@ -2206,16 +2122,14 @@
           float sunspot = smoothstep(0.60, 0.75, mag) * smoothstep(0.68, 0.08, abs(nRot.y));
           sunspot = clamp(sunspot + 0.38 * errorMix * smoothstep(0.45, 0.68, mag), 0.0, 0.96);
           float fRidge = clamp(1.0 - abs(mag * 2.0 - 1.0), 0.0, 1.0);
-          float faculae = (fRidge * fRidge * fRidge) * (1.35 - 0.45 * mu) * (1.0 + 0.42 * activeMix + 0.85 * toolPulse);
+          float faculae = (fRidge * fRidge * fRidge) * (1.35 - 0.45 * mu);
 
           float mu135 = mu * mix(1.0, muSqrt, 0.70);
           float tempK =
             mix(3450.0, 6650.0, granulation) -
             sunspot * 1350.0 +
             faculae * 2650.0 +
-            mu135 * 1450.0 +
-            activeMix * 480.0 +
-            toolPulse * faculae * 1850.0 -
+            mu135 * 1450.0 -
             dreamMix * 560.0 -
             errorMix * 420.0;
           vec3 photo = evalBlackbody(tempK, bbC0, bbC1, bbC2, bbC3) * limb * limbSpec;
@@ -2227,7 +2141,7 @@
           float omMu = 1.0 - mu;
           float omMu2 = omMu * omMu;
           float rim = omMu2 * omMu;
-          photo += evalBlackbody(8200.0, bbC0, bbC1, bbC2, bbC3) * rim * (0.72 + 0.95 * faculae + 0.45 * queuedMix + 0.55 * speakGlow);
+          photo += evalBlackbody(8200.0, bbC0, bbC1, bbC2, bbC3) * rim * (0.72 + 0.95 * faculae + 0.45 * queuedMix + 0.62 * airglowMix);
 
           if (pSunMix > 0.002) {
             /* Petrova thermal shift: deep molten ruby-crimson lanes, fiery scarlet granules & blazing golden-white chromospheric ring */
@@ -2255,7 +2169,7 @@
         }
 
         /* 2. Chromosphere & Volumetric Solar Corona (1.0 < r <= 2.28 R_sun, 3/7 steps) */
-        float coronaCalm = clamp(uEclipse + 0.28 * activeMix + 0.35 * holdSunEase, 0.35, 1.0);
+        float coronaCalm = clamp(uEclipse + 0.32 * airglowMix + 0.35 * holdSunEase, 0.35, 1.0);
         float coronaOuter = mix(1.42, 2.28, coronaCalm);
         vec2 coronaHit = intersectSphere(ro, rd, coronaOuter);
         float coronaVis = 0.0;
@@ -2333,9 +2247,8 @@
               float archLegs = exp(-h * 3.4) * (al * al);
               float archNoise = clamp(turb * 0.68 + (0.5 + 0.5 * max(archWaveA, archWaveB)) * 0.32, 0.0, 1.0);
               float promArch = (archNoise * archNoise * archNoise) * (archTubeA * 3.45 + archTubeB * 2.60 + archLegs * 2.35) * smoothstep(0.94, 0.14, abs(viewZ));
-              promArch *= 1.0 + 0.78 * activeMix + 1.15 * toolPulse;
               float chromoShell = exp(-h * 10.5);
-              float vocalBreath = 1.0 + 0.42 * speakGlow * (0.55 + 0.45 * sin(h * 14.0 - uTime * 4.0));
+              float vocalBreath = 1.0 + 0.52 * airglowMix * (0.55 + 0.45 * sin(h * 14.0 - uTime * 4.0));
               float coronaShell = exp(-h * mix(4.0, 2.35, coronaCalm)) * smoothstep(coronaOuter, 1.05, dist) * vocalBreath;
 
               float rho = chromoShell * (0.85 + 1.65 * dipoleArch + 1.05 * streamer + 1.45 * promFilament + 1.95 * promArch) +
@@ -2370,11 +2283,12 @@
 
         /* 3. Wide Optical HDR Bloom + Crisp Chromospheric Limb Ring & Petrova Astrophage Swarm */
         float hPerp = max(dPerp - 0.96, 0.0);
-        float diskBloomMask = mix(0.35, 0.08, max(pSunMix, holdSunEase)) + mix(0.65, 0.92, max(pSunMix, holdSunEase)) * smoothstep(0.35, 0.96, dPerp);
+        float baseDiskBloomMask = mix(0.35, 0.08, pSunMix) + mix(0.65, 0.92, pSunMix) * smoothstep(0.35, 0.96, dPerp);
+        float diskBloomMask = mix(baseDiskBloomMask, smoothstep(0.965, 1.005, dPerp), holdSunEase);
         float bloom = (0.56 * exp(-hPerp * 2.15) + 0.32 / (1.0 + hPerp * hPerp * 3.8)) * smoothstep(mix(1.52, 2.38, coronaCalm), 0.95, dPerp) * diskBloomMask * mix(0.28, 1.0, coronaCalm);
         vec3 bloomCol = mix(evalBlackbody(5100.0, bbC0, bbC1, bbC2, bbC3), vec3(0.96, 0.038, 0.018) * 1.55, pSunMix * 0.90);
         bloomCol = mix(bloomCol, vec3(1.0, 0.62, 0.16) * 1.25, holdSunEase * 0.85);
-        float baseChromoLimb = exp(-(dPerp - 0.996) * (dPerp - 0.996) * 280.0) * (1.0 - pSunMix * 0.85) * coronaCalm * (1.0 + 0.45 * queuedMix + 0.55 * speakGlow);
+        float baseChromoLimb = exp(-(dPerp - 0.996) * (dPerp - 0.996) * 280.0) * (1.0 - pSunMix * 0.85) * coronaCalm * (1.0 + 0.45 * queuedMix + 0.62 * airglowMix);
         color += bloomCol * bloom * (0.68 + 0.24 * pSunMix) + evalBlackbody(7800.0, bbC0, bbC1, bbC2, bbC3) * baseChromoLimb * 0.75;
         coronaVis += baseChromoLimb * 0.45;
 
@@ -3020,7 +2934,6 @@
             vec3 dawnTint = mix(uInk, vividPlanetHue, 0.42);
             sphereCol += dawnTint * (dawnTerm * 0.26 + fresnel * smoothstep(-0.28, 0.20, ndotl) * 0.22) * queuedMix;
           }
-          sphereCol += evalSubCloudStorm(q, N, V, detailLod, toolPulse, vividPlanetHue, uTime);
           sphereCol += evalNoctilucentDream(q, ndotl, ndotv, vividPlanetHue, dreamMix, uTime);
           if (errorMix > 0.002) {
             vec4 surfStorm = evalGeomagneticStorm(q, dPerp, detailLod, errorMix, uTime);
@@ -3030,7 +2943,7 @@
           /* Aerial perspective, Rayleigh/Mie inscatter & vibrant Fresnel atmospheric rim crescent on the day side */
           vec3 atmosphereColor = mix(vividPlanetHue, mix(vec3(1.0), sunSpectral, 0.25), 0.22);
           float subSolarLimb = pow(max(1.0 - ndotv, 1e-4), 4.2) * pow(clamp(ndotl + 0.12, 1e-4, 1.0), 1.2);
-          float rimStateBoost = 1.0 + 0.34 * activeMix + 0.42 * speakGlow;
+          float rimStateBoost = 1.0 + 0.46 * airglowMix;
           vec3 atmosphere = (atmosphereColor * fresnel * daySide * atmoRimWeight * rimStateBoost +
             mix(atmosphereColor, vec3(1.0, 0.95, 0.82), 0.45) * subSolarLimb * 1.45) * ringShadow;
           float atmoDayMask = smoothstep(-0.14, 0.34, ndotl);
@@ -3118,10 +3031,7 @@
                 vec3 ringDark = uDeep * 0.24;
                 vec3 ringBright = mix(uColour, uInk, 0.48);
                 vec3 ringBase = mix(ringDark, ringBright, smoothstep(0.08, 0.92, ringPattern));
-                float spokeWave = toolPulse > 0.002
-                  ? (0.5 + 0.5 * sin(rRot.x * 7.5 - rRot.z * 6.5 - uTime * 5.2)) * toolPulse
-                  : 0.0;
-                ringCol = ringBase * sunSpectral * (0.86 * ringMie * (1.0 + 0.55 * spokeWave)) * inPlanetShadow;
+                ringCol = ringBase * sunSpectral * (0.86 * ringMie) * inPlanetShadow;
               }
             }
           }
@@ -3136,26 +3046,23 @@
            evalPetrovaPlanetSplash(p, r2d, uPetrovaContactB, uTime + 3.7)) *
           atmoEdgeMask;
 
-        /* 4. 3D Volumetric Exospheric State Phenomena (Polar Aurorae, Vocal Airglow, Diamond-Ring Eclipse, Geomagnetic Corona) */
-        vec4 auroraVol = evalPolarAurora(
-          ro, rd, dPerp, limbAa, tSphere, eqPitch, tiltZ, spin, detailLod, activeMix, speakGlow, vividPlanetHue, uTime
-        );
-        vec4 vocalGlow = evalVocalAirglow(dPerp, vividPlanetHue, sunSpectral, speakGlow, uTime);
+        /* 4. 3D Volumetric Exospheric State Phenomena (Exospheric Airglow, Diamond-Ring Eclipse, Geomagnetic Corona) */
+        vec4 vocalGlow = evalVocalAirglow(dPerp, vividPlanetHue, sunSpectral, airglowMix, uTime);
         vec4 eclipseDiamond = evalDiamondEclipse(
           p, r2d, dPerp, limbAa, detailLod, holdMix, uTime, vividPlanetHue, false
         );
         vec3 stateExoHdr =
-          (auroraVol.rgb + vocalGlow.rgb + eclipseDiamond.rgb + stormState.rgb * 0.72) * atmoEdgeMask;
+          (vocalGlow.rgb + eclipseDiamond.rgb + stormState.rgb * 0.72) * atmoEdgeMask;
         float stateExoAlpha =
-          clamp(max(max(auroraVol.a, vocalGlow.a), max(eclipseDiamond.a, stormState.a)), 0.0, 0.95) * atmoEdgeMask;
+          clamp(max(max(vocalGlow.a, eclipseDiamond.a), stormState.a), 0.0, 0.95) * atmoEdgeMask;
 
         bool ringInFrontOfLimb = (ringAlpha > 0.0) && (tRing < -b);
         vec3 atmoHalo = atmo.rgb * 1.35 * atmoEdgeMask * (ringInFrontOfLimb ? (1.0 - ringOcc) : 1.0);
         vec3 ringHalo = ringCol * ringAlpha * (ringInFrontOfLimb ? 1.0 : (1.0 - atmo.a * 0.35));
         vec3 bgHalo = atmoHalo + ringHalo;
         if (hitSphere) {
-          vec3 exoBg = bgHalo + (auroraVol.rgb + stormState.rgb * 0.72) * atmoEdgeMask;
-          vec3 diskCol = mix(exoBg, sphereCol + auroraVol.rgb * 0.82, sphereAlpha);
+          vec3 exoBg = bgHalo + stormState.rgb * 0.72 * atmoEdgeMask;
+          vec3 diskCol = mix(exoBg, sphereCol, sphereAlpha);
           if (ringAlpha > 0.0 && tRing < tSphere) {
             vec3 frontRingHdr = mix(ringCol * 0.38, ringCol, ringPattern);
             diskCol = mix(diskCol, frontRingHdr, ringOcc * sphereAlpha);
@@ -3167,7 +3074,7 @@
           alpha = mix(haloAlpha, 1.0, sphereAlpha);
           col = alpha > 1e-3 ? diskTone / max(alpha, 1e-3) : vec3(0.0);
         } else {
-          /* Pure in-scattered atmospheric aureole + Keplerian rings + 3D Polar Aurorae + Eclipse Diamond Ring */
+          /* Pure in-scattered atmospheric aureole + Keplerian rings + Exospheric Airglow + Eclipse Diamond Ring */
           vec3 haloHdr = bgHalo + petrovaSplashHdr * 1.32 + stateExoHdr;
           vec3 haloTone = aces(haloHdr * 0.96);
           float haloLuma = max(haloTone.r, max(haloTone.g, haloTone.b));
@@ -4809,7 +4716,7 @@
     }
 
     /**
-     * Advance the 3D celestial bodies, council conjunction, whispers, and camera choreography.
+     * Advance the 3D celestial bodies, council conjunction, and camera choreography.
      */
     function paint(now, clock) {
       const rawDtMs = view.stamp > 0 ? now - view.stamp : 0;
@@ -4937,7 +4844,6 @@
       /* Update every 3D celestial body's orbital position, council conjunction flight, and shaders */
       const time = now / 1000;
       const shaderTime = time;
-      let bodiesMoving = false;
       const sunId =
         (sceneManifest.agents || []).find((a) => a.rank === "sun")?.id ||
         (sceneManifest.agents || [])[0]?.id ||
@@ -4982,7 +4888,7 @@
         }
         body.prevStateCode = sc;
 
-        /* 1. Anti-strobe Magnetospheric Awakening carrier (never dips on fast thinking <-> tool <-> speaking chains) */
+        /* 1. Anti-strobe active presence carrier (never dips on fast thinking <-> tool <-> speaking chains) */
         const rawAct = sc === 2 || sc === 3 || sc === 4;
         if (rawAct) {
           body.activeHold = 0.32;
@@ -4995,7 +4901,7 @@
         const actRate = actGoal > body.activeMix ? ease(6.8) : ease(5.2);
         body.activeMix = snapNear(lerp(body.activeMix, actGoal, actRate), actGoal);
 
-        /* 2. Ballistic sub-cloud storm / solar flare impulse (~750ms physical decay) + sustained cadence */
+        /* 2. Ballistic tool airglow swell (~750ms physical decay) + sustained cadence */
         if (sc !== 4 && body.toolImpulse > 0) {
           body.toolImpulse *= Math.exp(-dt * 4.4);
           if (body.toolImpulse < 0.002) body.toolImpulse = 0;
@@ -5095,7 +5001,6 @@
         );
         body.conjoinMix = cj.value;
         body.conjoinVel = cj.vel;
-        if (!settled(body.conjoinMix, body.conjoinGoal)) bodiesMoving = true;
 
         const baseFieldScale = body.agent.rank === "sun" ? 1.44 : 1.32;
         const intimateScale = body.agent.rank === "sun" ? 0.80 : 1.0;
@@ -5465,12 +5370,10 @@
           ring.goal = 0;
         }
       }
-      let ringsMoving = false;
       const ringEase = 1 - Math.exp(-5.5 * (dt > 0 ? dt : 0.016));
       for (const ring of rings) {
         ring.lit = !onField && orbitFade < 0.01 ? 0 : lerp(ring.lit, ring.goal, ringEase);
         if (settled(ring.lit, ring.goal)) ring.lit = ring.goal;
-        ringsMoving = ringsMoving || !settled(ring.lit, ring.goal);
         ring.uniforms.uLit.value = ring.lit;
         ring.uniforms.uClock.value = clock;
         ring.uniforms.uFade.value = orbitFade;
@@ -6419,7 +6322,6 @@
         }
         followOrbit();
       },
-      pulseWhisper() {},
       isActive: computeIsActive,
       previewGenesis(spec) {
         frame.dirty = true;

@@ -636,7 +636,7 @@ if (!(agent2Impostor.material.uniforms.uAuxMix.value.w > 0.35)) {
     `circle: idle peer agent-2 should receive subtle council penumbra (peerDim > 0.35) while agent-1 speaks, got ${agent2Impostor.material.uniforms.uAuxMix.value.w}`,
   );
 }
-// pulseBody on streaming message.delta boosts vocal airglow (uStateMix.z) smoothly; pulseWhisper adds no 3D clutter.
+// pulseBody on streaming message.delta boosts vocal airglow (uStateMix.z) smoothly; dead pulseWhisper hook is gone.
 const baseSpeakGlow = agent1Impostor.material.uniforms.uStateMix.value.z;
 sky.pulseBody("agent-1", 1.0);
 for (let i = 0; i < 6; i += 1) frame(20);
@@ -644,7 +644,9 @@ const pulsedSpeakGlow = agent1Impostor.material.uniforms.uStateMix.value.z;
 if (!(pulsedSpeakGlow > baseSpeakGlow + 0.08)) {
   fail(`speaking: sky.pulseBody() must boost vocal airglow uStateMix.z (before=${baseSpeakGlow}, after=${pulsedSpeakGlow})`);
 }
-sky.pulseWhisper("agent-1", "agent-2");
+if ("pulseWhisper" in sky) {
+  fail("orrery: dead pulseWhisper no-op method must be removed from orreryView");
+}
 for (let i = 0; i < 95; i += 1) frame(20);
 if (sky.isActive()) {
   fail("circle: sky.isActive() must return false once steady-state speaking envelope and pulse have settled");
@@ -763,15 +765,25 @@ if (extraEffectFound) {
 }
 for (const requiredToken of [
   "uStateMix",
+  "airglowMix",
   "evalDiamondEclipse",
-  "evalPolarAurora",
-  "evalSubCloudStorm",
   "evalVocalAirglow",
   "evalNoctilucentDream",
   "evalGeomagneticStorm",
 ]) {
   if (!agent1Impostor.material.fragmentShader.includes(requiredToken)) {
     fail(`shader: BODY_FRAGMENT missing astrophysical state raymarching token '${requiredToken}'`);
+  }
+}
+for (const forbiddenToken of [
+  "evalPolarAurora",
+  "evalSubCloudStorm",
+  "polarMagnetoHood",
+  "auroraCurtain",
+  "spokeWave",
+]) {
+  if (agent1Impostor.material.fragmentShader.includes(forbiddenToken)) {
+    fail(`shader: BODY_FRAGMENT must not include removed polar aurora or storm shader token '${forbiddenToken}'`);
   }
 }
 

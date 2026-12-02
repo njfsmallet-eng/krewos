@@ -84,9 +84,11 @@ fn served_bundle_obfuscates_glsl_shaders_and_uniforms() {
         "attenMacro",
         "troposphericGlow",
         "uStateMix",
+        "airglowMix",
         "evalDiamondEclipse",
-        "evalPolarAurora",
-        "evalSubCloudStorm",
+        "evalVocalAirglow",
+        "evalNoctilucentDream",
+        "evalGeomagneticStorm",
     ] {
         assert!(
             !SHELL_PROGRESSIVE_JS.contains(secret_shader_token),
@@ -802,22 +804,27 @@ fn gas_giant_celestial_bodies_render_asymmetric_bands_great_vortex_polar_hood_an
 fn sigil_presence_uses_astrophysical_raymarching_without_2d_dashed_ring_or_vertical_drop() {
     let orrery = module("62_orrery");
     let sigil = module("50_sigil");
+    let stream = module("70_stream");
     for forbidden in [
         "cos(holdAng * 8.0)",
         "intimateStep",
         "COUNCIL_HEIGHT - body.workMix",
+        "evalPolarAurora",
+        "evalSubCloudStorm",
+        "pulseWhisper",
+        "bodiesMoving",
+        "ringsMoving",
     ] {
         assert!(
             !orrery.contains(forbidden),
-            "legacy 2D dashed ring or vertical drop must be removed from 62_orrery.js: {forbidden}"
+            "legacy 2D dashed ring, vertical drop, dead stub, or rejected aurora/storm effect must be removed from 62_orrery.js: {forbidden}"
         );
     }
     for required in [
         "uniform vec4 uStateMix;",
         "uniform vec4 uAuxMix;",
+        "airglowMix",
         "evalDiamondEclipse",
-        "evalPolarAurora",
-        "evalSubCloudStorm",
         "evalVocalAirglow",
         "evalNoctilucentDream",
         "evalGeomagneticStorm",
@@ -828,8 +835,10 @@ fn sigil_presence_uses_astrophysical_raymarching_without_2d_dashed_ring_or_verti
         );
     }
     assert!(
-        sigil.contains("onEvent(\"message.delta\", beat)") && !sigil.contains("pulseWhisper"),
-        "50_sigil.js must drive pulseBody on message.delta without triggering 3D whisper clutter"
+        sigil.contains("onEvent(\"message.delta\", beat)")
+            && !sigil.contains("pulseWhisper")
+            && !stream.contains("pulseWhisper"),
+        "50_sigil.js and 70_stream.js must contain zero dead pulseWhisper calls"
     );
 }
 
