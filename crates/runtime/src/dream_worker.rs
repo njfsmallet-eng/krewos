@@ -152,7 +152,10 @@ fn dream_llm_backend(state: &RuntimeApiState) -> OneTurnLlmBackend {
         return OneTurnLlmBackend::Stub(StubByokProvider::with_reply("dream-stub"));
     }
     if let Some(config) = state.dream_openai_compat_config() {
-        return OneTurnLlmBackend::OpenAiCompatible(OpenAiCompatProvider::new(config.clone()));
+        let dream_cfg = config
+            .clone()
+            .with_max_retries(crate::openai_compat::LLM_DREAM_MAX_RETRIES.min(config.max_retries));
+        return OneTurnLlmBackend::OpenAiCompatible(OpenAiCompatProvider::new(dream_cfg));
     }
     OneTurnLlmBackend::Stub(StubByokProvider::with_reply("dream-stub"))
 }

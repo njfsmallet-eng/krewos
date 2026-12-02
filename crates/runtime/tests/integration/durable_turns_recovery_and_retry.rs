@@ -74,7 +74,10 @@ async fn controlled_chat(State(provider): State<ControlledProvider>) -> impl Int
     if provider.fail_mode.load(Ordering::SeqCst) {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
-            [(header::CONTENT_TYPE, "application/json")],
+            [
+                (header::CONTENT_TYPE, "application/json"),
+                (header::RETRY_AFTER, "0"),
+            ],
             json!({ "error": "upstream boom" }).to_string(),
         )
             .into_response();

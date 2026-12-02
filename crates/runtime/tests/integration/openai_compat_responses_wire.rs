@@ -189,7 +189,12 @@ fn responses_wire_failed_event_is_upstream_failure() {
     let sse = event(json!({ "type": "response.failed",
         "response": { "error": { "code": "server_error", "message": "model overloaded" } } }));
     let mock = spawn_mock(sse);
-    let result = provider(&mock.base_url).complete_one_turn(
+    let no_retry_provider = OpenAiCompatProvider::new(
+        OpenAiCompatConfig::new(&mock.base_url, "gpt-6.1-sol")
+            .with_wire_api(WireApi::Responses)
+            .with_max_retries(0),
+    );
+    let result = no_retry_provider.complete_one_turn(
         TEST_KEY,
         &[ChatCompletionMessage::system_user("user", "hi")],
     );

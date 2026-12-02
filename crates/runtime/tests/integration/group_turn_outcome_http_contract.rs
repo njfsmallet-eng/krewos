@@ -49,6 +49,7 @@ async fn mock_chat(State(state): State<MockState>) -> impl IntoResponse {
     match state.mode {
         MockMode::Upstream500 => (
             StatusCode::INTERNAL_SERVER_ERROR,
+            [(axum::http::header::RETRY_AFTER, "0")],
             axum::Json(json!({ "error": "boom" })),
         )
             .into_response(),
@@ -106,6 +107,7 @@ async fn multi_mock_chat(State(state): State<MultiMockState>) -> impl IntoRespon
     match script {
         MockLlmScript::Upstream500 => (
             StatusCode::INTERNAL_SERVER_ERROR,
+            [("x-should-retry", "false")],
             axum::Json(json!({ "error": "boom" })),
         )
             .into_response(),

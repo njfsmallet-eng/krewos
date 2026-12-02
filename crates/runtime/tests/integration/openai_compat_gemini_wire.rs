@@ -383,7 +383,9 @@ fn gemini_wire_error_event_is_upstream_failure_without_leaking_key() {
     }));
     let mock = spawn_mock(vec![sse]);
     let provider = OpenAiCompatProvider::new(
-        OpenAiCompatConfig::new(&mock.base_url, "gemini-2.5-flash").with_wire_api(WireApi::Gemini),
+        OpenAiCompatConfig::new(&mock.base_url, "gemini-2.5-flash")
+            .with_wire_api(WireApi::Gemini)
+            .with_max_retries(0),
     );
     let result = provider.complete_one_turn(
         TEST_KEY,

@@ -562,7 +562,10 @@ pub async fn optimize_agent_profile(
         && let (Some(byok), Some(cfg)) = (state.server_byok(), state.openai_compat_config())
     {
         let api_key = byok.api_key().to_string();
-        let provider = OpenAiCompatProvider::new(cfg.clone());
+        let optimize_cfg = cfg.clone().with_max_retries(
+            crate::openai_compat::LLM_OPTIMIZE_PROFILE_MAX_RETRIES.min(cfg.max_retries),
+        );
+        let provider = OpenAiCompatProvider::new(optimize_cfg);
         let energy = parsed.energy.unwrap_or(50).min(100);
         let warmth = parsed.warmth.unwrap_or(50).min(100);
         let rigor = parsed.rigor.unwrap_or(50).min(100);

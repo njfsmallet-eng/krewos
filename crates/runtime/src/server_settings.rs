@@ -7,7 +7,10 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use crate::api_state::RuntimeApiState;
 use crate::mcp_config::{MCP_CONFIG_FILE_NAME, McpConfigError, parse_mcp_config};
 use crate::mcp_transport::{McpClientSettings, McpTransportClient};
-use crate::openai_compat::{OpenAiCompatConfig, ReasoningEffort, WireApi};
+use crate::openai_compat::{
+    LLM_DREAM_MAX_RETRIES, LLM_MAX_RETRIES_DEFAULT, LLM_MAX_RETRIES_MAX, OpenAiCompatConfig,
+    ReasoningEffort, WireApi,
+};
 use crate::shell_exec::{ShellExecConfig, ShellExecConfigError};
 use crate::store::{SqliteStore, StoreError};
 use crate::tool_bus::RuntimeEventBus;
@@ -26,6 +29,8 @@ pub const DEFAULT_LLM_MODEL: &str = "gpt-6-luna";
 pub const KREWOS_LLM_REASONING_EFFORT_ENV: &str = "KREWOS_LLM_REASONING_EFFORT";
 /// Optional wire API: `chat_completions` (default) or `responses`. Unknown values fail closed.
 pub const KREWOS_LLM_WIRE_API_ENV: &str = "KREWOS_LLM_WIRE_API";
+/// Optional max retries per LLM pass (`0..=50`, default `10`). Out-of-range values fail closed.
+pub const KREWOS_LLM_MAX_RETRIES_ENV: &str = "KREWOS_LLM_MAX_RETRIES";
 
 /// Env var for the local SQLite data directory (default: repo-root `data/`).
 pub const KREWOS_DATA_DIR_ENV: &str = "KREWOS_DATA_DIR";
@@ -198,11 +203,31 @@ pub fn runtime_api_state_for_app_with_settings(
     ))
 }
 
+pub fn llm_max_retries_from_lookup(
+    mut lookup: impl FnMut(&str) -> Option<String>,
+) -> Result<u32, String> {
+    let Some(raw) = lookup(KREWOS_LLM_MAX_RETRIES_ENV) else {
+        return Ok(LLM_MAX_RETRIES_DEFAULT);
+    };
+    let parsed = raw.parse::<u32>().map_err(|_| {
+        format!(
+            "invalid {KREWOS_LLM_MAX_RETRIES_ENV}={raw:?}: expected integer in 0..={LLM_MAX_RETRIES_MAX}"
+        )
+    })?;
+    if parsed > LLM_MAX_RETRIES_MAX {
+        return Err(format!(
+            "invalid {KREWOS_LLM_MAX_RETRIES_ENV}={parsed}: must be <= {LLM_MAX_RETRIES_MAX}"
+        ));
+    }
+    Ok(parsed)
+}
+
 pub fn llm_settings_from_env() -> Option<LlmEnvSettings> {
     let api_key = llm_api_key_from_env()?;
     let base_url = llm_base_url_from_env()?;
+    let max_retries = llm_max_retries_from_lookup(trimmed_nonempty_env).ok()?;
     let model = llm_model_from_env();
-    let mut config = OpenAiCompatConfig::new(base_url, model);
+    let mut config = OpenAiCompatConfig::new(base_url, model).with_max_retries(max_retries);
     if let Some(effort) = trimmed_nonempty_env(KREWOS_LLM_REASONING_EFFORT_ENV)
         .and_then(|value| ReasoningEffort::new(&value))
     {
@@ -211,7 +236,9 @@ pub fn llm_settings_from_env() -> Option<LlmEnvSettings> {
     if let Some(value) = trimmed_nonempty_env(KREWOS_LLM_WIRE_API_ENV) {
         config = config.with_wire_api(WireApi::parse(&value)?);
     }
-    let mut dream_config = config.clone();
+    let mut dream_config = config
+        .clone()
+        .with_max_retries(LLM_DREAM_MAX_RETRIES.min(max_retries));
     if let Some(model) = trimmed_nonempty_env(KREWOS_DREAM_MODEL_ENV) {
         dream_config = dream_config.with_model(model);
     }
@@ -309,6 +336,7 @@ pub fn validate_startup_config() -> Result<SqliteStore, String> {
 
 fn validate_env_and_mcp_config() -> Result<(), String> {
     turn_limits_from_env().map_err(|e| e.to_string())?;
+    llm_max_retries_from_lookup(trimmed_nonempty_env)?;
     crate::lsp::lsp_enabled_from_lookup(trimmed_nonempty_env)?;
     crate::shell_exec::brew_allowed_taps_from_lookup(trimmed_nonempty_env)?;
     shell_exec_config_from_env().map_err(|e| e.to_string())?;

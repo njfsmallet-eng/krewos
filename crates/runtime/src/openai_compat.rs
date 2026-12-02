@@ -13,6 +13,18 @@ use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue, RETRY
 use serde::Serialize;
 use serde_json::{Value, json};
 
+/// Default maximum retry attempts per LLM pass (Claude Code parity: 1 initial + 10 retries).
+pub const LLM_MAX_RETRIES_DEFAULT: u32 = 10;
+
+/// Upper bound accepted by `KREWOS_LLM_MAX_RETRIES`.
+pub const LLM_MAX_RETRIES_MAX: u32 = 50;
+
+/// Retry ceiling for background memory dreams (`dream_jobs` owns long-horizon SQLite backoff).
+pub const LLM_DREAM_MAX_RETRIES: u32 = 3;
+
+/// Retry ceiling for interactive `POST /api/agents/optimize-profile` before deterministic fallback.
+pub const LLM_OPTIMIZE_PROFILE_MAX_RETRIES: u32 = 1;
+
 /// Server-side OpenAI-compatible endpoint configuration (`KREWOS_LLM_*` env).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenAiCompatConfig {
@@ -22,6 +34,8 @@ pub struct OpenAiCompatConfig {
     pub reasoning_effort: Option<ReasoningEffort>,
     /// Which OpenAI wire API the client speaks (`/chat/completions` by default).
     pub wire_api: WireApi,
+    /// Maximum automatic retry attempts on transient upstream failures before visible text streams.
+    pub max_retries: u32,
 }
 
 /// OpenAI or Gemini wire API for completions.
@@ -71,6 +85,7 @@ impl OpenAiCompatConfig {
             model: model.into(),
             reasoning_effort: None,
             wire_api: WireApi::default(),
+            max_retries: LLM_MAX_RETRIES_DEFAULT,
         }
     }
 
@@ -91,6 +106,11 @@ impl OpenAiCompatConfig {
 
     pub fn with_model(mut self, model: impl Into<String>) -> Self {
         self.model = model.into();
+        self
+    }
+
+    pub fn with_max_retries(mut self, max_retries: u32) -> Self {
+        self.max_retries = max_retries;
         self
     }
 }
@@ -176,15 +196,16 @@ fn upstream_failure_from_reqwest(err: reqwest::Error) -> OpenAiCompatError {
 }
 
 fn upstream_failure_from_http_status(status: reqwest::StatusCode, body: &str) -> OpenAiCompatError {
+    let body = body.trim();
     let kind = match status {
         reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN => {
             UpstreamFailureKind::Unauthorized
         }
         reqwest::StatusCode::TOO_MANY_REQUESTS => UpstreamFailureKind::RateLimited,
+        s if s.as_u16() == 529 => UpstreamFailureKind::RateLimited,
         _ => UpstreamFailureKind::Other,
     };
     let mut detail = format!("http {}", status.as_u16());
-    let body = body.trim();
     if !body.is_empty() {
         detail.push(' ');
         detail.push_str(body);
@@ -1276,106 +1297,595 @@ impl OpenAiCompatProvider {
         }
         let url = endpoint_url_for_config(&self.config);
         let body = request_body(&self.config, messages, tools);
-
-        let deadline = Instant::now() + LLM_STREAM_DEADLINE;
+        let headers = request_headers(api_key, self.config.wire_api)?;
+        let max_retries = self.config.max_retries;
         let client = self.blocking_client()?;
 
-        let mut rate_limit_attempt = 0u32;
-        let response = loop {
+        let mut attempt = 0u32;
+        loop {
             if is_cancelled() {
                 return Ok(OpenAiCompatTurnResult::default());
             }
-            let response = client
+            let send_result = client
                 .post(url.clone())
-                .headers(request_headers(api_key, self.config.wire_api)?)
+                .headers(headers.clone())
                 .json(&body)
-                .send()
-                .map_err(upstream_failure_from_reqwest)?;
+                .send();
+
+            let response = match send_result {
+                Ok(resp) => resp,
+                Err(req_err) => {
+                    let retryable = reqwest_error_is_retryable(&req_err);
+                    let err = upstream_failure_from_reqwest(req_err);
+                    if retryable && attempt < max_retries {
+                        let delay = llm_retry_delay_with_jitter(attempt, None);
+                        log_llm_upstream_retry(
+                            attempt + 1,
+                            max_retries,
+                            delay,
+                            "transport_error",
+                            &err,
+                        );
+                        if sleep_for_llm_retry_cancellable(delay, &mut is_cancelled) {
+                            return Ok(OpenAiCompatTurnResult::default());
+                        }
+                        attempt += 1;
+                        continue;
+                    }
+                    return Err(err);
+                }
+            };
 
             if is_cancelled() {
                 return Ok(OpenAiCompatTurnResult::default());
             }
-            if response.status() == reqwest::StatusCode::UNAUTHORIZED
-                || response.status() == reqwest::StatusCode::FORBIDDEN
-            {
-                return Err(upstream_failure_from_http_status(response.status(), ""));
-            }
-            if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS
-                && rate_limit_attempt < LLM_RATE_LIMIT_MAX_RETRIES
-            {
-                let retry_after = parse_retry_after_header(response.headers());
-                let delay = llm_rate_limit_retry_delay(rate_limit_attempt, retry_after);
-                tracing::warn!(
-                    attempt = rate_limit_attempt + 1,
-                    wait_ms = delay.as_millis() as u64,
-                    "llm_rate_limited_retry"
-                );
-                // Blocking sleep: only valid on the Tokio blocking pool (see
-                // [`crate::agent_loop::stream_openai_pass`]).
-                sleep_for_llm_rate_limit_on_blocking_worker(delay);
-                rate_limit_attempt += 1;
-                continue;
-            }
-            break response;
-        };
 
-        if !response.status().is_success() {
-            let status = response.status();
-            let body = read_error_body(response);
-            return Err(upstream_failure_from_http_status(status, &body));
+            if !response.status().is_success() {
+                let status = response.status();
+                let resp_headers = response.headers().clone();
+                let err_body = if status == reqwest::StatusCode::UNAUTHORIZED
+                    || status == reqwest::StatusCode::FORBIDDEN
+                {
+                    String::new()
+                } else {
+                    read_error_body(response)
+                };
+                let (err, retry_plan) =
+                    http_failure_retry_decision(status, &resp_headers, &err_body);
+                if let Some((retry_after, reason)) = retry_plan
+                    && attempt < max_retries
+                {
+                    let delay = llm_retry_delay_with_jitter(attempt, retry_after);
+                    log_llm_upstream_retry(attempt + 1, max_retries, delay, reason, &err);
+                    if sleep_for_llm_retry_cancellable(delay, &mut is_cancelled) {
+                        return Ok(OpenAiCompatTurnResult::default());
+                    }
+                    attempt += 1;
+                    continue;
+                }
+                return Err(err);
+            }
+
+            let deadline = Instant::now() + LLM_STREAM_DEADLINE;
+            let mut emitted_visible_content = false;
+            let stream_result = {
+                let mut tracked_on_content = |piece: &str| {
+                    if !piece.is_empty() {
+                        emitted_visible_content = true;
+                    }
+                    on_content(piece);
+                };
+                read_sse_turn_cancellable(
+                    BufReader::new(DeadlineRead::new(response, move || {
+                        Instant::now() >= deadline
+                    })),
+                    self.config.wire_api,
+                    &mut is_cancelled,
+                    &mut tracked_on_content,
+                )
+            };
+
+            match stream_result {
+                Ok(turn) => return Ok(turn),
+                Err(stream_err) => {
+                    if !emitted_visible_content
+                        && attempt < max_retries
+                        && let Some((retry_after, reason)) =
+                            classify_stream_error_for_retry(&stream_err)
+                    {
+                        let delay = llm_retry_delay_with_jitter(attempt, retry_after);
+                        log_llm_upstream_retry(
+                            attempt + 1,
+                            max_retries,
+                            delay,
+                            reason,
+                            &stream_err,
+                        );
+                        if sleep_for_llm_retry_cancellable(delay, &mut is_cancelled) {
+                            return Ok(OpenAiCompatTurnResult::default());
+                        }
+                        attempt += 1;
+                        continue;
+                    }
+                    return Err(stream_err);
+                }
+            }
         }
-
-        read_sse_turn_cancellable(
-            BufReader::new(DeadlineRead::new(response, move || {
-                Instant::now() >= deadline
-            })),
-            self.config.wire_api,
-            &mut is_cancelled,
-            &mut on_content,
-        )
     }
 }
 
 /// TCP/TLS connect budget for the LLM endpoint.
 const LLM_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Bounded retries when the provider returns HTTP 429 before a stream starts.
-const LLM_RATE_LIMIT_MAX_RETRIES: u32 = 3;
+const LLM_RETRY_BACKOFF_BASE_MS: u64 = 500;
 
-const LLM_RATE_LIMIT_BACKOFF_BASE_MS: u64 = 500;
+/// Exponential backoff plateau (32 s, with ±25 % jitter applied around the base curve).
+const LLM_RETRY_MAX_BACKOFF_MS: u64 = 32_000;
 
-const LLM_RATE_LIMIT_MAX_WAIT: Duration = Duration::from_secs(30);
+/// Ceiling applied to explicit `retry-after-ms` / `Retry-After` hints so a single saturated
+/// backend behind an AI gateway cannot stall a turn indefinitely.
+const LLM_RETRY_AFTER_MAX_WAIT: Duration = Duration::from_secs(60);
 
-fn llm_rate_limit_retry_delay(attempt: u32, retry_after: Option<Duration>) -> Duration {
-    let exponential =
-        Duration::from_millis(LLM_RATE_LIMIT_BACKOFF_BASE_MS * 2u64.pow(attempt.min(16)));
-    let wait = retry_after.unwrap_or(exponential);
-    wait.min(LLM_RATE_LIMIT_MAX_WAIT)
+/// Poll interval while sleeping on a blocking worker so turn stop / preemption wakes promptly.
+const LLM_CANCEL_POLL_SLICE: Duration = Duration::from_millis(50);
+
+static JITTER_FALLBACK_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn uniform_jitter_bps() -> u64 {
+    let mut bytes = [0u8; 8];
+    let sample = if getrandom::getrandom(&mut bytes).is_ok() {
+        u64::from_le_bytes(bytes)
+    } else {
+        let seq = JITTER_FALLBACK_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos() as u64)
+            .unwrap_or(0);
+        seq.wrapping_mul(6364136223846793005).wrapping_add(nanos)
+    };
+    // Maps uniformly onto 7_500..=12_500 basis points (0.75x ..= 1.25x, i.e. ±25 % jitter).
+    7_500 + (sample % 5_001)
 }
 
-fn parse_retry_after_header(headers: &HeaderMap) -> Option<Duration> {
-    let value = headers.get(RETRY_AFTER)?.to_str().ok()?.trim();
-    if value.is_empty() {
+fn llm_exponential_backoff_base_ms(attempt: u32) -> u64 {
+    let factor = 1u64.checked_shl(attempt.min(16)).unwrap_or(u64::MAX);
+    LLM_RETRY_BACKOFF_BASE_MS
+        .saturating_mul(factor)
+        .min(LLM_RETRY_MAX_BACKOFF_MS)
+}
+
+fn llm_retry_delay_with_jitter(attempt: u32, retry_after: Option<Duration>) -> Duration {
+    if let Some(explicit) = retry_after {
+        return explicit.min(LLM_RETRY_AFTER_MAX_WAIT);
+    }
+    let base_ms = llm_exponential_backoff_base_ms(attempt);
+    let jittered_ms = base_ms.saturating_mul(uniform_jitter_bps()) / 10_000;
+    Duration::from_millis(jittered_ms)
+}
+
+fn parse_should_retry_header(headers: &HeaderMap) -> Option<bool> {
+    let raw = headers.get("x-should-retry")?.to_str().ok()?.trim();
+    if raw.eq_ignore_ascii_case("true") {
+        Some(true)
+    } else if raw.eq_ignore_ascii_case("false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn parse_retry_after_ms_str(raw: &str) -> Option<Duration> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
         return None;
     }
-    if let Ok(seconds) = value.parse::<u64>() {
-        return Some(Duration::from_secs(seconds));
+    if let Ok(ms) = trimmed.parse::<u64>() {
+        return Some(Duration::from_millis(ms).min(LLM_RETRY_AFTER_MAX_WAIT));
     }
-    if let Ok(until) = httpdate::parse_http_date(value) {
-        let now = std::time::SystemTime::now();
-        if let Ok(delta) = until.duration_since(now) {
-            return Some(delta);
-        }
+    if let Ok(ms) = trimmed.parse::<f64>()
+        && ms.is_finite()
+        && ms >= 0.0
+    {
+        let clamped_secs = (ms / 1000.0).min(LLM_RETRY_AFTER_MAX_WAIT.as_secs_f64());
+        return Some(Duration::from_secs_f64(clamped_secs));
     }
     None
 }
 
-/// 429 backoff sleep for the synchronous reqwest client (must run on Tokio's blocking pool).
-fn sleep_for_llm_rate_limit_on_blocking_worker(delay: Duration) {
-    if delay.is_zero() {
-        return;
+fn parse_retry_after_value_str(raw: &str) -> Option<Duration> {
+    let value = raw.trim();
+    if value.is_empty() {
+        return None;
     }
-    std::thread::sleep(delay);
+    if let Ok(seconds) = value.parse::<u64>() {
+        return Some(Duration::from_secs(seconds).min(LLM_RETRY_AFTER_MAX_WAIT));
+    }
+    if let Ok(seconds) = value.parse::<f64>()
+        && seconds.is_finite()
+        && seconds >= 0.0
+    {
+        return Some(Duration::from_secs_f64(
+            seconds.min(LLM_RETRY_AFTER_MAX_WAIT.as_secs_f64()),
+        ));
+    }
+    if let Ok(until) = httpdate::parse_http_date(value) {
+        let now = std::time::SystemTime::now();
+        let delta = until.duration_since(now).unwrap_or(Duration::ZERO);
+        return Some(delta.min(LLM_RETRY_AFTER_MAX_WAIT));
+    }
+    None
+}
+
+fn parse_retry_after_header(headers: &HeaderMap) -> Option<Duration> {
+    if let Some(ms_hdr) = headers.get("retry-after-ms").and_then(|v| v.to_str().ok())
+        && let Some(delay) = parse_retry_after_ms_str(ms_hdr)
+    {
+        return Some(delay);
+    }
+    let value = headers.get(RETRY_AFTER)?.to_str().ok()?;
+    parse_retry_after_value_str(value)
+}
+
+/// Interruptible backoff sleep for the synchronous reqwest client (runs on Tokio's blocking pool).
+/// Returns `true` when `is_cancelled` triggered before the wait completed.
+fn sleep_for_llm_retry_cancellable(
+    delay: Duration,
+    is_cancelled: &mut impl FnMut() -> bool,
+) -> bool {
+    if is_cancelled() {
+        return true;
+    }
+    if delay.is_zero() {
+        return false;
+    }
+    let deadline = Instant::now() + delay;
+    loop {
+        if is_cancelled() {
+            return true;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        let slice = (deadline - now).min(LLM_CANCEL_POLL_SLICE);
+        std::thread::sleep(slice);
+    }
+}
+
+fn log_llm_upstream_retry(
+    attempt: u32,
+    max_retries: u32,
+    delay: Duration,
+    reason: &'static str,
+    err: &OpenAiCompatError,
+) {
+    tracing::warn!(
+        attempt,
+        max_retries,
+        wait_ms = delay.as_millis() as u64,
+        reason,
+        upstream_detail = %crate::turn_trace::redact_upstream_detail(err.detail()),
+        "llm_upstream_retry"
+    );
+}
+
+fn reqwest_error_is_retryable(err: &reqwest::Error) -> bool {
+    !err.is_builder() && !err.is_redirect() && !err.is_status()
+}
+
+fn http_failure_retry_decision(
+    status: reqwest::StatusCode,
+    headers: &HeaderMap,
+    body: &str,
+) -> (OpenAiCompatError, Option<(Option<Duration>, &'static str)>) {
+    let err = upstream_failure_from_http_status(status, body);
+    if err.kind() == UpstreamFailureKind::Unauthorized {
+        return (err, None);
+    }
+    let json_meta = serde_json::from_str::<Value>(body.trim())
+        .ok()
+        .map(|val| inspect_error_json(&val));
+    let should_retry_override = parse_should_retry_header(headers)
+        .or_else(|| json_meta.as_ref().and_then(|m| m.explicit_should_retry));
+    if should_retry_override == Some(false) {
+        return (err, None);
+    }
+    let code = status.as_u16();
+    let status_retryable =
+        matches!(code, 408 | 409 | 429 | 500..=599) || should_retry_override == Some(true);
+    if !status_retryable {
+        return (err, None);
+    }
+    let retry_after = parse_retry_after_header(headers)
+        .or_else(|| json_meta.as_ref().and_then(|m| m.retry_after));
+    let reason = if code == 429 || code == 529 || err.kind() == UpstreamFailureKind::RateLimited {
+        "http_rate_limited"
+    } else if (500..=599).contains(&code) {
+        "http_5xx"
+    } else {
+        "http_transient"
+    };
+    (err, Some((retry_after, reason)))
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ParsedErrorMeta {
+    kind: UpstreamFailureKind,
+    retryable: bool,
+    retry_after: Option<Duration>,
+    explicit_should_retry: Option<bool>,
+    reason: &'static str,
+}
+
+fn inspect_embedded_json_headers(
+    headers_map: &serde_json::Map<String, Value>,
+) -> (Option<Duration>, Option<bool>) {
+    let get_str = |target: &str| -> Option<&str> {
+        headers_map
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(target))
+            .and_then(|(_, v)| v.as_str())
+    };
+    let should_retry = get_str("x-should-retry").and_then(|raw| {
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("true") {
+            Some(true)
+        } else if trimmed.eq_ignore_ascii_case("false") {
+            Some(false)
+        } else {
+            None
+        }
+    });
+    let retry_after = get_str("retry-after-ms")
+        .and_then(parse_retry_after_ms_str)
+        .or_else(|| get_str("retry-after").and_then(parse_retry_after_value_str));
+    (retry_after, should_retry)
+}
+
+fn classify_error_token(token: &str) -> Option<(UpstreamFailureKind, bool, &'static str)> {
+    let norm = token.trim().to_ascii_lowercase().replace(['-', ' '], "_");
+    if norm.is_empty() || norm == "error" || norm == "response.failed" || norm == "failed" {
+        return None;
+    }
+    if matches!(
+        norm.as_str(),
+        "unauthorized"
+            | "forbidden"
+            | "unauthenticated"
+            | "permission_denied"
+            | "authentication_error"
+            | "permission_error"
+            | "invalid_api_key"
+    ) {
+        return Some((UpstreamFailureKind::Unauthorized, false, "sse_unauthorized"));
+    }
+    if matches!(
+        norm.as_str(),
+        "invalid_request_error"
+            | "invalid_request"
+            | "invalid_argument"
+            | "bad_request"
+            | "context_length_exceeded"
+            | "content_filter"
+            | "not_found"
+            | "not_found_error"
+            | "model_not_found"
+            | "failed_precondition"
+            | "unimplemented"
+            | "out_of_range"
+            | "billing_not_active"
+    ) {
+        return Some((UpstreamFailureKind::Other, false, "sse_non_retryable"));
+    }
+    if matches!(
+        norm.as_str(),
+        "too_many_requests"
+            | "no_capacity"
+            | "rate_limit_exceeded"
+            | "rate_limit_error"
+            | "rate_limited"
+            | "throttling"
+            | "throttling_exception"
+            | "throttled"
+            | "overloaded"
+            | "overloaded_error"
+            | "engine_overloaded"
+            | "model_overloaded"
+            | "resource_exhausted"
+            | "service_quota_exceeded"
+            | "insufficient_capacity"
+            | "capacity_exceeded"
+    ) || norm.contains("rate_limit")
+        || norm.contains("throttl")
+        || norm.contains("no_capacity")
+        || norm.contains("overload")
+        || norm.contains("resource_exhausted")
+    {
+        return Some((UpstreamFailureKind::RateLimited, true, "sse_rate_limited"));
+    }
+    if matches!(
+        norm.as_str(),
+        "server_error"
+            | "internal_error"
+            | "internal"
+            | "internal_server_error"
+            | "service_unavailable"
+            | "service_unavailable_exception"
+            | "unavailable"
+            | "bad_gateway"
+            | "gateway_timeout"
+            | "timeout"
+            | "request_timeout"
+            | "deadline_exceeded"
+            | "model_not_ready"
+            | "model_not_ready_exception"
+            | "model_error"
+            | "upstream_error"
+            | "api_error"
+            | "aborted"
+    ) {
+        return Some((UpstreamFailureKind::Other, true, "sse_server_error"));
+    }
+    None
+}
+
+fn classify_numeric_code(code: u64) -> Option<(UpstreamFailureKind, bool, &'static str)> {
+    match code {
+        401 | 403 => Some((UpstreamFailureKind::Unauthorized, false, "sse_unauthorized")),
+        429 | 529 => Some((UpstreamFailureKind::RateLimited, true, "sse_rate_limited")),
+        408 | 409 | 500..=599 => Some((UpstreamFailureKind::Other, true, "sse_server_error")),
+        400..=499 => Some((UpstreamFailureKind::Other, false, "sse_non_retryable")),
+        _ => None,
+    }
+}
+
+fn classify_error_message_fallback(
+    message: &str,
+) -> Option<(UpstreamFailureKind, bool, &'static str)> {
+    let lower = message.to_ascii_lowercase();
+    if [
+        "no capacity",
+        "out of capacity",
+        "too many requests",
+        "rate limit",
+        "throttl",
+        "overloaded",
+        "resource exhausted",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+    {
+        return Some((UpstreamFailureKind::RateLimited, true, "sse_rate_limited"));
+    }
+    if [
+        "temporarily unavailable",
+        "service unavailable",
+        "bad gateway",
+        "gateway timeout",
+        "internal server error",
+        "connection reset",
+        "model not ready",
+        "try again",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+    {
+        return Some((UpstreamFailureKind::Other, true, "sse_server_error"));
+    }
+    None
+}
+
+fn inspect_error_json(value: &Value) -> ParsedErrorMeta {
+    let err_node = value
+        .get("error")
+        .or_else(|| value.pointer("/response/error"));
+
+    let (retry_after, explicit_should_retry) = err_node
+        .and_then(|e| e.get("headers"))
+        .or_else(|| value.get("headers"))
+        .and_then(Value::as_object)
+        .map(inspect_embedded_json_headers)
+        .unwrap_or((None, None));
+
+    let mut verdict: Option<(UpstreamFailureKind, bool, &'static str)> = None;
+
+    if let Some(obj) = err_node.and_then(Value::as_object) {
+        for field in ["code", "type", "status"] {
+            if verdict.is_some() {
+                break;
+            }
+            match obj.get(field) {
+                Some(Value::String(s)) => verdict = classify_error_token(s),
+                Some(Value::Number(n)) => {
+                    if let Some(code) = n.as_u64() {
+                        verdict = classify_numeric_code(code);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if verdict.is_none()
+            && let Some(msg) = obj.get("message").and_then(Value::as_str)
+        {
+            verdict = classify_error_message_fallback(msg);
+        }
+    } else if let Some(err_str) = err_node.and_then(Value::as_str) {
+        verdict =
+            classify_error_token(err_str).or_else(|| classify_error_message_fallback(err_str));
+    }
+
+    if verdict.is_none() {
+        for field in ["code", "status", "type"] {
+            if verdict.is_some() {
+                break;
+            }
+            match value.get(field) {
+                Some(Value::String(s)) => verdict = classify_error_token(s),
+                Some(Value::Number(n)) => {
+                    if let Some(code) = n.as_u64() {
+                        verdict = classify_numeric_code(code);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if verdict.is_none()
+        && let Some(msg) = value.get("message").and_then(Value::as_str)
+    {
+        verdict = classify_error_message_fallback(msg);
+    }
+
+    let (kind, mut retryable, reason) =
+        verdict.unwrap_or((UpstreamFailureKind::Other, false, "sse_error"));
+    if kind == UpstreamFailureKind::Unauthorized {
+        retryable = false;
+    } else if let Some(explicit) = explicit_should_retry {
+        retryable = explicit;
+    }
+
+    ParsedErrorMeta {
+        kind,
+        retryable,
+        retry_after,
+        explicit_should_retry,
+        reason,
+    }
+}
+
+fn upstream_error_from_json_payload(value: &Value, payload: &str) -> OpenAiCompatError {
+    let meta = inspect_error_json(value);
+    OpenAiCompatError::UpstreamFailed {
+        kind: meta.kind,
+        detail: payload.to_string(),
+    }
+}
+
+fn classify_stream_error_for_retry(
+    err: &OpenAiCompatError,
+) -> Option<(Option<Duration>, &'static str)> {
+    if err.kind() == UpstreamFailureKind::Unauthorized {
+        return None;
+    }
+    let detail = err.detail();
+    if detail == "upstream_stream_idle" {
+        return Some((None, "stream_idle_timeout"));
+    }
+    if detail == "upstream_empty_body" {
+        return Some((None, "empty_body"));
+    }
+    if detail.starts_with("upstream_stream_io:") {
+        return Some((None, "stream_io_error"));
+    }
+    if detail.starts_with('{')
+        && let Ok(val) = serde_json::from_str::<Value>(detail)
+    {
+        let meta = inspect_error_json(&val);
+        if meta.retryable {
+            return Some((meta.retry_after, meta.reason));
+        }
+    }
+    None
 }
 
 /// Silence budget: blocking reqwest applies its `timeout` to the response headers and again to
@@ -1453,7 +1963,9 @@ fn upstream_body_failure(detail: &str) -> OpenAiCompatError {
 }
 
 /// Body read failures: past the deadline, or silent past the idle budget (reqwest wraps its
-/// timeout in an `io::Error`), the provider is unreachable.
+/// timeout in an `io::Error`), the provider is unreachable. Other transport read failures carry
+/// the `upstream_stream_io:` prefix so pre-content retries can distinguish them while mid-stream
+/// aborts stay `UpstreamFailureKind::Other`.
 fn stream_read_failure(err: std::io::Error) -> OpenAiCompatError {
     let detail = match err.get_ref() {
         Some(inner) if inner.is::<StreamDeadlineElapsed>() => "upstream_stream_deadline",
@@ -1464,7 +1976,7 @@ fn stream_read_failure(err: std::io::Error) -> OpenAiCompatError {
         {
             "upstream_stream_idle"
         }
-        _ => return OpenAiCompatError::other(err.to_string()),
+        _ => return OpenAiCompatError::other(format!("upstream_stream_io: {err}")),
     };
     OpenAiCompatError::UpstreamFailed {
         kind: UpstreamFailureKind::Unreachable,
@@ -1710,7 +2222,7 @@ impl SseTurnAccumulator {
         let value: Value = serde_json::from_str(payload)
             .map_err(|_| OpenAiCompatError::other(line.to_string()))?;
         match self.wire_api {
-            WireApi::ChatCompletions => self.apply_chat_chunk(&value, on_content),
+            WireApi::ChatCompletions => self.apply_chat_chunk(&value, payload, on_content),
             WireApi::Responses => self.apply_responses_event(&value, payload, on_content),
             WireApi::Gemini => self.apply_gemini_event(&value, payload, on_content),
         }
@@ -1719,8 +2231,17 @@ impl SseTurnAccumulator {
     fn apply_chat_chunk(
         &mut self,
         value: &Value,
+        payload: &str,
         on_content: &mut impl FnMut(&str),
     ) -> Result<(), OpenAiCompatError> {
+        if value.get("error").is_some()
+            && value
+                .get("choices")
+                .and_then(Value::as_array)
+                .is_none_or(Vec::is_empty)
+        {
+            return Err(upstream_error_from_json_payload(value, payload));
+        }
         if let Some(usage) = value.get("usage").filter(|v| v.is_object()) {
             self.usage.merge_from(parse_chat_usage(usage));
         }
@@ -1851,9 +2372,13 @@ impl SseTurnAccumulator {
                 self.finish_truncation = Some(format!("responses_incomplete:{reason}"));
             }
             "response.failed" | "error" => {
-                return Err(OpenAiCompatError::other(payload.to_string()));
+                return Err(upstream_error_from_json_payload(value, payload));
             }
-            _ => {}
+            _ => {
+                if value.get("error").is_some() {
+                    return Err(upstream_error_from_json_payload(value, payload));
+                }
+            }
         }
         Ok(())
     }
@@ -1867,7 +2392,7 @@ impl SseTurnAccumulator {
         on_content: &mut impl FnMut(&str),
     ) -> Result<(), OpenAiCompatError> {
         if value.get("error").is_some() {
-            return Err(OpenAiCompatError::other(payload.to_string()));
+            return Err(upstream_error_from_json_payload(value, payload));
         }
         if let Some(usage) = value.get("usageMetadata").filter(|v| v.is_object()) {
             self.usage.merge_from(parse_gemini_usage(usage));
@@ -2124,6 +2649,13 @@ fn parse_non_stream_completion(
             kind: UpstreamFailureKind::Other,
             detail: format!("non_stream_json_parse_failed: {err}"),
         })?;
+    if (value.get("error").is_some() || value.pointer("/response/error").is_some())
+        && value.get("choices").is_none()
+        && value.get("candidates").is_none()
+        && value.get("output_text").is_none()
+    {
+        return Err(upstream_error_from_json_payload(&value, body));
+    }
     match wire_api {
         WireApi::ChatCompletions => parse_non_stream_chat_completion(&value, on_content),
         WireApi::Responses => {
@@ -3924,5 +4456,102 @@ mod tests {
             ok.content_chunks,
             vec!["Partial responses text".to_string()]
         );
+    }
+
+    #[test]
+    fn exponential_backoff_matches_claude_code_curve_with_plus_or_minus_25_percent_jitter() {
+        let expected_bases = [
+            500u64, 1_000, 2_000, 4_000, 8_000, 16_000, 32_000, 32_000, 32_000, 32_000,
+        ];
+        for (attempt, &expected_base) in expected_bases.iter().enumerate() {
+            assert_eq!(
+                llm_exponential_backoff_base_ms(attempt as u32),
+                expected_base
+            );
+            let min_ms = expected_base * 75 / 100;
+            let max_ms = expected_base * 125 / 100;
+            for _ in 0..32 {
+                let sample = llm_retry_delay_with_jitter(attempt as u32, None).as_millis() as u64;
+                assert!(
+                    (min_ms..=max_ms).contains(&sample),
+                    "attempt {attempt}: sample {sample}ms outside [{min_ms}..={max_ms}]"
+                );
+            }
+        }
+        let samples: std::collections::BTreeSet<u128> = (0..16)
+            .map(|_| llm_retry_delay_with_jitter(6, None).as_millis())
+            .collect();
+        assert!(
+            samples.len() > 1,
+            "jitter at the 32s plateau must spread concurrent retries: {samples:?}"
+        );
+    }
+
+    #[test]
+    fn retry_after_headers_parse_milliseconds_seconds_and_cap_at_sixty_seconds() {
+        let mut h = HeaderMap::new();
+        h.insert("retry-after-ms", HeaderValue::from_static("1500"));
+        h.insert(RETRY_AFTER, HeaderValue::from_static("10"));
+        assert_eq!(
+            parse_retry_after_header(&h),
+            Some(Duration::from_millis(1500)),
+            "retry-after-ms takes precedence over Retry-After"
+        );
+
+        let mut capped = HeaderMap::new();
+        capped.insert(RETRY_AFTER, HeaderValue::from_static("9999"));
+        assert_eq!(
+            parse_retry_after_header(&capped),
+            Some(Duration::from_secs(60)),
+            "explicit Retry-After must cap at 60s"
+        );
+
+        let mut sr_true = HeaderMap::new();
+        sr_true.insert("x-should-retry", HeaderValue::from_static("true"));
+        assert_eq!(parse_should_retry_header(&sr_true), Some(true));
+
+        let mut sr_false = HeaderMap::new();
+        sr_false.insert("x-should-retry", HeaderValue::from_static("FALSE"));
+        assert_eq!(parse_should_retry_header(&sr_false), Some(false));
+    }
+
+    #[test]
+    fn inspect_error_json_classifies_envoy_bedrock_azure_gemini_and_permanent_errors() {
+        let envoy = json!({
+            "type": "error",
+            "error": {
+                "type": "too_many_requests",
+                "code": "no_capacity",
+                "headers": { "skip-error-remapping": "true" },
+                "message": "No capacity available"
+            }
+        });
+        let envoy_meta = inspect_error_json(&envoy);
+        assert_eq!(envoy_meta.kind, UpstreamFailureKind::RateLimited);
+        assert!(envoy_meta.retryable);
+
+        let bedrock_unavail = json!({
+            "type": "response.failed",
+            "response": {
+                "error": {
+                    "code": "service_unavailable_exception",
+                    "message": "Bedrock ConverseStream failed"
+                }
+            }
+        });
+        let bedrock_meta = inspect_error_json(&bedrock_unavail);
+        assert_eq!(bedrock_meta.kind, UpstreamFailureKind::Other);
+        assert!(bedrock_meta.retryable);
+
+        let invalid_req = json!({
+            "error": {
+                "type": "invalid_request_error",
+                "code": "context_length_exceeded",
+                "message": "Context window exceeded"
+            }
+        });
+        let invalid_meta = inspect_error_json(&invalid_req);
+        assert_eq!(invalid_meta.kind, UpstreamFailureKind::Other);
+        assert!(!invalid_meta.retryable);
     }
 }

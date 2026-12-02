@@ -215,6 +215,7 @@ async fn mock_chat(State(state): State<MockState>) -> impl axum::response::IntoR
             .into_response(),
         MockMode::Upstream500 => (
             StatusCode::INTERNAL_SERVER_ERROR,
+            [(axum::http::header::RETRY_AFTER, "0")],
             axum::Json(json!({ "error": "boom" })),
         )
             .into_response(),
@@ -377,7 +378,19 @@ async fn turn_upstream_rate_limited_502_marks_user_and_transcript() {
 async fn turn_upstream_unreachable_502_marks_user_and_transcript() {
     let path = temp_db_path("unreachable");
     let agent_id = "agent-unreach-contract";
-    let app = app_with_llm_url(&path, "http://127.0.0.1:9/v1", agent_id);
+    seed_agent(&path, agent_id);
+    let store = SqliteStore::open(&path).expect("open");
+    store.migrate().expect("migrate");
+    let state = RuntimeApiState::with_server_byok(
+        RuntimeEventBus::new(),
+        ByokCredentials::new("llm", TEST_BYOK),
+    )
+    .with_openai_compat_config(
+        krewos_runtime::OpenAiCompatConfig::new("http://127.0.0.1:9/v1", TEST_MODEL)
+            .with_max_retries(0),
+    )
+    .with_attached_sqlite_store(store);
+    let app = store_api_test_router(state);
 
     let (status, wire) =
         post_turn(&app, json!({ "agent_id": agent_id, "message": "no host" })).await;

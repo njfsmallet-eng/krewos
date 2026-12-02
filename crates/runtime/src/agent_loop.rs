@@ -1894,10 +1894,22 @@ async fn stream_openai_pass(
         message_id: wire_assistant_message_id.to_string(),
     };
     let acting_name = request.group_canal_reply_sanitize.clone();
-    // OpenAI-compat uses a blocking reqwest client; HTTP 429 retries call `std::thread::sleep`
-    // Inside this closure so async worker threads never block on provider backoff.
+    struct CallerDropCancelGuard(Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for CallerDropCancelGuard {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+    let caller_dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let _caller_guard = CallerDropCancelGuard(Arc::clone(&caller_dropped));
+    // OpenAI-compat uses a blocking reqwest client; retry backoff calls `std::thread::sleep`
+    // inside this closure so async worker threads never block, and `_caller_guard` signals
+    // immediate cancellation if the owning async turn task is aborted during shutdown.
     let mut handle = tokio::task::spawn_blocking(move || {
-        let is_preempted = || preempt_check.as_ref().is_some_and(|check| check());
+        let is_preempted = || {
+            caller_dropped.load(Ordering::SeqCst)
+                || preempt_check.as_ref().is_some_and(|check| check())
+        };
         let mut gate = acting_name.as_deref().map(CanalReplyStreamGate::new);
         let turn = provider.complete_turn_streaming_with_cancel(
             &api_key,

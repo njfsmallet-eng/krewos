@@ -539,13 +539,15 @@ async fn dm_502_carries_user_message_id_for_401_403_429_and_unreachable() {
         let dir = temp_dir(&format!("dm502-{case}"));
         let store = open_store(&dir);
         let agent_id = store.create_agent("Ada").unwrap().id;
-        let state = RuntimeApiState::with_server_byok_openai_compat_and_sqlite_store(
+        let state = RuntimeApiState::with_server_byok(
             RuntimeEventBus::new(),
             ByokCredentials::new("llm", "attachments-provider-byok"),
-            base_url.as_str(),
-            "fixture-model",
-            store,
-        );
+        )
+        .with_openai_compat_config(
+            krewos_runtime::OpenAiCompatConfig::new(base_url.as_str(), "fixture-model")
+                .with_max_retries(0),
+        )
+        .with_attached_sqlite_store(store);
         let mut sub = Box::pin(state.event_bus().subscribe());
         let app = store_api_test_router(state);
 

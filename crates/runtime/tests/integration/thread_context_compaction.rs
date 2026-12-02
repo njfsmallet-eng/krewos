@@ -191,7 +191,7 @@ fn fail_soft_summarization_leaves_compaction_unchanged() {
     let plan = plan_thread_compaction(&history, &compaction).expect("plan");
     let byok = ByokCredentials::new("llm", TEST_BYOK_SECRET);
     let llm = OneTurnLlmBackend::OpenAiCompatible(krewos_runtime::OpenAiCompatProvider::new(
-        krewos_runtime::OpenAiCompatConfig::new("http://127.0.0.1:1", "bad"),
+        krewos_runtime::OpenAiCompatConfig::new("http://127.0.0.1:1", "bad").with_max_retries(0),
     ));
     assert!(summarize_for_compaction(&llm, &byok, &plan).is_none());
 

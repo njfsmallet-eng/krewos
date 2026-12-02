@@ -3,9 +3,10 @@
 use krewos_runtime::{
     DEFAULT_LLM_MODEL, KREWOS_DREAM_MODEL_ENV, KREWOS_DREAM_REASONING_EFFORT_ENV,
     KREWOS_DREAM_WIRE_API_ENV, KREWOS_LLM_API_KEY_ENV, KREWOS_LLM_BASE_URL_ENV,
-    KREWOS_LLM_MODEL_ENV, KREWOS_LLM_REASONING_EFFORT_ENV, KREWOS_LLM_WIRE_API_ENV, WireApi,
+    KREWOS_LLM_MAX_RETRIES_ENV, KREWOS_LLM_MODEL_ENV, KREWOS_LLM_REASONING_EFFORT_ENV,
+    KREWOS_LLM_WIRE_API_ENV, LLM_DREAM_MAX_RETRIES, LLM_MAX_RETRIES_DEFAULT, WireApi,
     llm_api_key_from_env, llm_base_url_from_env, llm_base_url_valid, llm_model_from_env,
-    llm_settings_from_env,
+    llm_settings_from_env, validate_startup_config,
 };
 
 fn with_llm_env(
@@ -298,4 +299,59 @@ fn dream_wire_api_inherits_turn_wire_api_and_can_be_overridden() {
     assert_eq!(dedicated.config.wire_api, WireApi::Responses);
     assert_eq!(dedicated.dream_config.wire_api, WireApi::ChatCompletions);
     assert!(invalid.is_none(), "unknown dream wire API fails closed");
+}
+
+#[test]
+fn llm_max_retries_defaults_to_ten_caps_dreams_at_three_and_fails_closed_when_invalid() {
+    let dir = crate::test_temp_dir().join("llm-max-retries-env");
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let _data_guard = krewos_runtime::scoped_data_dir_env_for_test(&dir);
+
+    let names = [
+        KREWOS_LLM_BASE_URL_ENV,
+        KREWOS_LLM_API_KEY_ENV,
+        KREWOS_LLM_MODEL_ENV,
+        KREWOS_LLM_MAX_RETRIES_ENV,
+    ];
+    let previous: Vec<Option<String>> = names.iter().map(|n| std::env::var(n).ok()).collect();
+    set_or_remove(KREWOS_LLM_BASE_URL_ENV, Some("https://api.openai.com/v1"));
+    set_or_remove(KREWOS_LLM_API_KEY_ENV, Some("key"));
+    set_or_remove(KREWOS_LLM_MODEL_ENV, Some("turn-model"));
+
+    set_or_remove(KREWOS_LLM_MAX_RETRIES_ENV, None);
+    let unset = llm_settings_from_env().expect("unset max retries");
+    assert_eq!(unset.config.max_retries, LLM_MAX_RETRIES_DEFAULT);
+    assert_eq!(unset.dream_config.max_retries, LLM_DREAM_MAX_RETRIES);
+
+    set_or_remove(KREWOS_LLM_MAX_RETRIES_ENV, Some(" 2 "));
+    let lowered = llm_settings_from_env().expect("lowered max retries");
+    assert_eq!(lowered.config.max_retries, 2);
+    assert_eq!(
+        lowered.dream_config.max_retries, 2,
+        "dream retries must also clamp when KREWOS_LLM_MAX_RETRIES < 3"
+    );
+
+    set_or_remove(KREWOS_LLM_MAX_RETRIES_ENV, Some("0"));
+    let zero = llm_settings_from_env().expect("zero retries");
+    assert_eq!(zero.config.max_retries, 0);
+    assert_eq!(zero.dream_config.max_retries, 0);
+
+    for bad in ["bogus", "-1", "51"] {
+        set_or_remove(KREWOS_LLM_MAX_RETRIES_ENV, Some(bad));
+        assert!(
+            llm_settings_from_env().is_none(),
+            "invalid KREWOS_LLM_MAX_RETRIES={bad} must fail closed in llm_settings_from_env"
+        );
+        let startup_err = validate_startup_config()
+            .err()
+            .unwrap_or_else(|| panic!("validate_startup_config must reject {bad}"));
+        assert!(
+            startup_err.contains(KREWOS_LLM_MAX_RETRIES_ENV),
+            "startup error should name {KREWOS_LLM_MAX_RETRIES_ENV}, got: {startup_err}"
+        );
+    }
+
+    for (name, prev) in names.iter().zip(previous) {
+        restore(name, prev);
+    }
 }

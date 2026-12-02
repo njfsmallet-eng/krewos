@@ -121,7 +121,7 @@ fn dream_fail_soft_leaves_memory_and_cursor_untouched_when_llm_fails() {
     let agent = AgentId::parse(&agent_id).expect("id");
     let byok = ByokCredentials::new("llm", TEST_BYOK_SECRET);
     let llm = OneTurnLlmBackend::OpenAiCompatible(OpenAiCompatProvider::new(
-        OpenAiCompatConfig::new("http://127.0.0.1:1", "bad"),
+        OpenAiCompatConfig::new("http://127.0.0.1:1", "bad").with_max_retries(0),
     ));
     let outcome = run_dream_for_agent_with(
         &store,

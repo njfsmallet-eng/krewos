@@ -47,7 +47,10 @@ async fn mock_chat_completions(
     match &state.mode {
         MockMode::Http503WithBody(body) => (
             StatusCode::SERVICE_UNAVAILABLE,
-            [(axum::http::header::CONTENT_TYPE, "application/json")],
+            [
+                (axum::http::header::CONTENT_TYPE, "application/json"),
+                (axum::http::header::RETRY_AFTER, "0"),
+            ],
             body.clone(),
         )
             .into_response(),
@@ -305,7 +308,18 @@ async fn turn_end_connection_error_fills_upstream_detail() {
     let path = temp_db_path("conn-refused");
     let agent_id = "agent-conn";
     seed_agent(&path, agent_id);
-    let app = app_with_store(&path, "http://127.0.0.1:1/v1");
+    let store = SqliteStore::open(&path).expect("open");
+    store.migrate().expect("migrate");
+    let state = RuntimeApiState::with_server_byok(
+        RuntimeEventBus::new(),
+        ByokCredentials::new("llm", TEST_BYOK_SECRET),
+    )
+    .with_openai_compat_config(
+        krewos_runtime::OpenAiCompatConfig::new("http://127.0.0.1:1/v1", TEST_LLM_MODEL)
+            .with_max_retries(0),
+    )
+    .with_attached_sqlite_store(store);
+    let app = store_api_test_router(state);
 
     let _ = post_turn(&app, agent_id, "hi").await;
 

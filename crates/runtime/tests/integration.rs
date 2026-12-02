@@ -153,6 +153,8 @@ mod infinite_thread_harness;
 mod llm_env_config;
 #[path = "integration/llm_live_byok_turn.rs"]
 mod llm_live_byok_turn;
+#[path = "integration/llm_retry_hardening.rs"]
+mod llm_retry_hardening;
 #[path = "integration/lsp_bridge.rs"]
 mod lsp_bridge;
 #[path = "integration/mcp_grants_gateway.rs"]

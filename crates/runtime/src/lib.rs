@@ -163,7 +163,8 @@ pub use health::{
 };
 pub use mcp_config::{MCP_CONFIG_FILE_NAME, McpConfigError, ResolvedMcpServer, parse_mcp_config};
 pub use openai_compat::{
-    ChatCompletionMessage, LlmTokenUsage, OpenAiCompatConfig, OpenAiCompatError,
+    ChatCompletionMessage, LLM_DREAM_MAX_RETRIES, LLM_MAX_RETRIES_DEFAULT, LLM_MAX_RETRIES_MAX,
+    LLM_OPTIMIZE_PROFILE_MAX_RETRIES, LlmTokenUsage, OpenAiCompatConfig, OpenAiCompatError,
     OpenAiCompatProvider, OpenAiCompatToolCall, OpenAiCompatTurnResult,
     PROVIDER_UNAUTHORIZED_DETAIL, PROVIDER_UPSTREAM_FAILED_DETAIL, ReasoningEffort, ToolOffer,
     UpstreamFailureKind, WireApi, tool_offer_allows_model_calls,
@@ -190,12 +191,12 @@ pub use routines::{
 pub use server_settings::{
     DEFAULT_LLM_MODEL, KREWOS_DATA_DIR_ENV, KREWOS_DREAM_MODEL_ENV,
     KREWOS_DREAM_REASONING_EFFORT_ENV, KREWOS_DREAM_WIRE_API_ENV, KREWOS_LLM_API_KEY_ENV,
-    KREWOS_LLM_BASE_URL_ENV, KREWOS_LLM_MODEL_ENV, KREWOS_LLM_REASONING_EFFORT_ENV,
-    KREWOS_LLM_WIRE_API_ENV, LLM_ENV_TEST_SERIAL, LlmEnvSettings, RuntimeSettings,
-    app_data_dir_from_env, app_sqlite_path, data_dir_env_test_serial_guard, llm_api_key_from_env,
-    llm_base_url_from_env, llm_base_url_valid, llm_env_test_serial_guard, llm_model_from_env,
-    llm_settings_from_env, load_mcp_transport_client_from_path, mcp_config_path,
-    open_app_sqlite_store, runtime_api_state_for_app_with_settings,
+    KREWOS_LLM_BASE_URL_ENV, KREWOS_LLM_MAX_RETRIES_ENV, KREWOS_LLM_MODEL_ENV,
+    KREWOS_LLM_REASONING_EFFORT_ENV, KREWOS_LLM_WIRE_API_ENV, LLM_ENV_TEST_SERIAL, LlmEnvSettings,
+    RuntimeSettings, app_data_dir_from_env, app_sqlite_path, data_dir_env_test_serial_guard,
+    llm_api_key_from_env, llm_base_url_from_env, llm_base_url_valid, llm_env_test_serial_guard,
+    llm_model_from_env, llm_settings_from_env, load_mcp_transport_client_from_path,
+    mcp_config_path, open_app_sqlite_store, runtime_api_state_for_app_with_settings,
     runtime_api_state_from_settings, runtime_api_state_with_settings, shell_exec_config_from_env,
     startup_settings, turn_limits_from_env, validate_startup_config,
 };

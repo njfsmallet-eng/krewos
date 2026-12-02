@@ -122,6 +122,7 @@ async fn mock_chat_completions(
             .into_response(),
         MockLlmMode::UpstreamError => (
             StatusCode::INTERNAL_SERVER_ERROR,
+            [(axum::http::header::RETRY_AFTER, "0")],
             Json(json!({ "error": "upstream exploded" })),
         )
             .into_response(),
@@ -1206,8 +1207,8 @@ async fn openai_compat_exhausts_retries_on_repeated_http_429() {
     );
     assert_eq!(
         mock.request_count.load(Ordering::SeqCst),
-        4,
-        "initial attempt plus 3 retries"
+        11,
+        "initial attempt plus 10 retries"
     );
     let _ = mock.shutdown.send(());
     mock.server.join().expect("join mock");
