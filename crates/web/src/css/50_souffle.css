@@ -176,17 +176,6 @@
   color: var(--ink-dim);
 }
 
-.working-plan__facts-pill {
-  padding: 0.06rem 0.4rem;
-  border-radius: var(--radius-pill);
-  border: 1px solid rgb(110 231 183 / 0.3);
-  background: rgb(110 231 183 / 0.1);
-  font-family: var(--font-mono);
-  font-size: 0.66rem;
-  font-variant-numeric: tabular-nums;
-  color: #6ee7b7;
-}
-
 .working-plan__chevron {
   flex-shrink: 0;
   opacity: 0.55;
@@ -349,59 +338,6 @@
   font-size: 0.72rem;
   color: var(--ink-dim);
   opacity: 0.85;
-}
-
-.working-plan__facts {
-  display: flex;
-  flex-direction: column;
-  gap: 0.22rem;
-  margin: 0.15rem 0 0;
-  padding: 0.32rem 0 0;
-  border-top: 1px solid rgb(255 255 255 / 0.06);
-  list-style: none;
-}
-
-.working-plan__fact {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 0.5rem;
-  font-family: var(--font-mono);
-  font-size: 0.7rem;
-  line-height: 1.35;
-}
-
-.working-plan__fact-kv {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.working-plan__fact-step,
-.working-plan__fact-eq {
-  color: var(--ink-dim);
-}
-
-.working-plan__fact-key {
-  color: var(--ink);
-}
-
-.working-plan__fact-val {
-  color: #a7f3d0;
-}
-
-.working-plan__fact[data-fact-ok="false"] .working-plan__fact-val {
-  color: var(--ink-dim);
-}
-
-.working-plan__fact-badge {
-  flex-shrink: 0;
-  padding: 0.04rem 0.34rem;
-  border-radius: 0.25rem;
-  background: rgb(255 255 255 / 0.05);
-  font-size: 0.64rem;
-  color: var(--ink-dim);
 }
 
 .working-plan__notes {

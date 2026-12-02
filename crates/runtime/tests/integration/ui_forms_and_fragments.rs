@@ -552,7 +552,10 @@ async fn retry_form_reruns_failed_turn_and_clears_failure_marker() {
         RuntimeEventBus::new(),
         ByokCredentials::new("openrouter", "sk-test-ui-retry"),
     )
-    .with_openai_compat_base_url("http://127.0.0.1:9/v1", "stub-model")
+    .with_openai_compat_config(
+        krewos_runtime::OpenAiCompatConfig::new("http://127.0.0.1:9/v1", "stub-model")
+            .with_max_retries(0),
+    )
     .with_attached_sqlite_store(store("ui-retry"));
     {
         let store = state_fail.sqlite_store().expect("store");
@@ -640,10 +643,41 @@ async fn ui_plan_fragment_renders_active_working_plan_scrubs_secrets_and_hides_w
     assert!(empty_reply.body.contains("hidden"));
     assert!(!empty_reply.body.contains("data-working-plan-card"));
 
-    // Persist an active working plan containing a Vault secret.
+    // Persist an active working plan containing a Vault secret, plus internal verified facts
+    // that must remain strictly runtime-internal and never render in the UX.
     {
         let store_arc = state.sqlite_store().expect("store");
         let guard = store_arc.lock().expect("lock");
+        guard
+            .record_tool_archive(&krewos_runtime::store::NewToolArchive {
+                call_id: "call-probe-1".into(),
+                thread_id: thread.id.clone(),
+                agent_id: agent.id.clone(),
+                turn_id: None,
+                audit_seq: Some(1),
+                tool_name: "shell_exec".into(),
+                cmd_digest: None,
+                is_mutating: false,
+                ok: true,
+                exit_code: Some(0),
+                timed_out: false,
+                raw_output: "kubecost".into(),
+                truncated: false,
+            })
+            .expect("seed tool archive");
+        guard
+            .apply_verified_fact_mutations(
+                &thread.id,
+                &agent.id,
+                &[krewos_runtime::store::VerifiedFactInput {
+                    fact_key: "kubecost.namespace".into(),
+                    fact_value: "kubecost".into(),
+                    step_id: Some("s1".into()),
+                    source_call_id: "call-probe-1".into(),
+                }],
+                &[],
+            )
+            .expect("seed verified fact");
         guard
             .upsert_working_plan(&krewos_runtime::WorkingPlan {
                 thread_id: thread.id.clone(),
@@ -685,6 +719,13 @@ async fn ui_plan_fragment_renders_active_working_plan_scrubs_secrets_and_hides_w
     assert!(active_reply.body.contains("Verify live UI"));
     assert!(active_reply.body.contains("ANCHOR-UI-9001"));
     assert!(
+        !active_reply.body.contains("kubecost.namespace")
+            && !active_reply.body.contains("1 verified")
+            && !active_reply.body.contains("data-plan-facts"),
+        "internal verified facts must not be rendered in /ui/plan: {}",
+        active_reply.body
+    );
+    assert!(
         !active_reply.body.contains(secret),
         "Vault secret must never appear in /ui/plan HTML: {}",
         active_reply.body
@@ -695,9 +736,11 @@ async fn ui_plan_fragment_renders_active_working_plan_scrubs_secrets_and_hides_w
     assert_eq!(full_page.status, StatusCode::OK);
     assert!(full_page.body.contains("data-ui-plan-path=\"/ui/plan\""));
     assert!(full_page.body.contains("data-working-plan-card"));
+    assert!(!full_page.body.contains("kubecost.namespace"));
     assert!(!full_page.body.contains(secret));
 
-    // Clear the plan: /ui/plan returns hidden dock again.
+    // Clear the plan while verified facts remain in SQLite: /ui/plan must return hidden dock
+    // rather than rendering a phantom "Verified state" card.
     {
         let store_arc = state.sqlite_store().expect("store");
         let guard = store_arc.lock().expect("lock");
@@ -706,11 +749,23 @@ async fn ui_plan_fragment_renders_active_working_plan_scrubs_secrets_and_hides_w
                 .delete_working_plan(&thread.id, &agent.id)
                 .expect("delete")
         );
+        assert_eq!(
+            guard
+                .list_verified_facts(&thread.id, &agent.id)
+                .expect("facts remain")
+                .len(),
+            1
+        );
     }
     let cleared_reply = send(&state, "GET", &format!("/ui/plan?agent={}", agent.id), None).await;
     assert_eq!(cleared_reply.status, StatusCode::OK);
-    assert!(cleared_reply.body.contains("hidden"));
+    assert!(
+        cleared_reply.body.contains("hidden"),
+        "plan dock must hide when plan is cleared even if verified facts remain: {}",
+        cleared_reply.body
+    );
     assert!(!cleared_reply.body.contains("data-working-plan-card"));
+    assert!(!cleared_reply.body.contains("Verified state"));
 }
 
 #[tokio::test]

@@ -538,13 +538,6 @@ fn rich_bootstrap() -> ShellBootstrap {
                 status: "in_progress".into(),
                 note: None,
             }],
-            verified_facts: vec![krewos_web::bootstrap::VerifiedFactView {
-                key: "vpc.id".into(),
-                value: "vpc-0abc".into(),
-                step_id: Some("s1".into()),
-                badge: "exit 0".into(),
-                ok: true,
-            }],
             notes: String::new(),
             updated_at: "1790880853.000000000Z".into(),
         }],

@@ -18,6 +18,9 @@ pub const MAX_TOOL_ARCHIVES_PER_THREAD_AGENT: usize = 150;
 /// Maximum active verified facts retained per `(thread_id, agent_id)`.
 pub const MAX_VERIFIED_FACTS_PER_PLAN: usize = 48;
 
+/// Time-to-live after which untouched verified facts expire from prompt injection (`24h`).
+pub const VERIFIED_FACTS_TTL: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
 /// Maximum UTF-8 characters allowed for `fact_key`.
 pub const VERIFIED_FACT_KEY_MAX_CHARS: usize = 80;
 
@@ -243,6 +246,14 @@ fn parse_exit_code_from_summary(summary: Option<&str>) -> Option<i32> {
     let rest = text.strip_prefix("exit=")?;
     let token = rest.split([',', ' ']).next()?;
     token.parse::<i32>().ok()
+}
+
+fn is_verified_fact_expired(updated_at: &str, now: std::time::SystemTime) -> bool {
+    let Some(ts) = crate::clock::StoreTimestamp::parse(updated_at) else {
+        return false;
+    };
+    now.duration_since(ts.to_system_time())
+        .is_ok_and(|age| age > VERIFIED_FACTS_TTL)
 }
 
 impl SqliteStore {
@@ -595,6 +606,67 @@ impl SqliteStore {
         upserts: &[VerifiedFactInput],
         remove_keys: &[String],
     ) -> Result<Vec<VerifiedFact>, StoreError> {
+        self.apply_verified_fact_mutations_inner(thread_id, agent_id, false, upserts, remove_keys)
+    }
+
+    /// Validate all `upserts` proofs first, then clear all prior verified facts for
+    /// `(thread_id, agent_id)` and persist `upserts`. Fails closed without wiping existing facts
+    /// if any `source_call_id` is invalid.
+    pub fn replace_verified_facts(
+        &self,
+        thread_id: &str,
+        agent_id: &str,
+        upserts: &[VerifiedFactInput],
+        remove_keys: &[String],
+    ) -> Result<Vec<VerifiedFact>, StoreError> {
+        self.apply_verified_fact_mutations_inner(thread_id, agent_id, true, upserts, remove_keys)
+    }
+
+    fn purge_expired_verified_facts(
+        &self,
+        thread_id: &str,
+        agent_id: &str,
+        now: std::time::SystemTime,
+    ) -> Result<(), StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT fact_key, updated_at FROM agent_verified_facts
+                 WHERE thread_id = ?1 AND agent_id = ?2",
+            )
+            .map_err(map_sqlite_error)?;
+        let rows = stmt
+            .query_map(params![thread_id, agent_id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(map_sqlite_error)?;
+        let mut expired_keys = Vec::new();
+        for row in rows {
+            let (key, updated_at) = row.map_err(map_sqlite_error)?;
+            if is_verified_fact_expired(&updated_at, now) {
+                expired_keys.push(key);
+            }
+        }
+        for key in expired_keys {
+            self.conn
+                .execute(
+                    "DELETE FROM agent_verified_facts
+                     WHERE thread_id = ?1 AND agent_id = ?2 AND fact_key = ?3",
+                    params![thread_id, agent_id, key],
+                )
+                .map_err(map_sqlite_write_error)?;
+        }
+        Ok(())
+    }
+
+    fn apply_verified_fact_mutations_inner(
+        &self,
+        thread_id: &str,
+        agent_id: &str,
+        clear_prior: bool,
+        upserts: &[VerifiedFactInput],
+        remove_keys: &[String],
+    ) -> Result<Vec<VerifiedFact>, StoreError> {
         self.fail_closed_if_database_not_writable()?;
 
         let mut validated: Vec<(VerifiedFactInput, FactSourceProof)> =
@@ -639,6 +711,12 @@ impl SqliteStore {
                 },
                 proof,
             ));
+        }
+
+        if clear_prior {
+            self.clear_verified_facts(thread_id, agent_id)?;
+        } else {
+            self.purge_expired_verified_facts(thread_id, agent_id, std::time::SystemTime::now())?;
         }
 
         for raw_key in remove_keys {
@@ -707,12 +785,14 @@ impl SqliteStore {
         self.list_verified_facts(thread_id, agent_id)
     }
 
-    /// List active verified facts for `(thread_id, agent_id)` in deterministic chronological order.
+    /// List active non-expired verified facts (`<= VERIFIED_FACTS_TTL`) for `(thread_id, agent_id)`
+    /// in deterministic chronological order.
     pub fn list_verified_facts(
         &self,
         thread_id: &str,
         agent_id: &str,
     ) -> Result<Vec<VerifiedFact>, StoreError> {
+        let now = std::time::SystemTime::now();
         let mut stmt = self
             .conn
             .prepare(
@@ -728,7 +808,10 @@ impl SqliteStore {
             .map_err(map_sqlite_error)?;
         let mut out = Vec::new();
         for row in rows {
-            out.push(row.map_err(map_sqlite_error)?);
+            let fact = row.map_err(map_sqlite_error)?;
+            if !is_verified_fact_expired(&fact.updated_at, now) {
+                out.push(fact);
+            }
         }
         Ok(out)
     }
@@ -960,5 +1043,105 @@ mod tests {
                 .is_none(),
             "mutating command must advance watermark and allow re-probing"
         );
+    }
+
+    #[test]
+    fn verified_facts_expire_after_24h_ttl_and_evict_stale_rows_on_mutation() {
+        let (_dir, store, tid, aid) = fixture();
+
+        store
+            .record_tool_archive(&NewToolArchive {
+                call_id: "call-probe".into(),
+                thread_id: tid.clone(),
+                agent_id: aid.clone(),
+                turn_id: None,
+                audit_seq: Some(1),
+                tool_name: "shell_exec".into(),
+                cmd_digest: None,
+                is_mutating: false,
+                ok: true,
+                exit_code: Some(0),
+                timed_out: false,
+                raw_output: "ok".into(),
+                truncated: false,
+            })
+            .expect("seed archive");
+
+        store
+            .apply_verified_fact_mutations(
+                &tid,
+                &aid,
+                &[
+                    VerifiedFactInput {
+                        fact_key: "kubecost.old".into(),
+                        fact_value: "stale-25h".into(),
+                        step_id: None,
+                        source_call_id: "call-probe".into(),
+                    },
+                    VerifiedFactInput {
+                        fact_key: "kubecost.recent".into(),
+                        fact_value: "fresh-23h".into(),
+                        step_id: None,
+                        source_call_id: "call-probe".into(),
+                    },
+                ],
+                &[],
+            )
+            .expect("seed facts");
+
+        let now = std::time::SystemTime::now();
+        let ts_25h_ago = crate::clock::StoreTimestamp::from_system_time(
+            now - std::time::Duration::from_secs(25 * 3600),
+        )
+        .format();
+        let ts_23h_ago = crate::clock::StoreTimestamp::from_system_time(
+            now - std::time::Duration::from_secs(23 * 3600),
+        )
+        .format();
+
+        store
+            .conn
+            .execute(
+                "UPDATE agent_verified_facts SET updated_at = ?1 WHERE fact_key = 'kubecost.old'",
+                [&ts_25h_ago],
+            )
+            .expect("age old fact");
+        store
+            .conn
+            .execute(
+                "UPDATE agent_verified_facts SET updated_at = ?1 WHERE fact_key = 'kubecost.recent'",
+                [&ts_23h_ago],
+            )
+            .expect("age recent fact");
+
+        // `list_verified_facts` hides the >24h fact while preserving the <24h fact.
+        let visible = store.list_verified_facts(&tid, &aid).expect("list facts");
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].fact_key, "kubecost.recent");
+
+        // Next mutation garbage-collects the expired >24h row from SQLite.
+        let after_mut = store
+            .apply_verified_fact_mutations(
+                &tid,
+                &aid,
+                &[VerifiedFactInput {
+                    fact_key: "postgres.port".into(),
+                    fact_value: "5432".into(),
+                    step_id: None,
+                    source_call_id: "call-probe".into(),
+                }],
+                &[],
+            )
+            .expect("mutate facts");
+        assert_eq!(after_mut.len(), 2);
+        let raw_count: i64 = store
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM agent_verified_facts WHERE thread_id = ?1 AND agent_id = ?2",
+                params![tid, aid],
+                |r| r.get(0),
+            )
+            .expect("raw count");
+        assert_eq!(raw_count, 2, "expired >24h row must be purged from SQLite");
     }
 }

@@ -627,13 +627,6 @@ fn working_plan_dock_hides_when_empty_and_renders_progress_checklist_when_active
                 note: None,
             },
         ],
-        verified_facts: vec![krewos_web::bootstrap::VerifiedFactView {
-            key: "ami.al2023".into(),
-            value: "ami-040607".into(),
-            step_id: Some("s1".into()),
-            badge: "exit 0".into(),
-            ok: true,
-        }],
         notes: "Touching retry_toolkit/".into(),
         updated_at: "1000.000000000Z".into(),
     }];
@@ -651,9 +644,7 @@ fn working_plan_dock_hides_when_empty_and_renders_progress_checklist_when_active
     );
     assert!(souffle.contains("Implement CircuitBreaker"), "{souffle}");
     assert!(souffle.contains(">1/3<"), "{souffle}");
-    assert!(souffle.contains("1 verified"), "{souffle}");
-    assert!(souffle.contains("ami.al2023"), "{souffle}");
-    assert!(souffle.contains("ami-040607"), "{souffle}");
+    assert!(!souffle.contains("data-plan-facts"), "{souffle}");
     assert!(souffle.contains("Ship circuit breaker"), "{souffle}");
     assert!(souffle.contains("SPEC-ARCH-4821"), "{souffle}");
     assert!(souffle.contains("Verified config"), "{souffle}");

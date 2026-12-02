@@ -172,4 +172,21 @@ impl SqliteStore {
             .map_err(map_sqlite_write_error)?;
         Ok(affected > 0)
     }
+
+    /// Delete the working plan for `(thread_id, agent_id)` when all of its steps are terminal
+    /// (`done` or `skipped`). Preserves in-progress/blocked plans and verified facts.
+    pub fn delete_working_plan_if_completed(
+        &self,
+        thread_id: &str,
+        agent_id: &str,
+    ) -> Result<bool, StoreError> {
+        let Some(plan) = self.get_working_plan(thread_id, agent_id)? else {
+            return Ok(false);
+        };
+        if plan.is_completed() {
+            self.delete_working_plan(thread_id, agent_id)
+        } else {
+            Ok(false)
+        }
+    }
 }

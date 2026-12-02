@@ -28,7 +28,7 @@ pub const WORKING_PLAN_SYSTEM_PREFIX: &str = "[KrewOS runtime state — system m
 pub const VERIFIED_FACTS_SECTION_HEADER: &str = "Verified facts (runtime-attested from executed tool archives — authoritative ground truth; do NOT re-run discovery commands to re-verify these values unless a subsequent mutation changed them):\n";
 
 /// Static system hint introducing `update_plan` and verified-fact pinning to the model.
-pub const WORKING_PLAN_SYSTEM_HINT: &str = "Working plan & verified state tool (`update_plan`): For multi-step engineering, infrastructure, or debugging tasks, maintain a structured plan with `update_plan` (objective, explicit user constraints/rules, ordered steps `pending`/`in_progress`/`done`/`blocked`/`skipped`, and concise notes). Whenever discovery probes (`shell_exec`, `read_file`, MCP) establish concrete facts (VPC/subnet/AMI IDs, routes, ARNs, versions, ports, serials, hashes, or absence of a resource), record them in `facts` (`key`, `value`, `source_call_id` from the tool result's `call_id` field, optional `step_id`) right inside `update_plan` (`action: \"set\"`, `\"update_step\"`, or `\"record_facts\"`) — you can batch multiple probes or facts into a single `update_plan` call to save steps. The KrewOS harness verifies `source_call_id` against SQLite tool archives and pins those attested facts into every subsequent prompt across turns. When clearing a completed checklist (`action: \"clear\"`), keep `clear_facts: false` so discovered environment facts remain available for follow-up questions or constraint changes.";
+pub const WORKING_PLAN_SYSTEM_HINT: &str = "Working plan & verified state tool (`update_plan`): For multi-step engineering, infrastructure, or debugging tasks, maintain a structured plan with `update_plan` (objective, explicit user constraints/rules, ordered steps `pending`/`in_progress`/`done`/`blocked`/`skipped`, and concise notes). Whenever discovery probes (`shell_exec`, `read_file`, MCP) establish concrete facts (VPC/subnet/AMI IDs, routes, ARNs, versions, ports, serials, hashes, or absence of a resource), record them in `facts` (`key`, `value`, `source_call_id` from the tool result's `call_id` field, optional `step_id`) right inside `update_plan` (`action: \"set\"`, `\"update_step\"`, or `\"record_facts\"`) — you can batch multiple probes or facts into a single `update_plan` call to save steps. The KrewOS harness verifies `source_call_id` against SQLite tool archives and pins those attested facts into subsequent prompts (with a 24h TTL). Checklists whose steps are all `done`/`skipped` auto-clear at the end of the turn while keeping recent verified facts available for follow-up questions; when starting a new plan (`action: \"set\"`) or clearing (`action: \"clear\"`) for an unrelated topic, pass `clear_facts: true` to discard obsolete facts.";
 
 /// Caps that keep the rendered working plan & verified facts crisp and token-bounded.
 pub const WORKING_PLAN_OBJECTIVE_MAX_CHARS: usize = 400;
@@ -115,6 +115,15 @@ impl WorkingPlan {
             && self.constraints.is_empty()
             && self.steps.is_empty()
             && self.notes.trim().is_empty()
+    }
+
+    /// `true` when the plan has at least one step and every step is terminal (`done` or `skipped`).
+    pub fn is_completed(&self) -> bool {
+        !self.steps.is_empty()
+            && self
+                .steps
+                .iter()
+                .all(|s| matches!(s.status, PlanStepStatus::Done | PlanStepStatus::Skipped))
     }
 }
 
@@ -417,7 +426,7 @@ pub fn update_plan_openai_tool_wire() -> Value {
                     },
                     "clear_facts": {
                         "type": "boolean",
-                        "description": "For `action: \"clear\"`: keep `false` (default) so runtime-verified facts remain pinned across follow-up turns in this thread; set `true` only when discarding obsolete facts for an unrelated topic."
+                        "description": "For `action: \"set\"` or `action: \"clear\"`: defaults to `false` so recent verified facts remain pinned for follow-up turns; set `true` when switching to an unrelated topic to purge prior facts."
                     }
                 },
                 "required": ["action"],
@@ -646,7 +655,7 @@ pub async fn execute_working_plan_tool(
                         json!({
                             "ok": true,
                             "action": "record_facts",
-                            "working_plan_updated": true,
+                            "working_plan_updated": false,
                             "verified_facts": saved_facts,
                         }),
                     ),
@@ -676,6 +685,10 @@ pub async fn execute_working_plan_tool(
                 Ok(steps) => steps,
                 Err(err) => return (false, json!({ "error": err })),
             };
+            let clear_facts = arguments
+                .get("clear_facts")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let facts = match parse_facts(arguments.get("facts"), None, redactor) {
                 Ok(f) => f,
                 Err(err) => return (false, json!({ "error": err })),
@@ -703,8 +716,15 @@ pub async fn execute_working_plan_tool(
             };
             let res = sqlite.submit(move |store| {
                 // Validate/apply fact proofs first so an invalid `source_call_id` fails closed
-                // without partially mutating the plan.
-                let saved_facts = if !facts.is_empty() || !remove_keys.is_empty() {
+                // without partially mutating the plan or wiping existing facts.
+                let saved_facts = if clear_facts {
+                    store.replace_verified_facts(
+                        &thread_owned,
+                        &agent_owned,
+                        &facts,
+                        &remove_keys,
+                    )?
+                } else if !facts.is_empty() || !remove_keys.is_empty() {
                     store.apply_verified_fact_mutations(
                         &thread_owned,
                         &agent_owned,
@@ -1076,5 +1096,51 @@ mod tests {
         .await;
         assert!(ok_clear);
         assert_eq!(res_clear["cleared_facts_count"], 0);
+
+        // Starting a new plan on an unrelated topic with `clear_facts: true` AND an invalid
+        // `source_call_id` MUST fail closed without wiping existing facts!
+        let (ok_bad_set, _) = execute_working_plan_tool(
+            &sqlite,
+            &agent.id,
+            &thread.id,
+            &json!({
+                "action": "set",
+                "objective": "Switch to Postgres",
+                "clear_facts": true,
+                "steps": [{ "id": "p1", "title": "Check pg", "status": "in_progress" }],
+                "facts": [{ "key": "pg.version", "value": "17", "source_call_id": "call-missing" }]
+            }),
+            &redactor,
+        )
+        .await;
+        assert!(!ok_bad_set);
+
+        // Valid `set` with `clear_facts: true` purges prior VPC facts and retains only new facts.
+        let (ok_new_topic, res_new_topic) = execute_working_plan_tool(
+            &sqlite,
+            &agent.id,
+            &thread.id,
+            &json!({
+                "action": "set",
+                "objective": "Switch to Postgres",
+                "clear_facts": true,
+                "steps": [{ "id": "p1", "title": "Check pg", "status": "in_progress" }],
+                "facts": [{ "key": "pg.host", "value": "db.internal", "source_call_id": "call-aws-1" }]
+            }),
+            &redactor,
+        )
+        .await;
+        assert!(ok_new_topic, "set with clear_facts failed: {res_new_topic}");
+        let saved_keys: Vec<&str> = res_new_topic["verified_facts"]
+            .as_array()
+            .expect("facts array")
+            .iter()
+            .filter_map(|f| f["fact_key"].as_str())
+            .collect();
+        assert_eq!(
+            saved_keys,
+            vec!["pg.host"],
+            "prior VPC facts must be purged when starting a new topic with clear_facts: true"
+        );
     }
 }

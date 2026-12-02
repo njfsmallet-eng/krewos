@@ -1147,3 +1147,159 @@ async fn p3_verified_facts_tool_archives_pruning_and_duplicate_probe_guard() {
     );
     assert_eq!(pending_after_t2[0].call_id, "c-post-mutate-probe");
 }
+
+#[tokio::test]
+async fn completed_working_plan_auto_clears_at_turn_end_while_recent_facts_stay_internal() {
+    let dir = TempDir::new().expect("tempdir");
+    let ws_root = dir.path().join("workspace");
+    std::fs::create_dir_all(&ws_root).expect("ws");
+    std::fs::write(ws_root.join("values.yaml"), "namespace: kubecost\n").expect("write values");
+
+    let store = SqliteStore::open(dir.path().join("auto_clear_plan.sqlite")).expect("open");
+    store.migrate().expect("migrate");
+    let agent = store.create_agent("Ash").expect("agent");
+
+    let stub = StubByokProvider::with_sequential_replies_and_tool_batches(
+        vec![
+            // Turn 1: read_file -> set plan (1/2 done) + fact -> reply (incomplete plan stays)
+            String::new(),
+            String::new(),
+            "Step 1 done, step 2 awaiting confirmation.".into(),
+            // Turn 2: update_step s2 -> done (2/2 all terminal), NO explicit `clear` call!
+            String::new(),
+            "Deployment complete.".into(),
+            // Turn 3: follow-up turn sees internal verified facts without stale checklist
+            "Follow-up answered.".into(),
+        ],
+        vec![
+            vec![ToolCallRequest {
+                call_id: "c-read-vals".into(),
+                tool_name: krewos_runtime::READ_FILE_TOOL_NAME.into(),
+                arguments: json!({ "path": "values.yaml" }),
+            }],
+            vec![ToolCallRequest {
+                call_id: "c-plan-set".into(),
+                tool_name: UPDATE_PLAN_TOOL_NAME.into(),
+                arguments: json!({
+                    "action": "set",
+                    "objective": "Deploy Kubecost",
+                    "steps": [
+                        { "id": "s1", "title": "Inspect values.yaml", "status": "done" },
+                        { "id": "s2", "title": "Apply Helm release", "status": "in_progress" }
+                    ],
+                    "facts": [
+                        {
+                            "key": "kubecost.namespace",
+                            "value": "kubecost",
+                            "source_call_id": "c-read-vals",
+                            "step_id": "s1"
+                        }
+                    ]
+                }),
+            }],
+            vec![],
+            vec![ToolCallRequest {
+                call_id: "c-plan-finish".into(),
+                tool_name: UPDATE_PLAN_TOOL_NAME.into(),
+                arguments: json!({
+                    "action": "update_step",
+                    "step_id": "s2",
+                    "status": "done"
+                }),
+            }],
+            vec![],
+            vec![],
+        ],
+    )
+    .with_prompt_capture();
+    let probe = stub.clone();
+
+    let state = RuntimeApiState::with_server_byok_and_sqlite_store(
+        RuntimeEventBus::new(),
+        ByokCredentials::new("env-default", "sk-test"),
+        store,
+    )
+    .with_shell_exec_config(Some(ShellExecConfig::new(
+        SandboxIdentity::Inherit,
+        ws_root,
+    )))
+    .with_context_tools(true)
+    .with_ingress_stub_sequential_provider(stub);
+    let app = store_api_test_router(state.clone());
+
+    // Turn 1 leaves plan at 1/2 (s2 in_progress): plan MUST remain active in SQLite.
+    let (st1, r1) = post_json(
+        &app,
+        "/api/turns",
+        json!({ "agent_id": agent.id, "message": "Prepare Kubecost deployment." }),
+    )
+    .await;
+    assert_eq!(st1, StatusCode::OK, "Turn 1 failed: {r1}");
+    let thread_id = r1["completed"]["thread_id"]
+        .as_str()
+        .expect("thread_id")
+        .to_string();
+
+    let tid_after_t1 = thread_id.clone();
+    let aid_after_t1 = agent.id.clone();
+    let plan_after_t1 = state
+        .call_store(move |s| s.get_working_plan(&tid_after_t1, &aid_after_t1))
+        .await
+        .expect("query plan t1");
+    assert!(
+        plan_after_t1.is_some(),
+        "in-progress 1/2 working plan must survive across turns"
+    );
+
+    // Turn 2 marks s2 = done (2/2) without calling `action: "clear"`: plan MUST auto-clear at turn end!
+    let (st2, r2) = post_json(
+        &app,
+        "/api/turns",
+        json!({ "agent_id": agent.id, "thread_id": thread_id, "message": "Finish deployment." }),
+    )
+    .await;
+    assert_eq!(st2, StatusCode::OK, "Turn 2 failed: {r2}");
+
+    let tid_after_t2 = thread_id.clone();
+    let aid_after_t2 = agent.id.clone();
+    let (plan_after_t2, facts_after_t2) = state
+        .call_store(move |s| {
+            Ok((
+                s.get_working_plan(&tid_after_t2, &aid_after_t2)?,
+                s.list_verified_facts(&tid_after_t2, &aid_after_t2)?,
+            ))
+        })
+        .await
+        .expect("query plan & facts t2");
+    assert!(
+        plan_after_t2.is_none(),
+        "working plan whose steps are all done/skipped must auto-clear when turn finishes"
+    );
+    assert_eq!(
+        facts_after_t2.len(),
+        1,
+        "recent (<24h) verified facts must stay available internally for follow-up turns"
+    );
+
+    // Turn 3 follow-up sees the recent verified fact in `tail_system`, without the finished checklist.
+    let (st3, r3) = post_json(
+        &app,
+        "/api/turns",
+        json!({ "agent_id": agent.id, "thread_id": thread_id, "message": "Which namespace was used?" }),
+    )
+    .await;
+    assert_eq!(st3, StatusCode::OK, "Turn 3 failed: {r3}");
+
+    let prompts = probe.captured_prompts();
+    let turn3_prompt = prompts.last().expect("Turn 3 prompt");
+    let turn3_plan_block = turn3_prompt
+        .iter()
+        .find(|m| m.role == "system" && m.content.starts_with(WORKING_PLAN_SYSTEM_PREFIX))
+        .expect("Turn 3 must still inject recent verified facts in tail_system");
+    assert!(turn3_plan_block.content.contains("kubecost.namespace"));
+    assert!(
+        !turn3_plan_block.content.contains("Deploy Kubecost"),
+        "auto-cleared checklist objective/steps must no longer appear in Turn 3: {}",
+        turn3_plan_block.content
+    );
+}

@@ -327,16 +327,6 @@ pub struct WorkingPlanStepView {
     pub note: Option<String>,
 }
 
-/// One runtime-attested discovery fact rendered inside [`WorkingPlanView`].
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct VerifiedFactView {
-    pub key: String,
-    pub value: String,
-    pub step_id: Option<String>,
-    pub badge: String,
-    pub ok: bool,
-}
-
 /// One agent's active working plan rendered in the discreet checklist dock above the composer.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct WorkingPlanView {
@@ -344,7 +334,6 @@ pub struct WorkingPlanView {
     pub objective: String,
     pub constraints: Vec<String>,
     pub steps: Vec<WorkingPlanStepView>,
-    pub verified_facts: Vec<VerifiedFactView>,
     pub notes: String,
     pub updated_at: String,
 }

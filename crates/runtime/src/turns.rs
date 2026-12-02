@@ -3488,6 +3488,21 @@ async fn execute_turn_llm(
             tracing::warn!(error = %err, agent_id, "failed to mark rendered peer PMs delivered");
         }
     }
+    if model_saw_prompt
+        && !interactive_card_paused
+        && !gateway.is_preempted()
+        && state.has_sqlite_store()
+        && let Some(tid) = body.thread_id.as_deref().filter(|s| !s.trim().is_empty())
+    {
+        let plan_tid = tid.to_owned();
+        let plan_aid = agent_id.to_owned();
+        if let Err(err) = state
+            .call_store(move |store| store.delete_working_plan_if_completed(&plan_tid, &plan_aid))
+            .await
+        {
+            tracing::warn!(error = %err, agent_id, "failed to auto-clean completed working plan");
+        }
+    }
     Ok(outcome)
 }
 
