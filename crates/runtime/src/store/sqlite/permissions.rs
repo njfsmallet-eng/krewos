@@ -498,6 +498,13 @@ impl SqliteStore {
         now_ms: i64,
     ) -> Result<(PermissionRuleRow, OutboxEvent), StoreError> {
         let matcher = validate_matcher(&input.matcher)?;
+        if matcher == crate::permissions::shell_parser::READ_ONLY_SHELL_MATCHER
+            && input.effect == PermissionEffect::Deny
+        {
+            return Err(StoreError::BadRequest {
+                detail: "`@read-only` only supports `allow` or `ask`".into(),
+            });
+        }
         let scope_str = input.scope.as_str();
         let thread_id = input
             .thread_id
@@ -695,7 +702,15 @@ impl SqliteStore {
 
         let mut validated: Vec<(String, PermissionEffect)> = Vec::with_capacity(rules.len());
         for (raw_matcher, effect) in rules {
-            validated.push((validate_matcher(raw_matcher)?, *effect));
+            let matcher = validate_matcher(raw_matcher)?;
+            if matcher == crate::permissions::shell_parser::READ_ONLY_SHELL_MATCHER
+                && *effect == PermissionEffect::Deny
+            {
+                return Err(StoreError::BadRequest {
+                    detail: "`@read-only` only supports `allow` or `ask`".into(),
+                });
+            }
+            validated.push((matcher, *effect));
         }
 
         let txn = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)
@@ -710,7 +725,10 @@ impl SqliteStore {
         if mode == PermissionBatchMode::Replace {
             let retained: std::collections::BTreeSet<&str> = validated
                 .iter()
-                .filter(|(m, eff)| !(m == "*" && *eff == PermissionEffect::Ask))
+                .filter(|(m, eff)| {
+                    !((m == "*" || m == crate::permissions::shell_parser::READ_ONLY_SHELL_MATCHER)
+                        && *eff == PermissionEffect::Ask)
+                })
                 .map(|(m, _)| m.as_str())
                 .collect();
 
@@ -739,13 +757,16 @@ impl SqliteStore {
         }
 
         for (matcher, effect) in &validated {
-            if matcher == "*" && *effect == PermissionEffect::Ask {
+            if (matcher == "*"
+                || matcher == crate::permissions::shell_parser::READ_ONLY_SHELL_MATCHER)
+                && *effect == PermissionEffect::Ask
+            {
                 txn.execute(
                     "DELETE FROM permission_rules
-                     WHERE scope = ?1 AND vector = 'shell' AND matcher = '*'
+                     WHERE scope = ?1 AND vector = 'shell' AND matcher = ?2
                        AND COALESCE(thread_id, '') = ''
                        AND expires_at_ms IS NULL",
-                    [&scope_str],
+                    params![scope_str, matcher],
                 )
                 .map_err(map_sqlite_write_error)?;
                 continue;

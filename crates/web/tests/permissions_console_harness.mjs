@@ -370,9 +370,22 @@ function el(doc, tag, attrs = {}, children = []) {
   return node;
 }
 
-function buildRuleRow(doc, { id, matcher, decision, isRoot = false, isTemplate = false, badge = null }) {
+function buildRuleRow(
+  doc,
+  {
+    id,
+    matcher,
+    decision,
+    isRoot = false,
+    isBuiltin = false,
+    isTemplate = false,
+    badge = null,
+  },
+) {
   const ruleId = id || "";
-  const segBtns = ["deny", "ask", "allow"].map((val) => {
+  const isReadOnly = !isRoot && matcher === "@read-only";
+  const choices = isReadOnly ? ["ask", "allow"] : ["deny", "ask", "allow"];
+  const segBtns = choices.map((val) => {
     const label = val[0].toUpperCase() + val.slice(1);
     const chosen = decision === val;
     return el(doc, "button", {
@@ -403,7 +416,12 @@ function buildRuleRow(doc, { id, matcher, decision, isRoot = false, isTemplate =
   const headChildren = [
     isRoot
       ? el(doc, "span", { class: "permissions__row-label", textContent: "All other shell commands" })
-      : el(doc, "code", { class: "permissions__cmd-pattern", textContent: matcher }),
+      : isReadOnly
+        ? el(doc, "span", {
+            class: "permissions__row-label",
+            textContent: "Read-only shell commands",
+          })
+        : el(doc, "code", { class: "permissions__cmd-pattern", textContent: matcher }),
   ];
   if (badge) {
     headChildren.push(el(doc, "span", { class: "permissions__grant-note", textContent: badge }));
@@ -418,6 +436,7 @@ function buildRuleRow(doc, { id, matcher, decision, isRoot = false, isTemplate =
       "data-permissions-filtered": "false",
       "data-permissions-matcher": matcher,
       "data-permissions-rule-id": id ? id : false,
+      "data-permissions-builtin": isRoot || isBuiltin || isReadOnly ? "" : false,
       "data-permissions-root": isRoot ? "" : false,
       hidden: isTemplate,
     },
@@ -1575,6 +1594,69 @@ async function main() {
       { matcher: "command -v *", ttl: "agent_permanent" },
     ],
   });
+
+  // --- 7. Built-in `@read-only` row: optimistic Allow, stays unfiltered, serializes in Text mode, resets on delete ---
+  const roHarness = createHarness([
+    { id: "prule_cargo", matcher: "cargo *", decision: "allow", isRoot: false, badge: null },
+    { id: null, matcher: "@read-only", decision: "ask", isRoot: false, isBuiltin: true, badge: null },
+    { id: null, matcher: "*", decision: "ask", isRoot: true, isBuiltin: true, badge: null },
+  ]);
+  const roRow = roHarness.docRoot.querySelector('li[data-permissions-matcher="@read-only"]');
+  assert.ok(roRow, "expected built-in @read-only row");
+  assert.equal(roRow.hasAttribute("data-permissions-builtin"), true);
+  assert.equal(roRow.hasAttribute("data-permissions-root"), false);
+  assert.equal(
+    roRow.querySelector('button[data-permissions-rule-set="deny"]'),
+    null,
+    "@read-only row must not render a Deny button",
+  );
+
+  // Clicking Ask when already on virtual default Ask is a no-op:
+  const roAskBtn = roRow.querySelector('button[data-permissions-rule-set="ask"]');
+  await roHarness.dispatchDoc("click", { target: roAskBtn, button: 0 });
+  assert.equal(roHarness.calls.postJson.length, 0);
+
+  // Quick-Add filtering keeps @read-only visible:
+  const roQuickInput = roHarness.docRoot.querySelector("[data-permissions-input-matcher]");
+  roQuickInput.value = "cargo";
+  await roHarness.dispatchDoc("input", { target: roQuickInput });
+  assert.equal(roRow.getAttribute("data-permissions-filtered"), "false");
+  roQuickInput.value = "";
+  await roHarness.dispatchDoc("input", { target: roQuickInput });
+
+  // Clicking Allow posts { matcher: "@read-only", effect: "allow" } and stamps rule.id:
+  roHarness.onNextPost(async (url, payload) => {
+    assert.equal(url, "/api/permissions/rules");
+    return {
+      ok: true,
+      status: 201,
+      json: { ok: true, rule: { id: "prule_ro", matcher: payload.matcher, effect: payload.effect } },
+    };
+  });
+  const roAllowBtn = roRow.querySelector('button[data-permissions-rule-set="allow"]');
+  await roHarness.dispatchDoc("click", { target: roAllowBtn, button: 0 });
+  assert.equal(roHarness.calls.postJson.length, 1);
+  assert.equal(roHarness.calls.postJson[0].payload.matcher, "@read-only");
+  assert.equal(roHarness.calls.postJson[0].payload.effect, "allow");
+  const stampedRoId = roRow.getAttribute("data-permissions-rule-id");
+  assert.equal(stampedRoId, "prule_ro", "expected stamped rule id after Allow");
+
+  // Entering Text mode serializes `allow @read-only`:
+  const roModeToggle = roHarness.docRoot.querySelector("[data-permissions-mode-toggle]");
+  await roHarness.dispatchDoc("click", { target: roModeToggle, button: 0 });
+  const roTextEditor = roHarness.docRoot.querySelector("[data-permissions-text-editor]");
+  assert.equal(roTextEditor.value, "allow cargo *\nallow @read-only\nask *");
+  await roHarness.dispatchDoc("click", { target: roModeToggle, button: 0 });
+
+  // Deleting the saved `@read-only` rule resets the row in-place to `ask` without removing it from DOM:
+  const roDelBtn = roRow.querySelector("button[data-permissions-rule-delete]");
+  assert.ok(roDelBtn, "expected delete button on saved @read-only row");
+  await roHarness.dispatchDoc("click", { target: roDelBtn, button: 0 });
+  assert.equal(roHarness.calls.sendJson.length, 1);
+  assert.equal(roHarness.calls.sendJson[0].method, "DELETE");
+  assert.equal(roRow.isConnected, true, "@read-only builtin row must stay in DOM after reset");
+  assert.equal(roRow.getAttribute("data-permissions-rule-id"), null);
+  assert.equal(roRow.querySelector(".permissions__verdict-dot").getAttribute("data-decision"), "ask");
 }
 
 await main();

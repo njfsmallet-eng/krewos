@@ -344,6 +344,11 @@ pub fn parse_permission_rules_text(
         }
 
         let matcher = shell_parser::normalize_cmd_matcher(raw_pattern);
+        if matcher == shell_parser::READ_ONLY_SHELL_MATCHER && effect == PermissionEffect::Deny {
+            return Err(format!(
+                "Line {line_number}: \"@read-only\" only supports \"allow\" or \"ask\" (use \"deny *\" to block shell commands)"
+            ));
+        }
         if matcher.starts_with("hard_deny.") {
             return Err(format!(
                 "Line {line_number}: system Hard Deny circuit breakers are padlocked and cannot be overridden"

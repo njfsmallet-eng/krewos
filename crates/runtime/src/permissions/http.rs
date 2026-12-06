@@ -348,6 +348,13 @@ pub async fn post_api_permission_rule(
         );
     }
     let matcher = super::shell_parser::normalize_cmd_matcher(raw_matcher);
+    if matcher == super::shell_parser::READ_ONLY_SHELL_MATCHER && effect == PermissionEffect::Deny {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_permission_effect",
+            "`@read-only` only supports `allow` or `ask`",
+        );
+    }
     let now_ms = unix_millis(state.clock().now());
     let expires_at_ms =
         payload
@@ -1914,6 +1921,12 @@ fn is_permanent_root_wildcard(rule: &super::PermissionRuleRow) -> bool {
     rule.matcher == "*" && rule.thread_id.is_none() && rule.expires_at_ms.is_none()
 }
 
+fn is_permanent_read_only_rule(rule: &super::PermissionRuleRow) -> bool {
+    rule.matcher == super::shell_parser::READ_ONLY_SHELL_MATCHER
+        && rule.thread_id.is_none()
+        && rule.expires_at_ms.is_none()
+}
+
 fn build_console_rule_rows(
     agent_rules: &[super::PermissionRuleRow],
     now_ms: i64,
@@ -1922,7 +1935,7 @@ fn build_console_rule_rows(
 
     let mut rows = Vec::new();
     for r in agent_rules {
-        if !is_permanent_root_wildcard(r) {
+        if !is_permanent_root_wildcard(r) && !is_permanent_read_only_rule(r) {
             rows.push(PermissionRuleRowView {
                 id: Some(r.id.clone()),
                 matcher: r.matcher.clone(),
@@ -1931,6 +1944,17 @@ fn build_console_rule_rows(
                 badge_label: rule_expiry_badge(r.expires_at_ms, now_ms),
             });
         }
+    }
+    if let Some(ro) = agent_rules.iter().find(|r| is_permanent_read_only_rule(r)) {
+        rows.push(PermissionRuleRowView {
+            id: Some(ro.id.clone()),
+            matcher: super::shell_parser::READ_ONLY_SHELL_MATCHER.to_string(),
+            decision: ro.effect.as_str().to_string(),
+            is_root_wildcard: false,
+            badge_label: None,
+        });
+    } else {
+        rows.push(PermissionRuleRowView::read_only_default());
     }
     if let Some(root) = agent_rules.iter().find(|r| is_permanent_root_wildcard(r)) {
         rows.push(PermissionRuleRowView {

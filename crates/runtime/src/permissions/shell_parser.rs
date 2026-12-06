@@ -386,14 +386,23 @@ pub(crate) fn deny_probe_lines_for_argv(program: &str, argv: &[String]) -> Vec<S
     probes
 }
 
+/// Reserved matcher for the built-in per-agent opt-in `READ-ONLY` shell auto-approval rule.
+pub const READ_ONLY_SHELL_MATCHER: &str = "@read-only";
+
 /// Normalize a user- or card-supplied shell command matcher into canonical `cmd *` form:
 /// - `"*"` or `""` -> `"*"`
+/// - `"@read-only"` or `"@read-only *"` -> `"@read-only"`
 /// - Any pattern already containing `'*'` (e.g. `"git status *"`, `"git push origin prod*"`) is kept with collapsed whitespace
 /// - Bare command prefixes (e.g. `"git status"`, `"cargo test"`, `"ls"`) become `"<prefix> *"`
 #[must_use]
 pub fn normalize_cmd_matcher(raw: &str) -> String {
     let stripped = raw.trim().strip_prefix("cmd:").unwrap_or(raw).trim();
     let collapsed: String = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.eq_ignore_ascii_case(READ_ONLY_SHELL_MATCHER)
+        || collapsed.eq_ignore_ascii_case("@read-only *")
+    {
+        return READ_ONLY_SHELL_MATCHER.to_string();
+    }
     if collapsed.is_empty() || collapsed == "*" {
         return "*".to_string();
     }

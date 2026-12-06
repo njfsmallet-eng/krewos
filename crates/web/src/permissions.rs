@@ -51,10 +51,18 @@ pub fn workspace_revert_api_path(agent_id: &str, entry_id: &str) -> String {
     )
 }
 
+/// Reserved matcher for the built-in per-agent opt-in `READ-ONLY` shell auto-approval rule.
+pub const WEB_READ_ONLY_SHELL_MATCHER: &str = "@read-only";
+
 /// Normalize a user-entered command pattern into canonical `cmd *` form.
 pub fn normalize_web_cmd_matcher(raw: &str) -> String {
     let stripped = raw.trim().strip_prefix("cmd:").unwrap_or(raw).trim();
     let collapsed: String = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.eq_ignore_ascii_case(WEB_READ_ONLY_SHELL_MATCHER)
+        || collapsed.eq_ignore_ascii_case("@read-only *")
+    {
+        return WEB_READ_ONLY_SHELL_MATCHER.to_string();
+    }
     if collapsed.is_empty() || collapsed == "*" {
         return "*".to_string();
     }
@@ -156,6 +164,11 @@ pub fn parse_web_permission_rules_text(
         }
 
         let matcher = normalize_web_cmd_matcher(raw_pattern);
+        if matcher == WEB_READ_ONLY_SHELL_MATCHER && decision == "deny" {
+            return Err(format!(
+                "Line {line_number}: \"@read-only\" only supports \"allow\" or \"ask\" (use \"deny *\" to block shell commands)"
+            ));
+        }
         if matcher.starts_with("hard_deny.") {
             return Err(format!(
                 "Line {line_number}: system Hard Deny circuit breakers are padlocked and cannot be overridden"
@@ -325,6 +338,24 @@ pub struct PermissionRuleRowView {
     pub badge_label: Option<String>,
 }
 
+impl PermissionRuleRowView {
+    /// Default built-in `@read-only` row (`Ask` by default, opt-in per agent).
+    pub fn read_only_default() -> Self {
+        Self {
+            id: None,
+            matcher: WEB_READ_ONLY_SHELL_MATCHER.to_string(),
+            decision: "ask".to_string(),
+            is_root_wildcard: false,
+            badge_label: None,
+        }
+    }
+
+    /// True when this row represents the built-in `"Read-only shell commands"` (`@read-only`) rule.
+    pub fn is_read_only_builtin(&self) -> bool {
+        !self.is_root_wildcard && self.matcher == WEB_READ_ONLY_SHELL_MATCHER
+    }
+}
+
 impl Default for PermissionRuleRowView {
     fn default() -> Self {
         Self {
@@ -367,7 +398,10 @@ pub struct PermissionsConsoleModel {
 
 impl PermissionsConsoleModel {
     pub fn default_rules() -> Vec<PermissionRuleRowView> {
-        vec![PermissionRuleRowView::default()]
+        vec![
+            PermissionRuleRowView::read_only_default(),
+            PermissionRuleRowView::default(),
+        ]
     }
 
     pub fn from_bootstrap(bootstrap: &ShellBootstrap) -> Self {
@@ -392,9 +426,17 @@ fn render_rule_row(row: &PermissionRuleRowView, is_template: bool) -> impl IntoV
     let can_delete = row.id.is_some();
     let badge = row.badge_label.clone().unwrap_or_default();
     let has_badge = !badge.is_empty();
+    let is_read_only = row.is_read_only_builtin();
+    let is_builtin = row.is_root_wildcard || is_read_only;
 
-    let choices = [("deny", "Deny"), ("ask", "Ask"), ("allow", "Allow")]
-        .into_iter()
+    let choice_pairs: &[(&str, &str)] = if is_read_only {
+        &[("ask", "Ask"), ("allow", "Allow")]
+    } else {
+        &[("deny", "Deny"), ("ask", "Ask"), ("allow", "Allow")]
+    };
+    let choices = choice_pairs
+        .iter()
+        .copied()
         .map(|(val, label)| {
             let chosen = row.decision == val;
             view! {
@@ -420,6 +462,7 @@ fn render_rule_row(row: &PermissionRuleRowView, is_template: bool) -> impl IntoV
             data-permissions-filtered="false"
             data-permissions-matcher=row.matcher.clone()
             data-permissions-rule-id=(!rule_id.is_empty()).then_some(rule_id.clone())
+            data-permissions-builtin=is_builtin.then_some("")
             data-permissions-root=row.is_root_wildcard.then_some("")
             hidden=is_template
         >
@@ -431,6 +474,11 @@ fn render_rule_row(row: &PermissionRuleRowView, is_template: bool) -> impl IntoV
                     {if row.is_root_wildcard {
                         view! {
                             <span class="permissions__row-label">"All other shell commands"</span>
+                        }
+                        .into_any()
+                    } else if is_read_only {
+                        view! {
+                            <span class="permissions__row-label">"Read-only shell commands"</span>
                         }
                         .into_any()
                     } else {

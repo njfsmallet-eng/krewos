@@ -8,8 +8,9 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::impact::is_subcommand_variant_read_only;
 use super::shell_parser::{
-    ParsedSubcommand, ShellParseOutcome, canonical_command_line_for_argv,
+    ParsedSubcommand, READ_ONLY_SHELL_MATCHER, ShellParseOutcome, canonical_command_line_for_argv,
     deny_probe_lines_for_argv, parse_shell_command, program_basename_str,
 };
 use super::{PermissionEffect, PermissionRuleRow, PermissionVector, RiskTier};
@@ -101,6 +102,7 @@ fn agent_has_unconditional_root_deny(
             && r.scope.agent_id() == Some(agent_id)
             && r.effect != PermissionEffect::Deny
             && r.matcher.trim() != "*"
+            && !(r.matcher.trim() == READ_ONLY_SHELL_MATCHER && r.effect != PermissionEffect::Allow)
             && r.is_active_at(thread_id, now_ms)
     });
     (!has_exception).then(|| root_deny.id.clone())
@@ -730,7 +732,10 @@ fn evaluate_one_subcommand(
 
         for &rule in &active_rules {
             let trimmed_matcher = rule.matcher.trim();
-            if rule.effect != PermissionEffect::Deny || trimmed_matcher == "*" {
+            if rule.effect != PermissionEffect::Deny
+                || trimmed_matcher == "*"
+                || trimmed_matcher == READ_ONLY_SHELL_MATCHER
+            {
                 continue;
             }
             let mut best = match_shell_rule(trimmed_matcher, var_prog, &norm_line);
@@ -781,10 +786,13 @@ fn evaluate_one_subcommand(
         let canonical_line =
             canonical_command_line_for_argv(var_prog, var_argv, sub.has_unsafe_env_or_config);
 
-        let mut other_matches: Vec<(&PermissionRuleRow, usize)> = Vec::new();
+        let mut non_root_matches: Vec<(&PermissionRuleRow, usize)> = Vec::new();
+        let mut root_matches: Vec<(&PermissionRuleRow, usize)> = Vec::new();
         for &rule in &active_rules {
             let trimmed_matcher = rule.matcher.trim();
-            if rule.effect == PermissionEffect::Deny && trimmed_matcher != "*" {
+            if (rule.effect == PermissionEffect::Deny && trimmed_matcher != "*")
+                || trimmed_matcher == READ_ONLY_SHELL_MATCHER
+            {
                 continue;
             }
             let s1 = match_shell_rule(trimmed_matcher, var_prog, &norm_line);
@@ -798,18 +806,17 @@ fn evaluate_one_subcommand(
                 (None, None) => None,
             };
             if let Some(score) = best {
-                other_matches.push((rule, score));
+                if trimmed_matcher == "*" {
+                    root_matches.push((rule, score));
+                } else {
+                    non_root_matches.push((rule, score));
+                }
             }
         }
 
         let variant_eval = if sub.is_shell_plumbing && !sub.has_unsafe_env_or_config {
             // Pure Bash plumbing (`x=1`, `exit`, `[[ ]]`, `(( ))`, static `bash -c`, etc.):
-            // honor explicit narrower `Ask`/`Allow` rules and root `* -> Deny`, else auto-allow.
-            let non_root_matches: Vec<(&PermissionRuleRow, usize)> = other_matches
-                .iter()
-                .copied()
-                .filter(|(r, _)| r.matcher.trim() != "*")
-                .collect();
+            // honor explicit narrower `Ask`/`Allow` rules, `@read-only` allow, and root `* -> Deny`, else auto-allow.
             if let Some((explicit, _)) = pick_best_match(&non_root_matches) {
                 let reason = match explicit.effect {
                     PermissionEffect::Deny => {
@@ -831,6 +838,18 @@ fn evaluate_one_subcommand(
                     suggested_matchers: Vec::new(),
                     subcommand_breakdown: Vec::new(),
                 }
+            } else if find_active_readonly_allow_rule(&active_rules).is_some() {
+                PolicyEvaluation {
+                    vector: PermissionVector::Shell,
+                    effect: PermissionEffect::Allow,
+                    risk_tier: RiskTier::Tier0Read,
+                    winning_rule_id: "shell.plumbing".into(),
+                    reason: "Built-in shell control syntax.".into(),
+                    locked_system_rule: false,
+                    suggested_matcher: None,
+                    suggested_matchers: Vec::new(),
+                    subcommand_breakdown: Vec::new(),
+                }
             } else if let Some(deny_eval) = resolve_root_wildcard_deny(input) {
                 deny_eval
             } else {
@@ -846,8 +865,8 @@ fn evaluate_one_subcommand(
                     subcommand_breakdown: Vec::new(),
                 }
             }
-        } else if let Some((a_rule, a_score)) = pick_best_match(&other_matches) {
-            if a_rule.effect == PermissionEffect::Allow && a_rule.matcher.trim() != "*" {
+        } else if let Some((a_rule, a_score)) = pick_best_match(&non_root_matches) {
+            if a_rule.effect == PermissionEffect::Allow {
                 if sub.has_unsafe_env_or_config {
                     PolicyEvaluation {
                         vector: PermissionVector::Shell,
@@ -927,6 +946,57 @@ fn evaluate_one_subcommand(
                     subcommand_breakdown: Vec::new(),
                 }
             }
+        } else if let Some(ro_rule) = find_active_readonly_allow_rule(&active_rules)
+            .filter(|_| is_subcommand_variant_read_only(sub, var_argv))
+        {
+            if sub.has_dynamic_expansion
+                && has_competing_stricter_rule(&active_rules, sub, var_argv, 0)
+            {
+                PolicyEvaluation {
+                    vector: PermissionVector::Shell,
+                    effect: PermissionEffect::Ask,
+                    risk_tier: RiskTier::Tier2ExternalWrite,
+                    winning_rule_id: "shell.dynamic_expansion_ask".into(),
+                    reason: "Dynamic shell expansion in `@read-only` could match a stricter rule and requires human review.".into(),
+                    locked_system_rule: false,
+                    suggested_matcher: None,
+                    suggested_matchers: Vec::new(),
+                    subcommand_breakdown: Vec::new(),
+                }
+            } else {
+                PolicyEvaluation {
+                    vector: PermissionVector::Shell,
+                    effect: PermissionEffect::Allow,
+                    risk_tier: RiskTier::Tier0Read,
+                    winning_rule_id: ro_rule.id.clone(),
+                    reason: "Allowed by agent rule `@read-only` (read-only command).".into(),
+                    locked_system_rule: false,
+                    suggested_matcher: None,
+                    suggested_matchers: Vec::new(),
+                    subcommand_breakdown: Vec::new(),
+                }
+            }
+        } else if let Some((root_rule, _)) = pick_best_match(&root_matches) {
+            let reason = match root_rule.effect {
+                PermissionEffect::Deny => format!("Denied by agent rule `{}`.", root_rule.matcher),
+                PermissionEffect::Ask => format!("Requires approval (`{}`).", root_rule.matcher),
+                PermissionEffect::Allow => {
+                    format!("Allowed by agent rule `{}`.", root_rule.matcher)
+                }
+            };
+            PolicyEvaluation {
+                vector: PermissionVector::Shell,
+                effect: root_rule.effect,
+                risk_tier: RiskTier::Tier2ExternalWrite,
+                winning_rule_id: root_rule.id.clone(),
+                reason,
+                locked_system_rule: false,
+                suggested_matcher: (root_rule.effect == PermissionEffect::Ask)
+                    .then(|| suggested.clone())
+                    .flatten(),
+                suggested_matchers: Vec::new(),
+                subcommand_breakdown: Vec::new(),
+            }
         } else {
             PolicyEvaluation {
                 vector: PermissionVector::Shell,
@@ -963,6 +1033,15 @@ fn evaluate_one_subcommand(
     })
 }
 
+/// Returns `true` when an active `Allow` rule for `@read-only` is present for this agent.
+fn find_active_readonly_allow_rule<'a>(
+    active_rules: &[&'a PermissionRuleRow],
+) -> Option<&'a PermissionRuleRow> {
+    active_rules.iter().copied().find(|r| {
+        r.matcher.trim() == READ_ONLY_SHELL_MATCHER && r.effect == PermissionEffect::Allow
+    })
+}
+
 /// Returns `true` when any active non-root `Deny` rule OR any narrower `Ask` rule (specificity >
 /// `allow_score`) could plausibly match `sub` under some runtime expansion of its dynamic tokens.
 fn has_competing_stricter_rule(
@@ -973,7 +1052,7 @@ fn has_competing_stricter_rule(
 ) -> bool {
     for &rule in active_rules {
         let trimmed = rule.matcher.trim();
-        if trimmed == "*" {
+        if trimmed == "*" || trimmed == READ_ONLY_SHELL_MATCHER {
             continue;
         }
         let is_competing = match rule.effect {
@@ -3103,5 +3182,245 @@ mod tests {
                 "valid Bash construct `{valid_edge}` must Allow: {ev:?}"
             );
         }
+    }
+
+    #[test]
+    fn readonly_builtin_rule_auto_approves_read_only_commands_with_strict_precedence() {
+        let ro_allow = vec![rule(
+            "ro-allow",
+            PermissionScope::Agent("atlas".into()),
+            PermissionVector::Shell,
+            "@read-only",
+            PermissionEffect::Allow,
+        )];
+
+        // 1. Default without `@read-only` keeps read-only commands as `Ask`.
+        for cmd in ["ls -la", "git status"] {
+            let ev = evaluate_tool_call(&base_input("shell_exec", &json!({ "command": cmd }), &[]));
+            assert_eq!(ev.effect, PermissionEffect::Ask, "{cmd} default must Ask");
+        }
+
+        // 2. With `allow @read-only`, read-only commands pass with `ro-allow`.
+        for cmd in [
+            "ls -la",
+            "git status",
+            "kubectl get pods",
+            "kubectl config get-contexts -o name | xargs -P 8 -I {} bash -c '\n  ctx=\"{}\"\n  helm --kube-context \"$ctx\" status tigera-operator -n tigera-operator 2>&1 | head -5\n'",
+        ] {
+            let ev = evaluate_tool_call(&base_input(
+                "shell_exec",
+                &json!({ "command": cmd }),
+                &ro_allow,
+            ));
+            assert_eq!(
+                ev.effect,
+                PermissionEffect::Allow,
+                "`{cmd}` must Allow under `@read-only`: {ev:?}"
+            );
+            assert!(
+                ev.winning_rule_id == "ro-allow" || ev.winning_rule_id == "shell.plumbing",
+                "unexpected rule id for `{cmd}`: {:?}",
+                ev.winning_rule_id
+            );
+        }
+
+        // 3. Mutating and unknown commands still require approval (`Ask`).
+        for cmd in [
+            "rm -rf build",
+            "echo hi > out.txt",
+            "git push origin main",
+            "./deploy.sh",
+            "python3 main.py",
+            "cargo test",
+        ] {
+            let ev = evaluate_tool_call(&base_input(
+                "shell_exec",
+                &json!({ "command": cmd }),
+                &ro_allow,
+            ));
+            assert_eq!(
+                ev.effect,
+                PermissionEffect::Ask,
+                "`{cmd}` must still Ask under `@read-only`: {ev:?}"
+            );
+        }
+
+        // 4. Compound `ls && rm foo`: `ls` allowed by `@read-only`, `rm foo` asks, 1-click grant only suggests `rm *`.
+        let compound = evaluate_tool_call(&base_input(
+            "shell_exec",
+            &json!({ "command": "ls && rm foo" }),
+            &ro_allow,
+        ));
+        assert_eq!(compound.effect, PermissionEffect::Ask);
+        assert_eq!(compound.subcommand_breakdown.len(), 2);
+        assert_eq!(
+            compound.subcommand_breakdown[0].effect,
+            PermissionEffect::Allow
+        );
+        assert_eq!(compound.subcommand_breakdown[0].rule_id, "ro-allow");
+        assert_eq!(
+            compound.subcommand_breakdown[1].effect,
+            PermissionEffect::Ask
+        );
+        assert_eq!(compound.suggested_matcher.as_deref(), Some("rm *"));
+        assert_eq!(compound.suggested_matchers, vec!["rm *".to_string()]);
+
+        // 5. Hard Deny & explicit rules beat `@read-only`.
+        for escape in [
+            "cd /var/lib/krewos && ls",
+            "cat < /dev/tcp/127.0.0.1/8931",
+            "curl --unix-socket /var/run/docker.sock http://localhost",
+            "rm -rf /var/lib/krewos",
+        ] {
+            let ev = evaluate_tool_call(&base_input(
+                "shell_exec",
+                &json!({ "command": escape }),
+                &ro_allow,
+            ));
+            assert_eq!(ev.effect, PermissionEffect::Deny);
+            assert!(ev.locked_system_rule);
+        }
+
+        let explicit_overrides = vec![
+            rule(
+                "ro-allow",
+                PermissionScope::Agent("atlas".into()),
+                PermissionVector::Shell,
+                "@read-only",
+                PermissionEffect::Allow,
+            ),
+            rule(
+                "deny-curl",
+                PermissionScope::Agent("atlas".into()),
+                PermissionVector::Shell,
+                "curl *",
+                PermissionEffect::Deny,
+            ),
+            rule(
+                "ask-k8s-secret",
+                PermissionScope::Agent("atlas".into()),
+                PermissionVector::Shell,
+                "kubectl get secret *",
+                PermissionEffect::Ask,
+            ),
+        ];
+        let curl_ev = evaluate_tool_call(&base_input(
+            "shell_exec",
+            &json!({ "command": "curl https://example.com" }),
+            &explicit_overrides,
+        ));
+        assert_eq!(curl_ev.effect, PermissionEffect::Deny);
+        assert_eq!(curl_ev.winning_rule_id, "deny-curl");
+
+        let secret_ev = evaluate_tool_call(&base_input(
+            "shell_exec",
+            &json!({ "command": "kubectl get secret db-pass" }),
+            &explicit_overrides,
+        ));
+        assert_eq!(secret_ev.effect, PermissionEffect::Ask);
+        assert_eq!(secret_ev.winning_rule_id, "ask-k8s-secret");
+
+        // 6. Strictly read-only agent combo (`allow @read-only` + `deny *`).
+        let readonly_agent = vec![
+            rule(
+                "ro-allow",
+                PermissionScope::Agent("atlas".into()),
+                PermissionVector::Shell,
+                "@read-only",
+                PermissionEffect::Allow,
+            ),
+            rule(
+                "deny-root",
+                PermissionScope::Agent("atlas".into()),
+                PermissionVector::Shell,
+                "*",
+                PermissionEffect::Deny,
+            ),
+        ];
+        assert!(is_tool_offered_under_ceiling(
+            "atlas",
+            None,
+            1_000,
+            "shell_exec",
+            &readonly_agent
+        ));
+        assert_eq!(
+            evaluate_tool_call(&base_input(
+                "shell_exec",
+                &json!({ "command": "git status" }),
+                &readonly_agent,
+            ))
+            .effect,
+            PermissionEffect::Allow
+        );
+        assert_eq!(
+            evaluate_tool_call(&base_input(
+                "shell_exec",
+                &json!({ "command": "for p in a b; do echo \"$p\"; done" }),
+                &readonly_agent,
+            ))
+            .effect,
+            PermissionEffect::Allow
+        );
+        assert_eq!(
+            evaluate_tool_call(&base_input(
+                "shell_exec",
+                &json!({ "command": "rm foo" }),
+                &readonly_agent,
+            ))
+            .effect,
+            PermissionEffect::Deny
+        );
+        assert_eq!(
+            evaluate_tool_call(&base_input(
+                "shell_exec",
+                &json!({ "command": "./deploy.sh" }),
+                &readonly_agent,
+            ))
+            .effect,
+            PermissionEffect::Deny
+        );
+
+        // 7. Hardening: unsafe env/config, mixed-impact loop variants, and dynamic expansion vs Ask rule.
+        for must_ask in [
+            "GIT_CONFIG_PARAMETERS=\"'core.pager=sh'\" git status",
+            "for c in status push; do git \"$c\"; done",
+        ] {
+            assert_eq!(
+                evaluate_tool_call(&base_input(
+                    "shell_exec",
+                    &json!({ "command": must_ask }),
+                    &ro_allow,
+                ))
+                .effect,
+                PermissionEffect::Ask,
+                "`{must_ask}` must Ask"
+            );
+        }
+        let dyn_ev = evaluate_tool_call(&base_input(
+            "shell_exec",
+            &json!({ "command": "kubectl get $RES" }),
+            &explicit_overrides,
+        ));
+        assert_eq!(dyn_ev.effect, PermissionEffect::Ask);
+        assert_eq!(dyn_ev.winning_rule_id, "shell.dynamic_expansion_ask");
+
+        // 8. `terminal(action="send")`: complete newline read-only line Allows; partial PTY without newline Asks.
+        assert_eq!(
+            evaluate_tool_call(&base_input(
+                "terminal",
+                &json!({ "action": "send", "input": "ls -la\n" }),
+                &ro_allow,
+            ))
+            .effect,
+            PermissionEffect::Allow
+        );
+        let partial_pty = evaluate_tool_call(&base_input(
+            "terminal",
+            &json!({ "action": "send", "input": "ls -la" }),
+            &ro_allow,
+        ));
+        assert_eq!(partial_pty.effect, PermissionEffect::Ask);
+        assert_eq!(partial_pty.winning_rule_id, "terminal.raw_pty_ask");
     }
 }

@@ -103,7 +103,11 @@
 
     const needle = isMultiline ? "" : extractSingleLineFilterNeedle(val);
     for (const row of $$("li[data-permissions-rule-row]", consoleEl)) {
-      if (row.hidden || row.hasAttribute("data-permissions-root")) {
+      if (
+        row.hidden ||
+        row.hasAttribute("data-permissions-root") ||
+        row.hasAttribute("data-permissions-builtin")
+      ) {
         row.setAttribute("data-permissions-filtered", "false");
         continue;
       }
@@ -1124,7 +1128,12 @@
 
         const prevDecision =
           $(".permissions__verdict-dot", row)?.getAttribute("data-decision") || "ask";
-        if (effect === prevDecision && (ruleId || row.hasAttribute("data-permissions-root"))) {
+        if (
+          effect === prevDecision &&
+          (ruleId ||
+            row.hasAttribute("data-permissions-root") ||
+            row.hasAttribute("data-permissions-builtin"))
+        ) {
           return;
         }
 
@@ -1171,7 +1180,9 @@
         if (!row || !ruleId) return;
 
         clearPermissionsNotice(consoleEl);
-        const isRootRow = row.hasAttribute("data-permissions-root");
+        const isBuiltinRow =
+          row.hasAttribute("data-permissions-root") ||
+          row.hasAttribute("data-permissions-builtin");
         const prevDecision =
           $(".permissions__verdict-dot", row)?.getAttribute("data-decision") || "ask";
         const parent = row.parentNode;
@@ -1181,7 +1192,7 @@
           nextSib = idx >= 0 ? parent.childNodes[idx + 1] || null : null;
         }
 
-        if (isRootRow) {
+        if (isBuiltinRow) {
           applyRowDecisionInPlace(row, "ask");
           stampRowRuleId(consoleEl, row, "");
         } else {
@@ -1200,7 +1211,7 @@
           suppressPermissionsSseUntilMs = nowPermissionsMs() + 800;
           await refreshSimulatorResultOnlyIfOpen(consoleEl);
         } else {
-          if (isRootRow) {
+          if (isBuiltinRow) {
             applyRowDecisionInPlace(row, prevDecision);
             stampRowRuleId(consoleEl, row, ruleId);
           } else if (parent && typeof parent.insertBefore === "function") {

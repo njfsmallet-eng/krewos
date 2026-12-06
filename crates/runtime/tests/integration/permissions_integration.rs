@@ -4385,3 +4385,260 @@ async fn compound_for_loop_parks_with_multi_grant_and_atomic_approval_unlocks_su
         "second compound `for` run must execute automatically without parking: {pending_after:?}"
     );
 }
+
+#[tokio::test]
+async fn readonly_builtin_rule_end_to_end_http_sqlite_simulator_and_ui() {
+    let (state, _clock, _dir) = test_state_with_workspace();
+    let helios_id = create_agent_in_store(&state, "Helios").await;
+
+    let router = store_api_test_router(state.clone());
+    let leptos_opts = leptos::config::LeptosOptions::builder()
+        .output_name("krewos")
+        .build();
+    let app = app_router(leptos_opts, state.clone());
+
+    // 1. `deny @read-only` fails closed with 400 on single-rule and batch endpoints.
+    let bad_single = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/permissions/rules")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "scope": format!("agent:{helios_id}"),
+                        "matcher": "@read-only",
+                        "effect": "deny"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_single.status(), StatusCode::BAD_REQUEST);
+
+    let bad_batch = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/permissions/rules/batch")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "scope": format!("agent:{helios_id}"),
+                        "mode": "replace",
+                        "default_effect": "allow",
+                        "text": "deny @read-only\nask *\n"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_batch.status(), StatusCode::BAD_REQUEST);
+
+    // 2. Enabling `allow @read-only` via single-rule POST persists `@read-only` (without trailing ` *`).
+    let allow_ro = response_json(
+        router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/permissions/rules")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "scope": format!("agent:{helios_id}"),
+                            "matcher": "@read-only",
+                            "effect": "allow"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(allow_ro["ok"], true);
+    assert_eq!(allow_ro["rule"]["matcher"], "@read-only");
+    assert_eq!(allow_ro["rule"]["effect"], "allow");
+
+    // 3. Simulator evaluates read-only as `allow`, mutating as `ask`, compound `ls && rm foo` as `ask` with `["rm *"]`.
+    let sim_ro = response_json(
+        router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/permissions/evaluate")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "agent_id": helios_id,
+                            "tool_name": "shell_exec",
+                            "arguments": { "command": "ls -la" }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(sim_ro["effect"], "allow");
+
+    let sim_mut = response_json(
+        router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/permissions/evaluate")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "agent_id": helios_id,
+                            "tool_name": "shell_exec",
+                            "arguments": { "command": "rm -rf build" }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(sim_mut["effect"], "ask");
+
+    let sim_compound = response_json(
+        router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/permissions/evaluate")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "agent_id": helios_id,
+                            "tool_name": "shell_exec",
+                            "arguments": { "command": "ls && rm foo" }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(sim_compound["effect"], "ask");
+    assert_eq!(sim_compound["suggested_matchers"], json!(["rm *"]));
+
+    // 4. `/ui/permissions` renders `"Read-only shell commands"` directly before `"All other shell commands"` with Ask/Allow only.
+    let ui_resp = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/ui/permissions?scope=agent:{helios_id}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ui_resp.status(), StatusCode::OK);
+    let ui_html = String::from_utf8(
+        ui_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    let ro_pos = ui_html
+        .find("Read-only shell commands")
+        .expect("Read-only shell commands row");
+    let root_pos = ui_html
+        .find("All other shell commands")
+        .expect("All other shell commands row");
+    assert!(
+        ro_pos < root_pos,
+        "Read-only shell commands must appear directly before All other shell commands"
+    );
+    let ro_li_start = ui_html[..ro_pos].rfind("<li").expect("li start");
+    let ro_li_end = ui_html[ro_pos..].find("</li>").expect("li end") + ro_pos;
+    let ro_row_html = &ui_html[ro_li_start..ro_li_end];
+    assert!(ro_row_html.contains("data-permissions-matcher=\"@read-only\""));
+    assert!(ro_row_html.contains("data-permissions-rule-set=\"ask\""));
+    assert!(ro_row_html.contains("data-permissions-rule-set=\"allow\""));
+    assert!(!ro_row_html.contains("data-permissions-rule-set=\"deny\""));
+
+    // 5. Text mode `replace` with `ask @read-only` prunes the DB row cleanly, and `allow @read-only` restores it.
+    let replace_allow = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/permissions/rules/batch")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "scope": format!("agent:{helios_id}"),
+                        "mode": "replace",
+                        "default_effect": "allow",
+                        "text": "allow @read-only\nask *\n"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(replace_allow.status(), StatusCode::OK);
+
+    let replace_ask = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/permissions/rules/batch")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "scope": format!("agent:{helios_id}"),
+                        "mode": "replace",
+                        "default_effect": "allow",
+                        "text": "ask @read-only\nask *\n"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(replace_ask.status(), StatusCode::OK);
+
+    let after_prune = response_json(
+        router
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/permissions?scope=agent:{helios_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(after_prune["rules"].as_array().unwrap().len(), 0);
+}

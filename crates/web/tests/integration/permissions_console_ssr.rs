@@ -647,3 +647,65 @@ fn node_permissions_console_harness_executes_production_js() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+#[test]
+fn readonly_builtin_row_renders_ask_allow_above_root_and_serializes_in_text_mode() {
+    use krewos_web::permissions::{
+        format_web_permission_rules_text, parse_web_permission_rules_text,
+    };
+
+    assert_eq!(normalize_web_cmd_matcher("@read-only"), "@read-only");
+    assert_eq!(normalize_web_cmd_matcher("@read-only *"), "@read-only");
+    assert_eq!(normalize_web_cmd_matcher("@READ-ONLY"), "@read-only");
+    assert!(
+        parse_web_permission_rules_text("deny @read-only", "allow").is_err(),
+        "deny @read-only must fail validation"
+    );
+
+    let bootstrap = sample_bootstrap(CosmosView::Field);
+    let default_model = PermissionsConsoleModel {
+        active_scope: "agent:helios".into(),
+        rules: PermissionsConsoleModel::default_rules(),
+        simulator: PermissionsSimulatorView::default(),
+        notice: None,
+    };
+    let html = permissions_console_html(&bootstrap, &default_model);
+    let ro_pos = html
+        .find("Read-only shell commands")
+        .expect("Read-only shell commands row");
+    let root_pos = html
+        .find("All other shell commands")
+        .expect("All other shell commands row");
+    assert!(
+        ro_pos < root_pos,
+        "Read-only shell commands must appear before All other shell commands"
+    );
+    let ro_li_start = html[..ro_pos].rfind("<li").expect("li start");
+    let ro_li_end = html[ro_pos..].find("</li>").expect("li end") + ro_pos;
+    let ro_li = &html[ro_li_start..ro_li_end];
+    assert!(ro_li.contains("data-permissions-builtin"));
+    assert!(!ro_li.contains("data-permissions-root"));
+    assert!(ro_li.contains("data-permissions-matcher=\"@read-only\""));
+    assert!(ro_li.contains("data-permissions-rule-set=\"ask\""));
+    assert!(ro_li.contains("data-permissions-rule-set=\"allow\""));
+    assert!(!ro_li.contains("data-permissions-rule-set=\"deny\""));
+    assert!(
+        html.contains("ask @read-only\nask *"),
+        "default Text mode serialization must include ask @read-only before ask *"
+    );
+
+    let enabled_rules = vec![
+        PermissionRuleRowView {
+            id: Some("prule_ro".into()),
+            matcher: "@read-only".into(),
+            decision: "allow".into(),
+            is_root_wildcard: false,
+            badge_label: None,
+        },
+        PermissionRuleRowView::default(),
+    ];
+    assert_eq!(
+        format_web_permission_rules_text(&enabled_rules),
+        "allow @read-only\nask *"
+    );
+}

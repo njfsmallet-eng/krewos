@@ -1,11 +1,13 @@
-//! Deterministic, display-only impact classification of shell commands for inline approval cards.
+//! Deterministic impact classification of shell commands for inline approval cards and the
+//! per-agent opt-in `@read-only` shell permission rule.
 //!
-//! The classifier answers one question for the human operator: does this command only *read*, or
-//! can it *change* something? It never influences policy decisions (`Allow` / `Ask` / `Deny`); it
-//! only labels approval cards. It is intentionally conservative: a command is `ReadOnly` only when
-//! every structurally extracted sub-command (including `bash -c`, `xargs`, `$(...)` bodies) matches
-//! a known read-only form and no output is redirected to a file. Anything recognized as mutating is
-//! `Modifies`; everything else is `Unknown`.
+//! The classifier answers one question: does this command only *read*, or can it *change*
+//! something? It labels approval cards and drives the `@read-only` rule when an operator enables
+//! read-only auto-approval for an agent. It is intentionally conservative: a command is `ReadOnly`
+//! only when every structurally extracted sub-command (including `bash -c`, `xargs`, `$(...)`
+//! bodies, and all concrete loop/expansion variants) matches a known read-only form, has no unsafe
+//! environment/config overrides, and redirects no output to a file. Anything recognized as mutating
+//! is `Modifies`; everything else is `Unknown`.
 
 use sha2::{Digest, Sha256};
 
@@ -38,7 +40,7 @@ impl ShellImpact {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SubImpact {
+pub(crate) enum SubImpact {
     /// Transparent wrapper or bare assignment: its inner commands are classified separately.
     Neutral,
     Read,
@@ -62,11 +64,21 @@ pub fn classify_shell_impact(command: &str) -> ShellImpact {
     let mut saw_unknown = malformed;
     let mut saw_read = false;
     for sub in &subcommands {
-        match classify_subcommand(sub) {
-            SubImpact::Modifies => return ShellImpact::Modifies,
-            SubImpact::Unknown => saw_unknown = true,
-            SubImpact::Read => saw_read = true,
-            SubImpact::Neutral => {}
+        let variants: Vec<&[String]> = if !sub.concrete_argv_variants.is_empty() {
+            sub.concrete_argv_variants
+                .iter()
+                .map(Vec::as_slice)
+                .collect()
+        } else {
+            vec![sub.argv.as_slice()]
+        };
+        for var_argv in variants {
+            match classify_subcommand_for_argv(sub, var_argv) {
+                SubImpact::Modifies => return ShellImpact::Modifies,
+                SubImpact::Unknown => saw_unknown = true,
+                SubImpact::Read => saw_read = true,
+                SubImpact::Neutral => {}
+            }
         }
     }
     if saw_unknown || !saw_read {
@@ -74,6 +86,18 @@ pub fn classify_shell_impact(command: &str) -> ShellImpact {
     } else {
         ShellImpact::ReadOnly
     }
+}
+
+/// True when a single concrete sub-command variant is strictly read-only (`Read` or `Neutral`),
+/// free of unsafe env/config overrides and dynamic command names.
+#[must_use]
+pub(crate) fn is_subcommand_variant_read_only(sub: &ParsedSubcommand, var_argv: &[String]) -> bool {
+    !sub.has_unsafe_env_or_config
+        && !sub.has_dynamic_command_name
+        && matches!(
+            classify_subcommand_for_argv(sub, var_argv),
+            SubImpact::Read | SubImpact::Neutral
+        )
 }
 
 /// Programs whose output inherently depends on wall-clock time, live OS process tables, or active
@@ -469,7 +493,7 @@ fn short_cluster_has(args: &[String], letters: &[char]) -> bool {
     })
 }
 
-fn classify_subcommand(sub: &ParsedSubcommand) -> SubImpact {
+pub(crate) fn classify_subcommand_for_argv(sub: &ParsedSubcommand, argv: &[String]) -> SubImpact {
     if sub
         .output_redirections
         .iter()
@@ -477,7 +501,13 @@ fn classify_subcommand(sub: &ParsedSubcommand) -> SubImpact {
     {
         return SubImpact::Modifies;
     }
-    let program = sub.program.as_str();
+    if sub.has_unsafe_env_or_config {
+        return SubImpact::Unknown;
+    }
+    let program = argv
+        .first()
+        .map(String::as_str)
+        .unwrap_or(sub.program.as_str());
     match program {
         ":assign" | ":redirect" | ":redirect_in" | "((" => return SubImpact::Neutral,
         _ => {}
@@ -490,7 +520,7 @@ fn classify_subcommand(sub: &ParsedSubcommand) -> SubImpact {
         return SubImpact::Unknown;
     }
     let base = program_basename_str(program);
-    let args = sub.argv.get(1..).unwrap_or(&[]);
+    let args = argv.get(1..).unwrap_or(&[]);
 
     if READ_ONLY_PROGRAMS.contains(&base) {
         return SubImpact::Read;
@@ -563,7 +593,7 @@ fn classify_subcommand(sub: &ParsedSubcommand) -> SubImpact {
         "tar" => classify_tar(args),
         "curl" => classify_curl(args),
         "wget" => classify_wget(args),
-        "git" => classify_git(&sub.argv),
+        "git" => classify_git(argv),
         "kubectl" | "oc" => classify_kubectl(args),
         "helm" => classify_helm(args),
         "aws" => classify_aws(args),
@@ -1244,6 +1274,50 @@ mod tests {
         assert!(!is_tool_call_mutating(
             "read_file",
             &json!({ "path": "main.tf" })
+        ));
+    }
+
+    #[test]
+    fn concrete_loop_variants_and_unsafe_env_prevent_readonly_classification() {
+        use super::is_subcommand_variant_read_only;
+        use crate::permissions::shell_parser::{ShellParseOutcome, parse_shell_command};
+
+        assert_eq!(
+            classify_shell_impact("for c in status push; do git \"$c\"; done"),
+            ShellImpact::Modifies
+        );
+        assert_eq!(
+            classify_shell_impact("GIT_CONFIG_PARAMETERS=\"'core.pager=sh'\" git status"),
+            ShellImpact::Unknown
+        );
+
+        let ShellParseOutcome::Parsed { subcommands } =
+            parse_shell_command("ls -la && rm -rf build && ./deploy.sh")
+        else {
+            panic!("expected Parsed");
+        };
+        assert!(is_subcommand_variant_read_only(
+            &subcommands[0],
+            &subcommands[0].argv
+        ));
+        assert!(!is_subcommand_variant_read_only(
+            &subcommands[1],
+            &subcommands[1].argv
+        ));
+        assert!(!is_subcommand_variant_read_only(
+            &subcommands[2],
+            &subcommands[2].argv
+        ));
+
+        let ShellParseOutcome::Parsed {
+            subcommands: unsafe_subs,
+        } = parse_shell_command("GIT_CONFIG_PARAMETERS=\"'core.pager=sh'\" git status")
+        else {
+            panic!("expected Parsed");
+        };
+        assert!(!is_subcommand_variant_read_only(
+            &unsafe_subs[0],
+            &unsafe_subs[0].argv
         ));
     }
 }
