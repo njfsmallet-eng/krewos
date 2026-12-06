@@ -3240,6 +3240,7 @@ pub fn validate_brew_proxy_args(args: &[String]) -> Result<(), String> {
     }
 
     let mut after_double_dash = false;
+    let mut desc_search_mode = false;
     let mut positionals: Vec<&str> = Vec::new();
     for arg in &args[1..] {
         let token = arg.as_str();
@@ -3259,6 +3260,14 @@ pub fn validate_brew_proxy_args(args: &[String]) -> Result<(), String> {
                 return Err(format!(
                     "brew flag {flag_name:?} is not permitted in the sandbox"
                 ));
+            }
+            if first == "desc"
+                && matches!(
+                    flag_lower.as_str(),
+                    "--search" | "--name" | "--description" | "-n"
+                )
+            {
+                desc_search_mode = true;
             }
             if !flag_name.starts_with("--") {
                 if flag_name.len() < 2 {
@@ -3344,6 +3353,18 @@ pub fn validate_brew_proxy_args(args: &[String]) -> Result<(), String> {
             }
             Ok(())
         }
+        "search" | "-S" => {
+            for token in positionals {
+                validate_brew_search_query(token)?;
+            }
+            Ok(())
+        }
+        "desc" if desc_search_mode => {
+            for token in positionals {
+                validate_brew_search_query(token)?;
+            }
+            Ok(())
+        }
         _ => {
             for token in positionals {
                 validate_brew_formula_token(token)?;
@@ -3351,6 +3372,13 @@ pub fn validate_brew_proxy_args(args: &[String]) -> Result<(), String> {
             Ok(())
         }
     }
+}
+
+fn validate_brew_search_query(token: &str) -> Result<(), String> {
+    if token.is_empty() || token.bytes().any(|b| b.is_ascii_control()) {
+        return Err(format!("invalid brew search query {token:?}"));
+    }
+    Ok(())
 }
 
 fn validate_brew_trust_target(token: &str) -> Result<String, String> {
@@ -5388,6 +5416,11 @@ mod tests {
             &["info", "hashicorp/tap/vault"],
             &["upgrade", "hashicorp/tap/vault"],
             &["install", "--", "hashicorp/tap/vault"],
+            &["search", "coder"],
+            &["search", "/^coder(@.*)?$/"],
+            &["search", "--desc", "cloud development"],
+            &["-S", "/^python@3\\.\\d+$/"],
+            &["desc", "--search", "/^coder(@.*)?$/"],
         ] {
             assert!(
                 validate_brew_proxy_args(&to_args(ok)).is_ok(),
@@ -5440,6 +5473,7 @@ mod tests {
             &["install", "--HEAD", "jq"],
             &["install", "--head", "jq"],
             &["install", "--eval-all", "jq"],
+            &["search", "--eval-all", "coder"],
             &["install", "--build-from-source", "jq"],
             &["install", "./evil.rb"],
             &["install", "/tmp/evil.rb"],
