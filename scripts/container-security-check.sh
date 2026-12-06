@@ -60,7 +60,7 @@ as_uid() {
   local home="$2"
   local cmd="$3"
   docker exec --user "${uid}:${uid}" "$container" /bin/bash -c \
-    'exec env -i PATH="$1/.cargo/bin:/home/linuxbrew/.linuxbrew/bin:/usr/local/bin:/usr/bin:/bin" HOME="$1" \
+    'exec env -i PATH="$1/.local/bin:$1/.cargo/bin:/home/linuxbrew/.linuxbrew/bin:/usr/local/bin:/usr/bin:/bin" HOME="$1" \
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=/usr/local/bin/krewos-cc-mold \
       CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=/usr/local/bin/krewos-cc-mold \
       LIBCLANG_PATH=/usr/lib/krewos-libclang \

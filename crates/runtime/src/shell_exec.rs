@@ -39,13 +39,18 @@ pub const SHELL_EXEC_TOOL_SYSTEM_HINT: &str = concat!(
     "`wasm32-unknown-unknown` target, `gcc`, `g++`, `mold`, `make`, `cmake`, `ninja`, `pkg-config`, ",
     "`protoc`, `libclang`, and standard `-dev` headers/libraries); use them directly without reinstalling ",
     "via `brew` (and use `rustup` or `cargo-binstall` when you need extra Rust targets or Cargo binaries in `$HOME/.cargo`). ",
-    "Homebrew is the only way to install software: do not use `apt-get`, `apt`, `dpkg`, ",
-    "or manual binary downloads (`curl` / `wget` + `install`), and never suggest them to the user either. ",
-    "If no formula exists, say so instead of proposing another install method. ",
+    "Prefer Homebrew (`brew install <formula>`, or third-party taps via `brew tap <owner/repo>` and `brew trust <owner/repo>`) ",
+    "as the primary way to install software so tools stay managed and shared. ",
+    "Never use `apt-get`, `apt`, `dpkg`, or `sudo` (the root filesystem is read-only and there is no sudo). ",
+    "If a tool or required version is not available via Homebrew, you may install it directly into your own workspace ",
+    "(e.g. download a Linux release binary or archive into `$HOME/.local/bin` with `mkdir -p \"$HOME/.local/bin\"` and `chmod +x`, ",
+    "or use user-local installers such as `uv tool` / `cargo-binstall` / `go install`); ",
+    "never try to write into `/usr/local/bin` or other system paths. ",
     "Commands run in the same KrewOS container the user operates (not a separate machine): ",
     "whatever you install stays in that container. Homebrew executables live in `",
     homebrew_bin_dir!(),
-    "`; when telling the user how to run them from their own shell (e.g. `docker exec`), ",
+    "` and workspace-local executables in `$HOME/.local/bin` and `$HOME/.cargo/bin` (all are on your `PATH`); ",
+    "when telling the user how to run them from their own shell (e.g. `docker exec`), ",
     "give that full path. Only claim a command ran if you actually called shell_exec. ",
     "Commands are killed after a timeout and stdout/stderr are each truncated (keeping head and tail, default 16,000 chars per stream); ",
     "prefer short, non-interactive commands and filter verbose output upfront (e.g. `jq`, `--query`, `grep`, `head`/`tail`) ",
@@ -615,14 +620,19 @@ pub fn has_active_proxy_env(lookup: impl Fn(&str) -> Option<String>) -> bool {
     .any(|name| lookup(name).is_some_and(|v| !v.trim().is_empty()))
 }
 
-/// Effective sandbox `PATH` for an agent home directory: prepends `<home>/.cargo/bin` ahead of
-/// [`SHELL_EXEC_PATH_DEFAULT`] unless the caller explicitly overrode `ShellExecConfig::with_path`
-/// / `KREWOS_SHELL_EXEC_PATH`.
+/// Effective sandbox `PATH` for an agent home directory: prepends `<home>/.local/bin` and
+/// `<home>/.cargo/bin` ahead of [`SHELL_EXEC_PATH_DEFAULT`] unless the caller explicitly
+/// overrode `ShellExecConfig::with_path` / `KREWOS_SHELL_EXEC_PATH`.
 pub(crate) fn agent_sandbox_path(home: &Path, config: &ShellExecConfig) -> String {
     if config.is_custom_path() {
         config.path().to_string()
     } else {
-        format!("{}:{}", home.join(".cargo/bin").display(), config.path())
+        format!(
+            "{}:{}:{}",
+            home.join(".local").join("bin").display(),
+            home.join(".cargo").join("bin").display(),
+            config.path()
+        )
     }
 }
 
@@ -4571,19 +4581,30 @@ mod tests {
     }
 
     #[test]
-    fn system_hint_makes_homebrew_the_only_install_method() {
+    fn system_hint_prefers_homebrew_with_workspace_local_fallback() {
         let hint = SHELL_EXEC_TOOL_SYSTEM_HINT;
         assert!(
-            hint.contains("Homebrew is the only way to install software"),
-            "{hint}"
+            hint.contains("Prefer Homebrew"),
+            "hint must prefer Homebrew first: {hint}"
         );
-        for banned in ["apt-get", "apt", "dpkg", "curl"] {
+        assert!(
+            !hint.contains("Homebrew is the only way to install software"),
+            "hint must no longer forbid workspace-local fallback: {hint}"
+        );
+        for banned in ["apt-get", "apt", "dpkg", "sudo"] {
             assert!(
                 hint.contains(&format!("`{banned}`")),
-                "hint must ban {banned}: {hint}"
+                "hint must still ban {banned}: {hint}"
             );
         }
-        assert!(hint.contains("never suggest"), "{hint}");
+        assert!(
+            hint.contains("$HOME/.local/bin"),
+            "hint must guide workspace-local installs into $HOME/.local/bin: {hint}"
+        );
+        assert!(
+            hint.contains("brew tap") && hint.contains("brew trust"),
+            "hint should mention third-party taps and brew trust: {hint}"
+        );
     }
 
     #[test]
@@ -4864,8 +4885,9 @@ mod tests {
         );
         assert_eq!(spec.env_var("HOMEBREW_NO_AUTO_UPDATE"), Some("1"));
         let expected_path = format!(
-            "{}:{SHELL_EXEC_PATH_DEFAULT}",
-            root.join("ada/.cargo/bin").display()
+            "{}:{}:{SHELL_EXEC_PATH_DEFAULT}",
+            root.join("ada").join(".local").join("bin").display(),
+            root.join("ada").join(".cargo").join("bin").display()
         );
         assert_eq!(spec.env_var("PATH"), Some(expected_path.as_str()));
         assert_eq!(
@@ -4932,14 +4954,15 @@ mod tests {
     }
 
     #[test]
-    fn spec_prepends_agent_cargo_bin_unless_custom_path_override() {
+    fn spec_prepends_agent_local_and_cargo_bin_unless_custom_path_override() {
         let root = temp_workspace_root("cargo-bin-path");
         let workdir = AgentWorkdir::parse("ada").expect("valid");
         let default_cfg = ShellExecConfig::new(switch_identity(), &root);
         let default_spec = SandboxCommandSpec::build(&default_cfg, &workdir, "true", |_| None);
         let expected_default = format!(
-            "{}:{SHELL_EXEC_PATH_DEFAULT}",
-            root.join("ada/.cargo/bin").display()
+            "{}:{}:{SHELL_EXEC_PATH_DEFAULT}",
+            root.join("ada").join(".local").join("bin").display(),
+            root.join("ada").join(".cargo").join("bin").display()
         );
         assert_eq!(
             default_spec.env_var("PATH"),
