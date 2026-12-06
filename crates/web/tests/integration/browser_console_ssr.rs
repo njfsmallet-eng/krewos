@@ -377,4 +377,22 @@ fn release_pipeline_and_dockerfile_avoid_multiarch_enospc() {
             && release_yml.contains("/opt/hostedtoolcache/CodeQL"),
         "release.yml must reclaim unused GitHub runner SDK disk space before multi-arch Buildx"
     );
+    assert!(
+        !release_yml.contains("docker/setup-qemu-action"),
+        "release.yml must build arm64 natively without QEMU emulation"
+    );
+    for required in [
+        "ubuntu-latest",
+        "linux/amd64",
+        "ubuntu-24.04-arm",
+        "linux/arm64",
+        "push-by-digest=true",
+        "scope=krewos-runtime-${{ matrix.arch }}",
+        "docker buildx imagetools create",
+    ] {
+        assert!(
+            release_yml.contains(required),
+            "release.yml must use native parallel builds + manifest merge (missing '{required}')"
+        );
+    }
 }
