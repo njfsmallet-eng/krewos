@@ -5,7 +5,7 @@
 //! a cleared environment, their own process group, rlimits, a wall-clock timeout, and capped
 //! output. Disabled unless `KREWOS_SHELL_EXEC=1` (fail-closed).
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::VecDeque;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -69,8 +69,6 @@ pub const KREWOS_SHELL_EXEC_ID_ENV: &str = "KREWOS_SHELL_EXEC_ID";
 /// Dedicated UID/GID for the `linuxbrew` user (`10003:10003`) that owns `/home/linuxbrew`.
 pub const KREWOS_BREW_UID_ENV: &str = "KREWOS_BREW_UID";
 pub const KREWOS_BREW_GID_ENV: &str = "KREWOS_BREW_GID";
-/// Optional comma-separated whitelist of canonical third-party GitHub Homebrew taps (`owner/repo`).
-pub const KREWOS_BREW_ALLOWED_TAPS_ENV: &str = "KREWOS_BREW_ALLOWED_TAPS";
 pub const DEFAULT_BREW_SANDBOX_UID: u32 = 10_003;
 /// Local Unix domain socket used by the `/home/linuxbrew/.linuxbrew/bin/brew` wrapper (`krewos --brew-proxy`).
 pub const BREW_PROXY_SOCKET_PATH: &str = "/tmp/.krewos-brew.sock";
@@ -291,7 +289,6 @@ pub struct ShellExecConfig {
     nproc_max: Option<u32>,
     lsp_enabled: bool,
     lsp_manager: crate::lsp::SharedLspManager,
-    brew_allowed_taps: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -317,8 +314,6 @@ pub enum ShellExecConfigError {
     InvalidToggle(String),
     #[error("{0}")]
     InvalidLspToggle(String),
-    #[error("{0}")]
-    InvalidBrewAllowedTaps(String),
 }
 
 impl ShellExecConfig {
@@ -338,7 +333,6 @@ impl ShellExecConfig {
             nproc_max: Some(SHELL_EXEC_NPROC_MAX_DEFAULT),
             lsp_enabled: true,
             lsp_manager: crate::lsp::SharedLspManager::default(),
-            brew_allowed_taps: BTreeSet::new(),
         }
     }
 
@@ -371,15 +365,6 @@ impl ShellExecConfig {
     pub fn with_lsp_manager(mut self, manager: crate::lsp::LspManager) -> Self {
         self.lsp_manager = crate::lsp::SharedLspManager::new(manager);
         self
-    }
-
-    pub fn with_brew_allowed_taps(mut self, taps: BTreeSet<String>) -> Self {
-        self.brew_allowed_taps = taps;
-        self
-    }
-
-    pub fn brew_allowed_taps(&self) -> &BTreeSet<String> {
-        &self.brew_allowed_taps
     }
 
     pub fn path(&self) -> &str {
@@ -526,15 +511,12 @@ impl ShellExecConfig {
 
         let lsp_enabled = crate::lsp::lsp_enabled_from_lookup(&lookup)
             .map_err(ShellExecConfigError::InvalidLspToggle)?;
-        let brew_allowed_taps = brew_allowed_taps_from_lookup(&lookup)
-            .map_err(ShellExecConfigError::InvalidBrewAllowedTaps)?;
 
         let mut config = Self::new(identity, workspace_root)
             .with_timeout(Duration::from_secs(timeout_secs))
             .with_output_max_chars(usize::try_from(output_max_chars).unwrap_or(usize::MAX))
             .with_nproc_max(nproc_max)
-            .with_lsp_enabled(lsp_enabled)
-            .with_brew_allowed_taps(brew_allowed_taps);
+            .with_lsp_enabled(lsp_enabled);
         if let Some(path) = get(KREWOS_SHELL_EXEC_PATH_ENV) {
             config = config.with_path(path);
         }
@@ -3138,6 +3120,8 @@ const ALLOWED_BREW_SUBCOMMANDS: &[&str] = &[
     "tap",
     "untap",
     "tap-info",
+    "trust",
+    "untrust",
 ];
 
 const ALLOWED_BREW_STANDALONE_FLAGS: &[&str] = &[
@@ -3174,7 +3158,6 @@ const FORBIDDEN_BREW_FLAGS: &[&str] = &[
 ];
 
 const FORBIDDEN_BREW_SHORT_FLAG_CHARS: &[u8] = b"ids";
-const MAX_BREW_ALLOWED_TAPS: usize = 128;
 
 fn is_valid_brew_tap_segment(segment: &str) -> bool {
     let bytes = segment.as_bytes();
@@ -3227,57 +3210,11 @@ pub fn normalize_brew_tap_name(raw: &str) -> Option<String> {
     Some(format!("{owner}/{repo}"))
 }
 
-/// Parse a comma-separated [`KREWOS_BREW_ALLOWED_TAPS_ENV`] value into normalized `owner/repo`
-/// entries, failing closed on empty segments, wildcards, URLs, or malformed tap names.
-pub fn parse_brew_allowed_taps(raw: &str) -> Result<BTreeSet<String>, String> {
-    if raw.trim().is_empty() {
-        return Ok(BTreeSet::new());
-    }
-    let mut taps = BTreeSet::new();
-    for segment in raw.split(',') {
-        let item = segment.trim();
-        if item.is_empty() {
-            return Err(format!(
-                "{KREWOS_BREW_ALLOWED_TAPS_ENV} contains an empty tap entry"
-            ));
-        }
-        let Some(normalized) = normalize_brew_tap_name(item) else {
-            return Err(format!(
-                "{KREWOS_BREW_ALLOWED_TAPS_ENV} entry {item:?} is not a valid canonical GitHub tap (expected owner/repo; wildcards, URLs, and paths are forbidden)"
-            ));
-        };
-        taps.insert(normalized);
-        if taps.len() > MAX_BREW_ALLOWED_TAPS {
-            return Err(format!(
-                "{KREWOS_BREW_ALLOWED_TAPS_ENV} exceeds maximum of {MAX_BREW_ALLOWED_TAPS} taps"
-            ));
-        }
-    }
-    Ok(taps)
-}
-
-/// Read and validate [`KREWOS_BREW_ALLOWED_TAPS_ENV`] from a lookup function (`None`/blank = empty).
-pub fn brew_allowed_taps_from_lookup(
-    lookup: impl Fn(&str) -> Option<String>,
-) -> Result<BTreeSet<String>, String> {
-    match lookup(KREWOS_BREW_ALLOWED_TAPS_ENV) {
-        None => Ok(BTreeSet::new()),
-        Some(raw) => parse_brew_allowed_taps(&raw),
-    }
-}
-
-/// Validate `brew` CLI arguments with an empty third-party tap whitelist (official formulae only).
-pub fn validate_brew_proxy_args(args: &[String]) -> Result<(), String> {
-    validate_brew_proxy_args_with_taps(args, &BTreeSet::new())
-}
-
 /// Validate `brew` CLI arguments before delegating execution to the `linuxbrew` (`10003:10003`)
-/// user so an unprivileged agent (`20001+`) can install/query official or explicitly whitelisted
-/// tap formulae without executing arbitrary Ruby scripts or local `.rb` files as `linuxbrew`.
-pub fn validate_brew_proxy_args_with_taps(
-    args: &[String],
-    allowed_taps: &BTreeSet<String>,
-) -> Result<(), String> {
+/// user so an unprivileged agent (`20001+`) can install/query official or canonical GitHub tap
+/// formulae without executing arbitrary Ruby scripts, external tap commands, or local `.rb` files
+/// as `linuxbrew`.
+pub fn validate_brew_proxy_args(args: &[String]) -> Result<(), String> {
     if args.is_empty() {
         return Err("brew requires at least one subcommand or flag".to_string());
     }
@@ -3316,6 +3253,13 @@ pub fn validate_brew_proxy_args_with_taps(
             if FORBIDDEN_BREW_FLAGS.contains(&flag_lower.as_str()) {
                 return Err(format!("brew flag {flag_name:?} is not permitted"));
             }
+            if matches!(first, "trust" | "untrust")
+                && matches!(flag_lower.as_str(), "--command" | "--commands")
+            {
+                return Err(format!(
+                    "brew flag {flag_name:?} is not permitted in the sandbox"
+                ));
+            }
             if !flag_name.starts_with("--") {
                 if flag_name.len() < 2 {
                     return Err(format!("invalid short brew flag {token:?}"));
@@ -3346,17 +3290,12 @@ pub fn validate_brew_proxy_args_with_taps(
                         .to_string(),
                 );
             }
-            if let Some(&token) = positionals.first() {
-                let Some(normalized) = normalize_brew_tap_name(token) else {
-                    return Err(format!(
-                        "brew tap argument {token:?} is not a valid canonical tap name (expected owner/repo; custom URLs, paths, and .rb files are forbidden)"
-                    ));
-                };
-                if !allowed_taps.contains(&normalized) {
-                    return Err(format!(
-                        "brew tap {normalized:?} is not whitelisted (add it to {KREWOS_BREW_ALLOWED_TAPS_ENV})"
-                    ));
-                }
+            if let Some(&token) = positionals.first()
+                && normalize_brew_tap_name(token).is_none()
+            {
+                return Err(format!(
+                    "brew tap argument {token:?} is not a valid canonical tap name (expected owner/repo; custom URLs, paths, and .rb files are forbidden)"
+                ));
             }
             Ok(())
         }
@@ -3388,12 +3327,63 @@ pub fn validate_brew_proxy_args_with_taps(
             }
             Ok(())
         }
-        _ => {
+        "trust" => {
             for token in positionals {
-                validate_brew_formula_token(token, allowed_taps)?;
+                validate_brew_trust_target(token)?;
             }
             Ok(())
         }
+        "untrust" => {
+            for token in positionals {
+                let normalized_tap = validate_brew_trust_target(token)?;
+                if normalized_tap.starts_with("homebrew/") {
+                    return Err(format!(
+                        "untrusting official Homebrew tap {normalized_tap:?} is not permitted in the sandbox"
+                    ));
+                }
+            }
+            Ok(())
+        }
+        _ => {
+            for token in positionals {
+                validate_brew_formula_token(token)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn validate_brew_trust_target(token: &str) -> Result<String, String> {
+    if token.is_empty()
+        || token.starts_with('/')
+        || token.starts_with('.')
+        || token.starts_with('~')
+        || token.contains("..")
+        || token.contains("://")
+        || token.contains('\\')
+        || token.to_ascii_lowercase().ends_with(".rb")
+    {
+        return Err(format!(
+            "brew trust argument {token:?} is not a valid canonical tap or tap formula/cask name (expected owner/repo or owner/repo/name)"
+        ));
+    }
+    let parts: Vec<&str> = token.split('/').collect();
+    match parts.as_slice() {
+        [owner, repo] => normalize_brew_tap_name(&format!("{owner}/{repo}")).ok_or_else(|| {
+            format!(
+                "brew trust argument {token:?} is not a valid canonical tap or tap formula/cask name (expected owner/repo or owner/repo/name)"
+            )
+        }),
+        [owner, repo, item] if is_valid_brew_formula_name(item) => {
+            normalize_brew_tap_name(&format!("{owner}/{repo}")).ok_or_else(|| {
+                format!(
+                    "brew trust argument {token:?} is not a valid canonical tap or tap formula/cask name (expected owner/repo or owner/repo/name)"
+                )
+            })
+        }
+        _ => Err(format!(
+            "brew trust argument {token:?} is not a valid canonical tap or tap formula/cask name (expected owner/repo or owner/repo/name)"
+        )),
     }
 }
 
@@ -3408,7 +3398,7 @@ fn is_valid_brew_formula_name(formula: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'@' | b'+'))
 }
 
-fn validate_brew_formula_token(token: &str, allowed_taps: &BTreeSet<String>) -> Result<(), String> {
+fn validate_brew_formula_token(token: &str) -> Result<(), String> {
     if token.is_empty()
         || token.starts_with('/')
         || token.starts_with('.')
@@ -3419,7 +3409,7 @@ fn validate_brew_formula_token(token: &str, allowed_taps: &BTreeSet<String>) -> 
         || token.to_ascii_lowercase().ends_with(".rb")
     {
         return Err(format!(
-            "brew argument {token:?} is not a valid official or whitelisted tap formula name (paths, URLs, and .rb files are forbidden)"
+            "brew argument {token:?} is not a valid official or canonical tap formula name (paths, URLs, and .rb files are forbidden)"
         ));
     }
     let parts: Vec<&str> = token.split('/').collect();
@@ -3427,21 +3417,16 @@ fn validate_brew_formula_token(token: &str, allowed_taps: &BTreeSet<String>) -> 
         [formula] if is_valid_brew_formula_name(formula) => Ok(()),
         [owner, repo, formula] if is_valid_brew_formula_name(formula) => {
             let candidate_tap = format!("{owner}/{repo}");
-            let Some(normalized_tap) = normalize_brew_tap_name(&candidate_tap) else {
-                return Err(format!(
-                    "brew argument {token:?} is not a valid official or whitelisted tap formula name (paths, URLs, and .rb files are forbidden)"
-                ));
-            };
-            if normalized_tap == "homebrew/core" || allowed_taps.contains(&normalized_tap) {
+            if normalize_brew_tap_name(&candidate_tap).is_some() {
                 Ok(())
             } else {
                 Err(format!(
-                    "brew tap {normalized_tap:?} is not whitelisted (add it to {KREWOS_BREW_ALLOWED_TAPS_ENV})"
+                    "brew argument {token:?} is not a valid official or canonical tap formula name (paths, URLs, and .rb files are forbidden)"
                 ))
             }
         }
         _ => Err(format!(
-            "brew argument {token:?} is not a valid official or whitelisted tap formula name (paths, URLs, and .rb files are forbidden)"
+            "brew argument {token:?} is not a valid official or canonical tap formula name (paths, URLs, and .rb files are forbidden)"
         )),
     }
 }
@@ -3489,7 +3474,7 @@ fn decode_hex(hex: &str) -> Option<Vec<u8>> {
 /// Start the background Unix domain socket listener that executes validated `brew` commands
 /// as `10003:10003` (`linuxbrew`) on behalf of unprivileged agent sandboxes (`20001+`).
 #[cfg(unix)]
-pub fn spawn_brew_proxy_server(allowed_taps: BTreeSet<String>) {
+pub fn spawn_brew_proxy_server() {
     if !nix::unistd::geteuid().is_root() {
         return;
     }
@@ -3518,31 +3503,24 @@ pub fn spawn_brew_proxy_server(allowed_taps: BTreeSet<String>) {
         let _ = std::fs::set_permissions(sock_path, std::fs::Permissions::from_mode(0o666));
     }
 
-    let allowed_taps = Arc::new(allowed_taps);
     tokio::spawn(async move {
         loop {
             let Ok((stream, _)) = listener.accept().await else {
                 continue;
             };
-            tokio::spawn(handle_brew_proxy_connection(
-                stream,
-                brew_uid,
-                brew_gid,
-                Arc::clone(&allowed_taps),
-            ));
+            tokio::spawn(handle_brew_proxy_connection(stream, brew_uid, brew_gid));
         }
     });
 }
 
 #[cfg(not(unix))]
-pub fn spawn_brew_proxy_server(_allowed_taps: BTreeSet<String>) {}
+pub fn spawn_brew_proxy_server() {}
 
 #[cfg(unix)]
 async fn handle_brew_proxy_connection(
     stream: tokio::net::UnixStream,
     brew_uid: SandboxUid,
     brew_gid: SandboxGid,
-    allowed_taps: Arc<BTreeSet<String>>,
 ) {
     handle_brew_proxy_connection_inner(
         stream,
@@ -3553,7 +3531,6 @@ async fn handle_brew_proxy_connection(
         Path::new(REAL_HOMEBREW_BINARY),
         Path::new(LINUXBREW_HOME_DIR),
         Path::new(LINUXBREW_CACHE_DIR),
-        &allowed_taps,
     )
     .await;
 }
@@ -3565,7 +3542,6 @@ async fn handle_brew_proxy_connection_inner(
     real_brew_binary: &Path,
     brew_home_dir: &Path,
     brew_cache_dir: &Path,
-    allowed_taps: &BTreeSet<String>,
 ) {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 
@@ -3603,7 +3579,7 @@ async fn handle_brew_proxy_connection_inner(
         }
     };
 
-    if let Err(reason) = validate_brew_proxy_args_with_taps(&req.args, allowed_taps) {
+    if let Err(reason) = validate_brew_proxy_args(&req.args) {
         let _ = send_brew_proxy_frame(
             &writer,
             &BrewProxyFrame::Stderr {
@@ -5386,6 +5362,39 @@ mod tests {
         assert!(validate_brew_proxy_args(&to_args(&["--version"])).is_ok());
         assert!(validate_brew_proxy_args(&to_args(&["list", "--versions"])).is_ok());
 
+        for ok in [
+            &["tap"][..],
+            &["tap", "hashicorp/tap"],
+            &["tap", "HashiCorp/Tap"],
+            &["tap", "hashicorp/homebrew-tap"],
+            &["tap", "--full", "hashicorp/tap"],
+            &["tap", "--trust", "coder/coder"],
+            &["tap-info", "--installed"],
+            &["tap-info", "--json", "hashicorp/tap"],
+            &["untap", "hashicorp/tap"],
+            &["untap", "--force", "removed/tap"],
+            &["trust"],
+            &["trust", "hashicorp/tap"],
+            &["trust", "HashiCorp/homebrew-tap"],
+            &["trust", "--formula", "coder/coder/coder"],
+            &["trust", "--cask", "hashicorp/tap/vagrant"],
+            &["untrust"],
+            &["untrust", "hashicorp/tap"],
+            &["untrust", "--formula", "coder/coder/coder"],
+            &["untrust", "--cask", "hashicorp/tap/vagrant"],
+            &["install", "hashicorp/tap/vault"],
+            &["install", "HashiCorp/Tap/vault"],
+            &["install", "oven-sh/bun/bun"],
+            &["info", "hashicorp/tap/vault"],
+            &["upgrade", "hashicorp/tap/vault"],
+            &["install", "--", "hashicorp/tap/vault"],
+        ] {
+            assert!(
+                validate_brew_proxy_args(&to_args(ok)).is_ok(),
+                "expected brew proxy validation to allow {ok:?}"
+            );
+        }
+
         for bad in [
             &[][..],
             &["ruby", "-e", "system('id')"],
@@ -5393,17 +5402,37 @@ mod tests {
             &["irb"],
             &["edit", "jq"],
             &["create", "https://example.com/foo.tar.gz"],
-            &["tap", "oven-sh/bun"],
             &["untap", "homebrew/core"],
             &["untap", "Homebrew/homebrew-core"],
+            &["untap", "homebrew/cask"],
             &["untap"],
-            &["install", "oven-sh/bun/bun"],
+            &["untap", "--force"],
+            &["untap", "hashicorp/tap/vault"],
+            &["trust", "--command", "hashicorp/tap/cmd"],
+            &["trust", "--commands", "hashicorp/tap/cmd"],
+            &["untrust", "--command", "hashicorp/tap/cmd"],
+            &["untrust", "homebrew/core"],
+            &["untrust", "Homebrew/homebrew-core"],
+            &["untrust", "--formula", "homebrew/core/jq"],
+            &["trust", "jq"],
+            &["trust", "https://github.com/evil/tap"],
+            &["trust", "./evil.rb"],
+            &["trust", "hashicorp/tap/sub/pkg"],
             &["install", "attacker/evil"],
             &["install", "homebrew/core/sub/pkg"],
             &["install", "homebrew/core/"],
+            &["install", "hashicorp/tap/vault", "--build-from-source"],
+            &["install", "hashicorp/tap/vault", "--head"],
+            &["install", "hashicorp/tap/vault.rb"],
             &["tap", "hashicorp/tap", "https://evil.example/tap.git"],
+            &["tap", "hashicorp/tap", "oven-sh/bun"],
             &["tap", "--custom-remote", "hashicorp/tap"],
+            &["tap", "--eval-all", "hashicorp/tap"],
+            &["tap", "--", "-hashicorp/tap"],
+            &["tap", "hashicorp/tap/vault"],
+            &["tap", "./evil.rb"],
             &["tap-info", "../evil.rb"],
+            &["tap-info", "https://example.com/evil"],
             &["install", "--interactive", "jq"],
             &["install", "-i", "jq"],
             &["install", "-di", "jq"],
@@ -5423,161 +5452,6 @@ mod tests {
                 "expected brew proxy validation to reject {bad:?}"
             );
         }
-    }
-
-    #[test]
-    fn parse_brew_allowed_taps_normalizes_valid_entries_and_rejects_malformed() {
-        assert!(parse_brew_allowed_taps("").expect("empty").is_empty());
-        assert!(
-            parse_brew_allowed_taps("   \t  ")
-                .expect("blank")
-                .is_empty()
-        );
-
-        let parsed = parse_brew_allowed_taps(
-            "HashiCorp/Tap, oven-sh/bun , hashicorp/homebrew-tap, foo.bar/my_tap-1",
-        )
-        .expect("valid taps");
-        assert_eq!(
-            parsed,
-            BTreeSet::from([
-                "foo.bar/my_tap-1".to_string(),
-                "hashicorp/tap".to_string(),
-                "oven-sh/bun".to_string(),
-            ])
-        );
-
-        for bad in [
-            ",",
-            "hashicorp/tap,",
-            ",hashicorp/tap",
-            "hashicorp/tap,,oven-sh/bun",
-            "hashicorp",
-            "hashicorp/",
-            "/tap",
-            "*",
-            "hashicorp/*",
-            "*/tap",
-            "hashicorp/tap/vault",
-            "https://github.com/hashicorp/tap",
-            "hashicorp/tap.git",
-            "hashicorp/evil.rb",
-            "hashicorp/homebrew-",
-            "../hashicorp/tap",
-            "hashicorp/..tap",
-            "-hashicorp/tap",
-            "hashicorp/-tap",
-            "hashicorp/tap\nfoo/bar",
-        ] {
-            assert!(
-                parse_brew_allowed_taps(bad).is_err(),
-                "expected parse_brew_allowed_taps to reject {bad:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn validate_brew_proxy_args_with_taps_enforces_whitelist_and_sandbox_guardrails() {
-        let to_args = |slice: &[&str]| slice.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
-        let allowed = parse_brew_allowed_taps("hashicorp/tap, oven-sh/bun").expect("taps");
-
-        for ok in [
-            &["tap"][..],
-            &["tap", "hashicorp/tap"],
-            &["tap", "HashiCorp/Tap"],
-            &["tap", "hashicorp/homebrew-tap"],
-            &["tap", "--full", "hashicorp/tap"],
-            &["tap-info", "--installed"],
-            &["tap-info", "--json", "hashicorp/tap"],
-            &["tap-info", "other/tap"],
-            &["untap", "hashicorp/tap"],
-            &["untap", "--force", "removed/tap"],
-            &["install", "hashicorp/tap/vault"],
-            &["install", "HashiCorp/Tap/vault"],
-            &["install", "oven-sh/bun/bun"],
-            &["info", "hashicorp/tap/vault"],
-            &["upgrade", "hashicorp/tap/vault"],
-            &["install", "--", "hashicorp/tap/vault"],
-        ] {
-            assert!(
-                validate_brew_proxy_args_with_taps(&to_args(ok), &allowed).is_ok(),
-                "expected brew proxy validation to allow {ok:?}"
-            );
-        }
-
-        let err = validate_brew_proxy_args_with_taps(&to_args(&["tap", "other/tap"]), &allowed)
-            .expect_err("unlisted tap must fail");
-        assert!(
-            err.contains(KREWOS_BREW_ALLOWED_TAPS_ENV),
-            "expected error to mention env var, got: {err}"
-        );
-
-        let err_formula =
-            validate_brew_proxy_args_with_taps(&to_args(&["install", "other/tap/tool"]), &allowed)
-                .expect_err("unlisted tap formula must fail");
-        assert!(
-            err_formula.contains(KREWOS_BREW_ALLOWED_TAPS_ENV),
-            "expected error to mention env var, got: {err_formula}"
-        );
-
-        for bad in [
-            &["tap", "hashicorp/tap", "https://github.com/evil/tap"][..],
-            &["tap", "hashicorp/tap", "oven-sh/bun"],
-            &["tap", "--custom-remote", "hashicorp/tap"],
-            &["tap", "--eval-all", "hashicorp/tap"],
-            &["tap", "--", "-hashicorp/tap"],
-            &["tap", "hashicorp/tap/vault"],
-            &["tap", "./evil.rb"],
-            &["untap"],
-            &["untap", "--force"],
-            &["untap", "homebrew/core"],
-            &["untap", "Homebrew/homebrew-core"],
-            &["untap", "homebrew/cask"],
-            &["untap", "hashicorp/tap/vault"],
-            &["tap-info", "https://example.com/evil"],
-            &["install", "hashicorp/tap/vault", "--build-from-source"],
-            &["install", "hashicorp/tap/vault", "--head"],
-            &["install", "hashicorp/tap/vault.rb"],
-            &["install", "hashicorp/tap"],
-        ] {
-            assert!(
-                validate_brew_proxy_args_with_taps(&to_args(bad), &allowed).is_err(),
-                "expected brew proxy validation to reject {bad:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn shell_exec_config_parses_and_validates_brew_allowed_taps() {
-        let ws = std::env::temp_dir().to_string_lossy().into_owned();
-        let cfg = ShellExecConfig::from_lookup(
-            lookup_from(&[
-                (KREWOS_SHELL_EXEC_ENV, "1"),
-                (KREWOS_SHELL_EXEC_WORKSPACE_ENV, &ws),
-                (KREWOS_BREW_ALLOWED_TAPS_ENV, "HashiCorp/Tap, oven-sh/bun"),
-            ]),
-            1000,
-        )
-        .expect("valid config")
-        .expect("enabled");
-        assert_eq!(
-            cfg.brew_allowed_taps(),
-            &BTreeSet::from(["hashicorp/tap".to_string(), "oven-sh/bun".to_string()])
-        );
-
-        let err = ShellExecConfig::from_lookup(
-            lookup_from(&[
-                (KREWOS_SHELL_EXEC_ENV, "1"),
-                (KREWOS_SHELL_EXEC_WORKSPACE_ENV, &ws),
-                (KREWOS_BREW_ALLOWED_TAPS_ENV, "hashicorp/*"),
-            ]),
-            1000,
-        )
-        .expect_err("wildcard tap must fail closed");
-        assert!(matches!(
-            err,
-            ShellExecConfigError::InvalidBrewAllowedTaps(_)
-        ));
     }
 
     #[cfg(unix)]
@@ -5613,14 +5487,12 @@ mod tests {
                 let bh = brew_home_for_srv.clone();
                 let bc = brew_cache_for_srv.clone();
                 tokio::spawn(async move {
-                    let allowed_taps = BTreeSet::new();
                     handle_brew_proxy_connection_inner(
                         stream,
                         SandboxIdentity::Inherit,
                         &rb,
                         &bh,
                         &bc,
-                        &allowed_taps,
                     )
                     .await;
                 });

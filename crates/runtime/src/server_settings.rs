@@ -338,7 +338,6 @@ fn validate_env_and_mcp_config() -> Result<(), String> {
     turn_limits_from_env().map_err(|e| e.to_string())?;
     llm_max_retries_from_lookup(trimmed_nonempty_env)?;
     crate::lsp::lsp_enabled_from_lookup(trimmed_nonempty_env)?;
-    crate::shell_exec::brew_allowed_taps_from_lookup(trimmed_nonempty_env)?;
     shell_exec_config_from_env().map_err(|e| e.to_string())?;
     crate::vault::VaultKey::validate_env_override(trimmed_nonempty_env)
         .map_err(|e| e.to_string())?;
@@ -423,37 +422,5 @@ mod tests {
         let dbg = format!("{settings:?}");
         assert!(!dbg.contains("sk-live-secret-llm-key-777"));
         assert!(dbg.contains("[REDACTED]"));
-    }
-
-    #[test]
-    fn validate_env_rejects_malformed_brew_allowed_taps_even_when_shell_exec_disabled() {
-        let _serial = llm_env_test_serial_guard();
-        let prev_shell = std::env::var_os(crate::shell_exec::KREWOS_SHELL_EXEC_ENV);
-        let prev_taps = std::env::var_os(crate::shell_exec::KREWOS_BREW_ALLOWED_TAPS_ENV);
-        // SAFETY: serialized via `llm_env_test_serial_guard()`.
-        unsafe {
-            std::env::set_var(crate::shell_exec::KREWOS_SHELL_EXEC_ENV, "0");
-            std::env::set_var(
-                crate::shell_exec::KREWOS_BREW_ALLOWED_TAPS_ENV,
-                "invalid-tap",
-            );
-        }
-        let result = validate_env_and_mcp_config();
-        // SAFETY: serialized via `llm_env_test_serial_guard()`.
-        unsafe {
-            match prev_shell {
-                Some(v) => std::env::set_var(crate::shell_exec::KREWOS_SHELL_EXEC_ENV, v),
-                None => std::env::remove_var(crate::shell_exec::KREWOS_SHELL_EXEC_ENV),
-            }
-            match prev_taps {
-                Some(v) => std::env::set_var(crate::shell_exec::KREWOS_BREW_ALLOWED_TAPS_ENV, v),
-                None => std::env::remove_var(crate::shell_exec::KREWOS_BREW_ALLOWED_TAPS_ENV),
-            }
-        }
-        let err = result.expect_err("malformed KREWOS_BREW_ALLOWED_TAPS must fail closed");
-        assert!(
-            err.contains(crate::shell_exec::KREWOS_BREW_ALLOWED_TAPS_ENV),
-            "expected error to mention env var, got: {err}"
-        );
     }
 }

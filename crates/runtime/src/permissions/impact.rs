@@ -1020,7 +1020,9 @@ fn classify_brew(args: &[String]) -> SubImpact {
         "list" | "ls" | "info" | "search" | "outdated" | "config" | "deps" | "uses" | "leaves"
         | "--version" | "--prefix" | "--cellar" | "--cache" | "--repository" | "doctor"
         | "desc" | "home" | "tap-info" => SubImpact::Read,
-        "tap" => read_unless(args.iter().skip(1).any(|a| !a.starts_with('-'))),
+        "tap" | "trust" | "untrust" => {
+            read_unless(args.iter().skip(1).any(|a| !a.starts_with('-')))
+        }
         "install" | "uninstall" | "remove" | "rm" | "reinstall" | "upgrade" | "update"
         | "untap" | "link" | "unlink" | "pin" | "unpin" | "cleanup" | "autoremove" | "services" => {
             SubImpact::Modifies
@@ -1093,6 +1095,8 @@ mod tests {
                 "brew list",
                 "brew tap",
                 "brew tap-info --installed",
+                "brew trust",
+                "brew untrust",
                 "curl -fsSL https://example.com/api",
                 "curl -X GET https://example.com",
                 "wget -qO- https://example.com",
@@ -1151,6 +1155,10 @@ mod tests {
                 "brew install jq",
                 "brew tap hashicorp/tap",
                 "brew untap hashicorp/tap",
+                "brew trust hashicorp/tap",
+                "brew trust --formula coder/coder/coder",
+                "brew untrust hashicorp/tap",
+                "brew untrust --formula coder/coder/coder",
                 "npm install",
                 "pip install requests",
                 "curl -o file.bin https://example.com/file",

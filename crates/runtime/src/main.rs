@@ -139,7 +139,7 @@ async fn async_main() {
         if let Some(gid) = cfg.workspace_gid() {
             krewos_runtime::shell_exec::ensure_runtime_in_workspace_group(gid);
         }
-        krewos_runtime::shell_exec::spawn_brew_proxy_server(cfg.brew_allowed_taps().clone());
+        krewos_runtime::shell_exec::spawn_brew_proxy_server();
     }
     let sqlite_service = match api_state.sqlite_service() {
         Ok(service) => service,

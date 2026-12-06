@@ -72,8 +72,6 @@ KREWOS_LLM_API_KEY=your-api-key
 # --- 4. Optional Container Resource Limits & Sandbox -------------------------
 # KREWOS_MEM_LIMIT=8g
 # KREWOS_CPUS=4.0
-# Comma-separated whitelist of third-party Homebrew taps (`owner/repo`):
-# KREWOS_BREW_ALLOWED_TAPS=hashicorp/tap
 ```
 
 ### 4. Create `compose.yaml`
@@ -266,7 +264,6 @@ All variables below are optional and have production-ready defaults:
 | `KREWOS_SHELL_EXEC_UID` / `_GID` | `20001` / `10002` | Base agent sandbox UID and shared browser/workspace GID |
 | `KREWOS_MCP_UID` / `_GID` | `10001` / `10001` | Isolated UID/GID for `stdio` MCP child processes |
 | `KREWOS_BREW_UID` / `_GID` | `10003` / `10003` | Dedicated owner UID/GID for `/home/linuxbrew` |
-| `KREWOS_BREW_ALLOWED_TAPS` | *(empty)* | Comma-separated whitelist of canonical third-party GitHub Homebrew taps (`owner/repo`, e.g. `hashicorp/tap`) |
 | `HOMEBREW_NO_AUTO_UPDATE` | `1` | Skip Homebrew formula index auto-update on agent `brew` calls (`0` to enable) |
 | `KREWOS_AGENT_TOOL_LOOP_MAX` | `50` | Max LLM↔tool round-trips per agent wake (`1..=500`) |
 | `KREWOS_AGENT_TOOL_TIME_BUDGET_SECS` | `600` | Cumulative wall-clock tool budget per turn across wakes (`30..=3600`) |
