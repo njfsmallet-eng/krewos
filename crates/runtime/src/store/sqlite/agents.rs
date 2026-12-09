@@ -1,6 +1,6 @@
 //! Agent roster persistence (`agents` and `agent_uid_sequence` tables).
 
-use krewos_domain::persona::{Persona, PersonaTraits, validate_agent_profile_text};
+use krewos_domain::persona::{MoonCount, Persona, PersonaTraits, validate_agent_profile_text};
 use rusqlite::{OptionalExtension, params};
 
 use super::{
@@ -64,6 +64,25 @@ impl AgentProfilePatch {
     }
 }
 
+fn parse_stored_persona_traits(id: &str, persona_json: &str) -> PersonaTraits {
+    if let Ok(traits) = serde_json::from_str::<PersonaTraits>(persona_json) {
+        return traits;
+    }
+    if let Ok(mut value) = serde_json::from_str::<serde_json::Value>(persona_json)
+        && let Some(obj) = value.as_object_mut()
+        && obj
+            .get("moons")
+            .and_then(serde_json::Value::as_u64)
+            .is_some_and(|m| m > u64::from(MoonCount::MAX))
+    {
+        obj.insert("moons".into(), serde_json::json!(MoonCount::MAX));
+        if let Ok(traits) = serde_json::from_value::<PersonaTraits>(value) {
+            return traits;
+        }
+    }
+    PersonaTraits::derived_from_seed(id)
+}
+
 fn agent_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Agent> {
     let id: String = row.get(0)?;
     let persona_json: String = row.get(5)?;
@@ -72,9 +91,8 @@ fn agent_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Agent> {
         .ok()
         .filter(|uid| *uid >= DEFAULT_AGENT_SANDBOX_UID_BASE)
         .unwrap_or(DEFAULT_AGENT_SANDBOX_UID_BASE);
-    // Legacy rows store '' (pre-persona); unreadable JSON also falls back to the derived traits.
-    let traits = serde_json::from_str::<PersonaTraits>(&persona_json)
-        .unwrap_or_else(|_| PersonaTraits::derived_from_seed(&id));
+    // Legacy rows store '' (pre-persona) or legacy moons > 1; unreadable JSON falls back to derived traits.
+    let traits = parse_stored_persona_traits(&id, &persona_json);
     Ok(Agent {
         persona: Persona::new(id.clone(), traits),
         id,

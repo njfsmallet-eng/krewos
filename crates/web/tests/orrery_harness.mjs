@@ -328,8 +328,8 @@ const clock60 = js60.slice(
   js60.indexOf("function fieldHeld()"),
 );
 const js62 = fs.readFileSync(path.join(root, "src/js/62_orrery.js"), "utf8");
-vm.runInContext(`${clock60}\n${js62}\nthis.exported = { buildOrrery, placeOrbits, starWorld, craftPersonaSeed, createOrreryLoaderController, bodyFragmentForType, acquireWebGL2Context };`, scope);
-const { buildOrrery, placeOrbits, starWorld, craftPersonaSeed, createOrreryLoaderController, bodyFragmentForType, acquireWebGL2Context } = scope.exported;
+vm.runInContext(`${clock60}\n${js62}\nthis.exported = { buildOrrery, placeOrbits, starWorld, sigilShape3D, craftPersonaSeed, createOrreryLoaderController, bodyFragmentForType, acquireWebGL2Context };`, scope);
+const { buildOrrery, placeOrbits, starWorld, sigilShape3D, craftPersonaSeed, createOrreryLoaderController, bodyFragmentForType, acquireWebGL2Context } = scope.exported;
 
 const sky = buildOrrery(THREE, field);
 let frameTime = 16;
@@ -2206,6 +2206,24 @@ if (craftPersonaSeed("#ops", "sun", 0.5, null, null, 0) !== "#ops") {
 }
 if (craftPersonaSeed("#123", "sun", 0.5, null, null, 0) !== "#123") {
   fail("craftPersonaSeed must preserve `#123` when base before `#` would be empty");
+}
+for (let i = 0; i < 64; i += 1) {
+  for (const rank of ["sun", "orbiter"]) {
+    const shape = sigilShape3D(`agent-${i}`, rank, 0.5);
+    if (shape.moons.length > 1) {
+      fail(`sigilShape3D must yield at most 1 moon for agent-${i} (${rank}), got ${shape.moons.length}`);
+    }
+  }
+}
+{
+  const s0 = craftPersonaSeed("nova", "orbiter", 0.5, "ringed", 0, 0);
+  if (sigilShape3D(s0, "orbiter", 0.5).moons.length !== 0) {
+    fail("craftPersonaSeed must craft a 0-moon ringed orbiter");
+  }
+  const s1 = craftPersonaSeed("nova", "orbiter", 0.5, "ringed", 1, 0);
+  if (sigilShape3D(s1, "orbiter", 0.5).moons.length !== 1) {
+    fail("craftPersonaSeed must craft a 1-moon ringed orbiter");
+  }
 }
 
 // 9. Stellar veil (`DISC_FRAGMENT`) isotropy at initial load / reload (`uClock = 0`):

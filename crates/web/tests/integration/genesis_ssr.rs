@@ -137,12 +137,16 @@ fn the_observatory_stage_and_console_frame_the_newborn_and_its_dials() {
             "missing planetary class {body}"
         );
     }
-    for moons in ["0", "1", "2"] {
+    for moons in ["0", "1"] {
         assert!(
             html.contains(&format!("data-genesis-moons=\"{moons}\"")),
             "missing moon count {moons}"
         );
     }
+    assert!(
+        !html.contains("data-genesis-moons=\"2\""),
+        "2 moons must no longer be offered"
+    );
     let compass = compass(&html);
     assert!(
         compass.contains("class=\"genesis__dials genesis__compass\""),

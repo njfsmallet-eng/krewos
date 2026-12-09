@@ -11,9 +11,9 @@ use crate::meridian::{
     orbit_with_chosen_svg, seed_orbit_svg,
 };
 use crate::persona::{
-    AGENT_DESCRIPTION_MAX_CHARS, AGENT_TITLE_MAX_CHARS, Hue, Persona, PersonaTraits, PlanetBody,
-    TraitLevel, energy_descriptor, orbiter_morphology, rigor_descriptor, temperament_sentence,
-    warmth_descriptor,
+    AGENT_DESCRIPTION_MAX_CHARS, AGENT_TITLE_MAX_CHARS, Hue, MoonCount, Persona, PersonaTraits,
+    PlanetBody, TraitLevel, energy_descriptor, orbiter_morphology, rigor_descriptor,
+    temperament_sentence, warmth_descriptor,
 };
 use crate::sigil::{CrewRank, sigil_style_vars, sigil_svg};
 
@@ -170,8 +170,7 @@ fn morphology_controls(prefix: &str, rank: CrewRank, persona: &Persona) -> impl 
     })
     .collect_view();
 
-    let moon_choices = [0u8, 1, 2]
-        .into_iter()
+    let moon_choices = (0..=MoonCount::MAX)
         .map(|count| {
             let id = format!("{prefix}-moons-{count}");
             let label_for = id.clone();

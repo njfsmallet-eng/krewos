@@ -323,7 +323,7 @@ async fn genesis_title_and_description_reach_the_llm_identity_prompt() {
 
 #[tokio::test]
 async fn planetary_class_and_moons_craft_deterministic_persona_seed() {
-    let (app, _) = app("morphology");
+    let (app, path) = app("morphology");
     let (status, created) = send(
         &app,
         "POST",
@@ -338,7 +338,7 @@ async fn planetary_class_and_moons_craft_deterministic_persona_seed() {
                 "warmth": 45,
                 "rigor": 75,
                 "body": "ringed",
-                "moons": 2,
+                "moons": 1,
                 "variant": 1
             }
         })),
@@ -349,7 +349,62 @@ async fn planetary_class_and_moons_craft_deterministic_persona_seed() {
     let rigor = krewos_domain::persona::TraitLevel::try_from(75).expect("rigor");
     let (body, moons) = krewos_domain::persona::orbiter_morphology(seed, rigor);
     assert_eq!(body, krewos_domain::persona::PlanetBody::Ringed);
-    assert_eq!(moons.get(), 2);
+    assert_eq!(moons.get(), 1);
+
+    let (bad_post_status, _) = send(
+        &app,
+        "POST",
+        "/api/agents",
+        Some(json!({
+            "name": "Echo",
+            "title": "Observer",
+            "description": "Watches orbits.",
+            "persona": {
+                "hue": 120,
+                "energy": 50,
+                "warmth": 50,
+                "rigor": 50,
+                "moons": 2
+            }
+        })),
+    )
+    .await;
+    assert_eq!(bad_post_status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let (bad_patch_status, _) = send(
+        &app,
+        "PATCH",
+        "/api/agents/atlas",
+        Some(json!({
+            "persona": {
+                "hue": 180,
+                "energy": 65,
+                "warmth": 45,
+                "rigor": 75,
+                "moons": 2
+            }
+        })),
+    )
+    .await;
+    assert_eq!(bad_patch_status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    rusqlite::Connection::open(&path)
+        .expect("open")
+        .execute(
+            "UPDATE agents SET persona = ?1 WHERE id = 'atlas'",
+            [r#"{"hue":180,"energy":65,"warmth":45,"rigor":75,"body":"ringed","moons":2,"variant":1}"#],
+        )
+        .expect("legacy update");
+    let store = SqliteStore::open(&path).expect("reopen");
+    let loaded = store.get_agent("atlas").expect("get legacy agent");
+    assert_eq!(loaded.persona.hue().get(), 180);
+    assert_eq!(loaded.persona.energy().get(), 65);
+    assert_eq!(loaded.persona.warmth().get(), 45);
+    assert_eq!(loaded.persona.rigor().get(), 75);
+    let (legacy_body, legacy_moons) =
+        krewos_domain::persona::orbiter_morphology(loaded.persona.seed(), loaded.persona.rigor());
+    assert_eq!(legacy_body, krewos_domain::persona::PlanetBody::Ringed);
+    assert_eq!(legacy_moons.get(), 1);
 }
 
 #[tokio::test]

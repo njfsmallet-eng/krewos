@@ -29,7 +29,7 @@ pub enum PersonaError {
     HueOutOfRange(u16),
     #[error("trait {0} is outside 0..=100")]
     TraitOutOfRange(u8),
-    #[error("moons {0} is outside 0..=2")]
+    #[error("moons {0} is outside 0..=1")]
     MoonsOutOfRange(u8),
     #[error("variant {0} is outside 0..=999")]
     VariantOutOfRange(u16),
@@ -88,14 +88,14 @@ impl PlanetBody {
     }
 }
 
-/// Number of natural satellites orbiting a planetary agent (`0..=2`).
+/// Number of natural satellites orbiting a planetary agent (`0..=1`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "u8", into = "u8")]
 pub struct MoonCount(u8);
 
 impl MoonCount {
     pub const ZERO: Self = Self(0);
-    pub const MAX: u8 = 2;
+    pub const MAX: u8 = 1;
 
     #[must_use]
     pub fn get(self) -> u8 {
@@ -270,8 +270,8 @@ impl PersonaTraits {
 
 /// Upper bound on candidate seeds (`base#k`) inspected by [`craft_persona_seed`].
 ///
-/// With 3 planet bodies and 3 moon counts (`1/9` joint probability), reaching
-/// [`MorphVariant::MAX`] (`999`) requires ~9,000 candidates on average; `32,768` gives >15σ headroom.
+/// With 3 planet bodies and 2 moon counts (`1/6` joint probability), reaching
+/// [`MorphVariant::MAX`] (`999`) requires ~6,000 candidates on average; `32,768` gives >15σ headroom.
 pub const MAX_SEED_SEARCH_CANDIDATES: u32 = 32_768;
 
 /// Planetary archetype and moon count drawn by `seed` at `rigor` when ranked as an orbiter.
@@ -572,6 +572,13 @@ mod tests {
         let traits: PersonaTraits = serde_json::from_value(wire.clone()).expect("valid traits");
         assert_eq!(serde_json::to_value(traits).expect("serialize"), wire);
 
+        for moons_raw in [0u8, 1] {
+            let valid =
+                json!({ "hue": 359, "energy": 0, "warmth": 100, "rigor": 42, "moons": moons_raw });
+            let parsed: PersonaTraits = serde_json::from_value(valid.clone()).expect("valid moons");
+            assert_eq!(serde_json::to_value(parsed).expect("serialize"), valid);
+        }
+
         for bad in [
             json!({ "hue": 360, "energy": 0, "warmth": 0, "rigor": 0 }),
             json!({ "hue": 0, "energy": 101, "warmth": 0, "rigor": 0 }),
@@ -579,6 +586,7 @@ mod tests {
             json!({ "hue": 0, "energy": 0, "warmth": 0 }),
             json!({ "hue": 0, "energy": 0, "warmth": 0, "rigor": 0, "seed": "x" }),
             json!({ "hue": 0, "energy": 0, "warmth": 0, "rigor": 0, "body": "star" }),
+            json!({ "hue": 0, "energy": 0, "warmth": 0, "rigor": 0, "moons": 2 }),
             json!({ "hue": 0, "energy": 0, "warmth": 0, "rigor": 0, "moons": 3 }),
             json!({ "hue": 0, "energy": 0, "warmth": 0, "rigor": 0, "variant": 1000 }),
         ] {
@@ -754,7 +762,7 @@ mod tests {
         let huge = format!("é\0\u{202E}{}", "é".repeat(400));
         let mut traits = PersonaTraits::BALANCED;
         traits.body = Some(PlanetBody::Ringed);
-        traits.moons = Some(MoonCount::try_from(2).expect("moons"));
+        traits.moons = Some(MoonCount::try_from(1).expect("moons"));
         traits.variant = Some(MorphVariant::try_from(12).expect("variant"));
 
         let persona = Persona::new(huge, traits);
@@ -763,7 +771,7 @@ mod tests {
         assert!(!persona.seed().contains('\u{202E}'));
         assert_eq!(
             orbiter_morphology(persona.seed(), persona.rigor()),
-            (PlanetBody::Ringed, MoonCount::try_from(2).expect("moons"))
+            (PlanetBody::Ringed, MoonCount::try_from(1).expect("moons"))
         );
         let wire = serde_json::to_value(&persona).expect("serialize");
         let reparsed: Persona = serde_json::from_value(wire).expect("round-trip deserialize");

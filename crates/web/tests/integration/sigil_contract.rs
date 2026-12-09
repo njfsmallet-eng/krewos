@@ -119,7 +119,7 @@ fn each_kind_draws_its_own_features() {
                 assert_eq!(count("sigil__shade"), 1, "{svg}");
             }
         }
-        assert!(count("sigil__moon") <= 2, "{svg}");
+        assert!(count("sigil__moon") <= 1, "{svg}");
     }
 }
 

@@ -394,7 +394,7 @@
     const orbitCount = 1 + rng.below(2);
     const orbits = [];
     for (let i = 0; i < orbitCount; i += 1) orbits.push(2 + rng.below(9));
-    const moonCount = rng.below(3);
+    const moonCount = rng.below(2);
     const moons = [];
     for (let i = 0; i < moonCount; i += 1) {
       const angle = rng.unit() * Math.PI * 2;
@@ -5453,13 +5453,11 @@
             : rSphere * (moonCount > 0 ? 1.24 : 1.16);
         const rHoriz = isSun
           ? rSphere * 1.56
-          : moonCount >= 2
-            ? rSphere * (hasRing ? 2.48 : 2.34)
-            : moonCount === 1
-              ? rSphere * (hasRing ? 2.04 : 1.9)
-              : hasRing
-                ? rSphere * 1.76
-                : rSphere * 1.2;
+          : moonCount > 0
+            ? rSphere * (hasRing ? 2.04 : 1.9)
+            : hasRing
+              ? rSphere * 1.76
+              : rSphere * 1.2;
         const vertFill = isSun ? 0.88 : 0.84;
         const vertDist = rVert / (vertFill * halfFovTan);
         const horizDist = rHoriz / (0.86 * halfFovTan * previewAspect);
