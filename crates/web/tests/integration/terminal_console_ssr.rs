@@ -3576,3 +3576,429 @@ emitWin("mouseup", { button: 0 });
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+#[test]
+fn terminal_keyboard_protocol_negotiation_and_modified_enter_sequences() {
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = r#"
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import vm from "node:vm";
+
+const termSrc = fs.readFileSync(path.join(process.cwd(), "src/js/96_terminal.js"), "utf8");
+
+class Element {
+  matches() { return false; }
+  closest() { return null; }
+}
+class HTMLTextAreaElement extends Element {}
+
+const sinkEl = new HTMLTextAreaElement();
+sinkEl.value = "";
+sinkEl.focus = () => { sandbox.document.activeElement = sinkEl; };
+sinkEl.matches = (sel) => sel === "[data-terminal-key-sink]";
+
+const dialogEl = new Element();
+dialogEl.open = true;
+dialogEl.close = () => { dialogEl.open = false; };
+dialogEl.removeAttribute = (k) => { if (k === "open") dialogEl.open = false; };
+
+const tabGroupAttrs = new Map([
+  ["data-terminal-tab-id", "main"],
+  ["data-terminal-tab-seq", "1"],
+  ["data-terminal-tab-buffer", Buffer.from("~ $ ", "utf8").toString("base64")],
+]);
+const tabGroupEl = {
+  getAttribute(k) { return tabGroupAttrs.get(k) || ""; },
+  setAttribute(k, v) { tabGroupAttrs.set(k, String(v)); },
+};
+
+const consoleEl = {
+  attrs: new Map([
+    ["data-terminal-agent", "helios"],
+    ["data-terminal-active-tab", "main"],
+    ["data-terminal-active-input-path", "/api/agents/helios/terminal/tabs/main/input"],
+  ]),
+  getAttribute(k) { return this.attrs.get(k) || ""; },
+  hasAttribute(k) { return this.attrs.has(k); },
+  setAttribute(k, v) { this.attrs.set(k, String(v)); },
+  removeAttribute(k) { this.attrs.delete(k); },
+};
+
+const docListeners = new Map();
+let sseHandler = null;
+const posted = [];
+
+const sandbox = {
+  Map,
+  Set,
+  WeakSet,
+  Array,
+  Object,
+  Math,
+  Number,
+  String,
+  Boolean,
+  Date,
+  URLSearchParams,
+  Buffer,
+  Uint8Array,
+  TextDecoder,
+  TextEncoder,
+  Element,
+  HTMLTextAreaElement,
+  console,
+  atob: (b64) => Buffer.from(b64, "base64").toString("binary"),
+  btoa: (bin) => Buffer.from(bin, "binary").toString("base64"),
+  setTimeout,
+  clearTimeout,
+  requestAnimationFrame: () => 1,
+  cssEscape: (v) => String(v),
+  window: {
+    addEventListener() {},
+    devicePixelRatio: 1,
+    getSelection() {
+      return { isCollapsed: true, toString: () => "" };
+    },
+  },
+  document: {
+    activeElement: sinkEl,
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, []);
+      docListeners.get(type).push(fn);
+    },
+    fonts: null,
+  },
+  $: (sel) => {
+    if (sel === "[data-terminal-dialog]") return dialogEl;
+    if (sel === "[data-terminal-console]") return consoleEl;
+    if (sel === "[data-terminal-key-sink]") return sinkEl;
+    if (sel.includes("[data-terminal-tab-group]")) return tabGroupEl;
+    return null;
+  },
+  $$: () => [],
+  onEvent(name, fn) {
+    if (name === "terminal.updated") sseHandler = fn;
+  },
+  postJson: async (apiPath, body) => {
+    const decoded = Buffer.from(body.data_b64, "base64").toString("utf8");
+    posted.push({ apiPath, decoded });
+    return { ok: true, json: {} };
+  },
+};
+
+vm.createContext(sandbox);
+vm.runInContext(
+  `(() => {\n${termSrc}\nwireTerminal();\nglobalThis.__test = { VtScreen, translateKeyEventToAnsi, seedScreenFromBuffer, sendPtyInput, getOrSeedScreen, terminalScreens };\n})();`,
+  sandbox,
+);
+
+const {
+  VtScreen,
+  translateKeyEventToAnsi,
+  seedScreenFromBuffer,
+  sendPtyInput,
+  getOrSeedScreen,
+  terminalScreens,
+} = sandbox.__test;
+
+function makeKeyEvent(props) {
+  let defaultPrevented = false;
+  return {
+    key: "",
+    code: "",
+    ctrlKey: false,
+    altKey: false,
+    shiftKey: false,
+    metaKey: false,
+    isComposing: false,
+    keyCode: 0,
+    get defaultPrevented() { return defaultPrevented; },
+    preventDefault() { defaultPrevented = true; },
+    getModifierState(mod) {
+      if (mod === "AltGraph") return Boolean(this.ctrlKey && this.altKey);
+      return false;
+    },
+    ...props,
+  };
+}
+
+async function emitDoc(type, ev) {
+  for (const fn of docListeners.get(type) || []) {
+    await fn(ev);
+  }
+}
+
+async function emitKeydown(ev) {
+  await emitDoc("keydown", ev);
+}
+
+function liveChunk(seq, text, agentId = "helios", tabId = "main") {
+  assert.equal(typeof sseHandler, "function");
+  sseHandler({
+    agent_id: agentId,
+    status: "pty_output",
+    tab_id: tabId,
+    seq,
+    chunk_b64: Buffer.from(text, "utf8").toString("base64"),
+  });
+}
+
+// 1. Legacy mode (default, no protocol negotiated):
+const legacy = new VtScreen(80, 24);
+assert.equal(legacy.kittyKeyFlags(), 0);
+assert.equal(legacy.modifyOtherKeys, 0);
+assert.equal(translateKeyEventToAnsi(makeKeyEvent({ key: "Enter" }), legacy), "\r");
+assert.equal(translateKeyEventToAnsi(makeKeyEvent({ key: "Enter", shiftKey: true }), legacy), "\n");
+assert.equal(translateKeyEventToAnsi(makeKeyEvent({ key: "Enter", ctrlKey: true }), legacy), "\n");
+assert.equal(translateKeyEventToAnsi(makeKeyEvent({ key: "Enter", altKey: true }), legacy), "\x1b\r");
+assert.equal(translateKeyEventToAnsi(makeKeyEvent({ key: "Enter", metaKey: true }), legacy), null);
+
+// Backwards compatibility with legacy boolean 2nd arg & non-Enter keys:
+assert.equal(translateKeyEventToAnsi(makeKeyEvent({ key: "ArrowUp" }), true), "\x1bOA");
+assert.equal(translateKeyEventToAnsi(makeKeyEvent({ key: "Enter", shiftKey: true }), true), "\n");
+assert.equal(translateKeyEventToAnsi(makeKeyEvent({ key: "c", ctrlKey: true }), legacy), "\x03");
+assert.equal(translateKeyEventToAnsi(makeKeyEvent({ key: "Tab" }), legacy), "\t");
+assert.equal(translateKeyEventToAnsi(makeKeyEvent({ key: "Tab", shiftKey: true }), legacy), "\x1b[Z");
+assert.equal(translateKeyEventToAnsi(makeKeyEvent({ key: "Backspace" }), legacy), "\x7f");
+assert.equal(translateKeyEventToAnsi(makeKeyEvent({ key: "Escape" }), legacy), "\x1b");
+
+// Keydown integration in legacy mode: Shift+Enter prevents default, clears sink, posts "\n"
+const liveScreen = getOrSeedScreen("helios", "main");
+liveScreen.seeded = true;
+liveScreen.seq = 1;
+posted.length = 0;
+sinkEl.value = "stale";
+const shiftEnterEv = makeKeyEvent({ key: "Enter", shiftKey: true });
+await emitKeydown(shiftEnterEv);
+assert.equal(shiftEnterEv.defaultPrevented, true);
+assert.equal(sinkEl.value, "");
+assert.deepEqual(posted, [
+  { apiPath: "/api/agents/helios/terminal/tabs/main/input", decoded: "\n" },
+]);
+
+// 2. Kitty Keyboard Protocol + DA1 barrier + silent replay:
+// Live SSE pty_output containing CSI ? u + CSI c batches a single reply WITHOUT resetting scrollOffset.
+liveScreen.feedText("L1\r\nL2\r\nL3\r\nL4\r\nL5");
+liveScreen.scrollback.push(...Array.from({ length: 10 }, () => liveScreen.grid[0]));
+liveScreen.scrollOffset = 4;
+posted.length = 0;
+liveChunk(2, "\x1b[?u\x1b[c");
+await new Promise((r) => setTimeout(r, 15));
+assert.deepEqual(posted, [
+  { apiPath: "/api/agents/helios/terminal/tabs/main/input", decoded: "\x1b[?0u\x1b[?62;22c" },
+]);
+assert.equal(liveScreen.scrollOffset, 4, "automatic query replies must preserve scrollOffset");
+
+// Live reply targets the event's own (agentId, tabId) even if another tab is active:
+posted.length = 0;
+const bgScreen = getOrSeedScreen("nyx", "tab-2");
+bgScreen.seeded = true;
+bgScreen.seq = 5;
+liveChunk(6, "\x1b[>1u\x1b[?u", "nyx", "tab-2");
+await new Promise((r) => setTimeout(r, 15));
+assert.deepEqual(posted, [
+  { apiPath: "/api/agents/nyx/terminal/tabs/tab-2/input", decoded: "\x1b[?1u" },
+]);
+
+// Replay via seedScreenFromBuffer MUST NOT emit any reply, yet MUST restore kittyKeyFlags() === 1:
+posted.length = 0;
+const replayed = seedScreenFromBuffer(
+  "helios",
+  "replay-tab",
+  10,
+  Buffer.from("\x1b[?u\x1b[c\x1b[?4m\x1b[>1u", "utf8").toString("base64"),
+);
+await new Promise((r) => setTimeout(r, 15));
+assert.deepEqual(posted, [], "seedScreenFromBuffer replay must never emit PTY query replies");
+assert.equal(replayed.kittyKeyFlags(), 1);
+
+// Kitty flags = 1 encoding:
+const kitty = new VtScreen(80, 24);
+kitty.feedText("\x1b[>1u");
+assert.equal(kitty.kittyKeyFlags(), 1);
+assert.equal(translateKeyEventToAnsi(makeKeyEvent({ key: "Enter" }), kitty), "\r");
+assert.equal(translateKeyEventToAnsi(makeKeyEvent({ key: "Enter", shiftKey: true }), kitty), "\x1b[13;2u");
+assert.equal(translateKeyEventToAnsi(makeKeyEvent({ key: "Enter", altKey: true }), kitty), "\x1b[13;3u");
+assert.equal(translateKeyEventToAnsi(makeKeyEvent({ key: "Enter", shiftKey: true, altKey: true }), kitty), "\x1b[13;4u");
+assert.equal(translateKeyEventToAnsi(makeKeyEvent({ key: "Enter", ctrlKey: true }), kitty), "\x1b[13;5u");
+assert.equal(translateKeyEventToAnsi(makeKeyEvent({ key: "Enter", ctrlKey: true, shiftKey: true }), kitty), "\x1b[13;6u");
+
+// Live CSI ? u while flag 1 is active replies "\x1b[?1u":
+posted.length = 0;
+liveChunk(3, "\x1b[>1u\x1b[?u");
+await new Promise((r) => setTimeout(r, 15));
+assert.deepEqual(posted, [
+  { apiPath: "/api/agents/helios/terminal/tabs/main/input", decoded: "\x1b[?1u" },
+]);
+
+// Unsupported bits are masked to KITTY_SUPPORTED_FLAGS = 1 | 8:
+kitty.feedText("\x1b[>3u");
+assert.equal(kitty.kittyKeyFlags(), 1);
+kitty.feedText("\x1b[>8u");
+assert.equal(kitty.kittyKeyFlags(), 8);
+assert.equal(translateKeyEventToAnsi(makeKeyEvent({ key: "Enter" }), kitty), "\x1b[13u");
+assert.equal(translateKeyEventToAnsi(makeKeyEvent({ key: "Enter", shiftKey: true }), kitty), "\x1b[13;2u");
+
+// Stack push/pop/set & bounded stack depth:
+const stackScreen = new VtScreen(80, 24);
+stackScreen.feedText("\x1b[>1u");
+assert.equal(stackScreen.kittyKeyFlags(), 1);
+stackScreen.feedText("\x1b[>9u");
+assert.equal(stackScreen.kittyKeyFlags(), 9);
+stackScreen.feedText("\x1b[<1u");
+assert.equal(stackScreen.kittyKeyFlags(), 1);
+stackScreen.feedText("\x1b[<1u");
+assert.equal(stackScreen.kittyKeyFlags(), 0);
+
+stackScreen.feedText("\x1b[=1;2u"); // OR on empty stack -> 1
+assert.equal(stackScreen.kittyKeyFlags(), 1);
+stackScreen.feedText("\x1b[=8;2u"); // OR 8 -> 9
+assert.equal(stackScreen.kittyKeyFlags(), 9);
+stackScreen.feedText("\x1b[=1;3u"); // clear bit 1 -> 8
+assert.equal(stackScreen.kittyKeyFlags(), 8);
+stackScreen.feedText("\x1b[=1;1u"); // replace -> 1
+assert.equal(stackScreen.kittyKeyFlags(), 1);
+
+for (let i = 0; i < 64; i += 1) {
+  stackScreen.feedText("\x1b[>1u");
+}
+assert.ok(stackScreen.kittyKeyStack.length <= 32, "kitty stack depth must be bounded");
+
+// Main vs alt screen separation:
+const altScreen = new VtScreen(80, 24);
+altScreen.feedText("\x1b[>1u");
+assert.equal(altScreen.kittyKeyFlags(), 1);
+altScreen.feedText("\x1b[?1049h");
+assert.equal(altScreen.useAlt, true);
+assert.equal(altScreen.kittyKeyFlags(), 0, "entering alt screen must start with fresh kitty stack");
+altScreen.feedText("\x1b[>8u");
+assert.equal(altScreen.kittyKeyFlags(), 8);
+altScreen.feedText("\x1b[?1049l");
+assert.equal(altScreen.useAlt, false);
+assert.equal(altScreen.kittyKeyFlags(), 1, "leaving alt screen must restore main screen kitty stack");
+assert.equal(altScreen.altKittyKeyStack.length, 0);
+
+// ESC c (RIS) resets both Kitty stacks and modifyOtherKeys:
+altScreen.feedText("\x1b[>4;2m\x1b[?1049h\x1b[>1u\x1bc");
+assert.equal(altScreen.kittyKeyFlags(), 0);
+assert.equal(altScreen.kittyKeyStack.length, 0);
+assert.equal(altScreen.altKittyKeyStack.length, 0);
+assert.equal(altScreen.modifyOtherKeys, 0);
+
+// Standard CSI u (SCORC) restores saved cursor without altering Kitty flags:
+const scorc = new VtScreen(80, 24);
+scorc.feedText("\x1b[>1u\x1b[5;10H\x1b[s\x1b[1;1H\x1b[u");
+assert.equal(scorc.cursorY, 4);
+assert.equal(scorc.cursorX, 9);
+assert.equal(scorc.kittyKeyFlags(), 1);
+
+// 3. xterm modifyOtherKeys:
+const mok = new VtScreen(80, 24);
+mok.feedText("\x1b[>4;2m");
+assert.equal(mok.modifyOtherKeys, 2);
+assert.equal(translateKeyEventToAnsi(makeKeyEvent({ key: "Enter" }), mok), "\r");
+assert.equal(translateKeyEventToAnsi(makeKeyEvent({ key: "Enter", shiftKey: true }), mok), "\x1b[27;2;13~");
+assert.equal(translateKeyEventToAnsi(makeKeyEvent({ key: "Enter", altKey: true }), mok), "\x1b[27;3;13~");
+assert.equal(translateKeyEventToAnsi(makeKeyEvent({ key: "Enter", ctrlKey: true }), mok), "\x1b[27;5;13~");
+
+// Live CSI ? 4 m replies "\x1b[>4;2m":
+posted.length = 0;
+liveChunk(4, "\x1b[>4;2m\x1b[?4m");
+await new Promise((r) => setTimeout(r, 15));
+assert.deepEqual(posted, [
+  { apiPath: "/api/agents/helios/terminal/tabs/main/input", decoded: "\x1b[>4;2m" },
+]);
+
+// Kitty takes precedence over modifyOtherKeys when both are enabled:
+mok.feedText("\x1b[>1u");
+assert.equal(translateKeyEventToAnsi(makeKeyEvent({ key: "Enter", shiftKey: true }), mok), "\x1b[13;2u");
+
+// Disable modifyOtherKeys via CSI > 4 ; 0 m and CSI > 4 m:
+mok.feedText("\x1b[>4;0m");
+assert.equal(mok.modifyOtherKeys, 0);
+mok.feedText("\x1b[>4;2m");
+assert.equal(mok.modifyOtherKeys, 2);
+mok.feedText("\x1b[>4m");
+assert.equal(mok.modifyOtherKeys, 0);
+
+// Standard SGR (CSI 31 m, CSI 0 m) continues to work unaffected:
+mok.feedText("\x1b[31mR\x1b[0m");
+assert.ok(mok.grid[0][0].fg !== null, "SGR 31 must set foreground color");
+assert.equal(mok.style.fg, null, "SGR 0 must reset foreground color");
+assert.equal(mok.modifyOtherKeys, 0);
+
+// 4. Trailing beforeinput/input (insertLineBreak) after Enter/Shift+Enter must NOT emit a duplicate "\n":
+liveScreen.feedText("\x1b[<1u"); // reset to legacy
+posted.length = 0;
+const enterKeyEv = makeKeyEvent({ key: "Enter" });
+await emitKeydown(enterKeyEv);
+assert.equal(enterKeyEv.defaultPrevented, true);
+let beforeInputPrevented = false;
+await emitDoc("beforeinput", {
+  target: sinkEl,
+  inputType: "insertLineBreak",
+  preventDefault() { beforeInputPrevented = true; },
+});
+assert.equal(beforeInputPrevented, true, "beforeinput insertLineBreak on key sink must be prevented");
+sinkEl.value = "\n";
+await emitDoc("input", { target: sinkEl, isComposing: false, inputType: "insertLineBreak" });
+assert.equal(sinkEl.value, "");
+assert.deepEqual(posted, [
+  { apiPath: "/api/agents/helios/terminal/tabs/main/input", decoded: "\r" },
+], "Enter must emit only '\\r', never a trailing '\\n' from textarea input");
+
+// Subsequent normal printable key + input event right after Enter still sends normally:
+posted.length = 0;
+await emitKeydown(makeKeyEvent({ key: "a", code: "KeyA" }));
+sinkEl.value = "a";
+await emitDoc("input", { target: sinkEl, isComposing: false, inputType: "insertText", data: "a" });
+assert.deepEqual(posted, [
+  { apiPath: "/api/agents/helios/terminal/tabs/main/input", decoded: "a" },
+]);
+
+// Shift+Enter in Kitty mode followed by spurious textarea input (even without inputType) sends only CSI 13;2u:
+liveScreen.feedText("\x1b[>1u");
+posted.length = 0;
+await emitKeydown(makeKeyEvent({ key: "Enter", shiftKey: true }));
+sinkEl.value = "\n";
+await emitDoc("input", { target: sinkEl, isComposing: false });
+assert.equal(sinkEl.value, "");
+assert.deepEqual(posted, [
+  { apiPath: "/api/agents/helios/terminal/tabs/main/input", decoded: "\x1b[13;2u" },
+], "Kitty Shift+Enter must emit only CSI 13;2u without trailing '\\n'");
+
+// Subsequent compositionend still sends normally:
+posted.length = 0;
+sinkEl.value = "é";
+await emitDoc("compositionend", { target: sinkEl });
+assert.deepEqual(posted, [
+  { apiPath: "/api/agents/helios/terminal/tabs/main/input", decoded: "é" },
+]);
+
+// Clean up any test state
+terminalScreens.clear();
+"#;
+
+    let output = match Command::new("node")
+        .arg("--input-type=module")
+        .arg("-e")
+        .arg(script)
+        .current_dir(&manifest)
+        .output()
+    {
+        Ok(out) => out,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+        Err(err) => panic!("failed to run node: {err}"),
+    };
+    assert!(
+        output.status.success(),
+        "terminal keyboard protocol negotiation harness failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

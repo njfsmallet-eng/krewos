@@ -24,6 +24,8 @@
   const ESC_CHAR = "\x1b";
   const CSI_INTRO = "\x1b\x5b";
   const OSC_INTRO = "\x1b\x5d";
+  const KITTY_SUPPORTED_FLAGS = 1 | 8;
+  const KITTY_KEY_STACK_MAX = 32;
 
   /* Quiet-dark KrewOS 16-color ANSI palette: neutral recessed black (#09090b),
    * muted chromatic accents matching the KrewOS obsidian UI, and WCAG AA (>= 4.5:1)
@@ -117,6 +119,10 @@
       this.cursorVisible = true;
       this.appCursorKeys = false;
       this.bracketedPaste = false;
+      this.kittyKeyStack = [];
+      this.altKittyKeyStack = [];
+      this.modifyOtherKeys = 0;
+      this._pendingReplies = null;
       this.style = {
         fg: null,
         bg: null,
@@ -138,6 +144,21 @@
 
     activeGrid() {
       return this.useAlt ? this.altGrid : this.grid;
+    }
+
+    activeKittyStack() {
+      return this.useAlt ? this.altKittyKeyStack : this.kittyKeyStack;
+    }
+
+    kittyKeyFlags() {
+      const stack = this.activeKittyStack();
+      return stack.length > 0 ? stack[stack.length - 1] : 0;
+    }
+
+    emitReply(seq) {
+      if (Array.isArray(this._pendingReplies) && seq) {
+        this._pendingReplies.push(seq);
+      }
     }
 
     resize(nextCols, nextRows) {
@@ -347,8 +368,12 @@
 
     handleCsi(seqStr, finalChar) {
       const MAX_CSI_PARAM = 65535;
-      const priv = seqStr.startsWith("?");
-      const body = priv ? seqStr.slice(1) : seqStr;
+      const prefix =
+        seqStr.length > 0 &&
+        (seqStr[0] === "?" || seqStr[0] === ">" || seqStr[0] === "<" || seqStr[0] === "=")
+          ? seqStr[0]
+          : "";
+      const body = prefix ? seqStr.slice(1) : seqStr;
       const params = body
         .split(";")
         .filter((s) => s.length > 0)
@@ -356,7 +381,15 @@
       const p0 = params[0] || 0;
       const p1 = params[1] || 0;
 
-      if (priv) {
+      if (prefix === "?") {
+        if (finalChar === "u" && body === "") {
+          this.emitReply(`${CSI_INTRO}?${this.kittyKeyFlags()}u`);
+          return;
+        }
+        if (finalChar === "m" && params.length === 1 && p0 === 4) {
+          this.emitReply(`${CSI_INTRO}>4;${this.modifyOtherKeys}m`);
+          return;
+        }
         const setMode = finalChar === "h";
         if (finalChar !== "h" && finalChar !== "l") return;
         for (const mode of params) {
@@ -371,6 +404,7 @@
               this.altSavedX = this.cursorX;
               this.altSavedY = this.cursorY;
               this.useAlt = true;
+              this.altKittyKeyStack = [];
               for (let r = 0; r < this.rows; r += 1) {
                 this.altGrid[r] = makeRow(this.cols);
               }
@@ -379,10 +413,62 @@
               this.scrollOffset = 0;
             } else if (!setMode && this.useAlt) {
               this.useAlt = false;
+              this.altKittyKeyStack = [];
               this.cursorX = Math.min(this.cols - 1, this.altSavedX);
               this.cursorY = Math.min(this.rows - 1, this.altSavedY);
               this.scrollOffset = Math.max(0, Math.min(this.maxScrollOffset(), this.scrollOffset));
             }
+          }
+        }
+        return;
+      }
+
+      if (prefix === ">") {
+        if (finalChar === "u") {
+          const stack = this.activeKittyStack();
+          if (stack.length >= KITTY_KEY_STACK_MAX) {
+            stack.shift();
+          }
+          stack.push((params.length ? p0 : 0) & KITTY_SUPPORTED_FLAGS);
+        } else if (finalChar === "m") {
+          if (params.length === 0) {
+            this.modifyOtherKeys = 0;
+          } else if (p0 === 4) {
+            this.modifyOtherKeys = Math.max(0, Math.min(2, params.length >= 2 ? p1 : 0));
+          }
+        }
+        return;
+      }
+
+      if (prefix === "<") {
+        if (finalChar === "u") {
+          const stack = this.activeKittyStack();
+          const count = Math.max(1, params.length ? p0 : 1);
+          for (let i = 0; i < count && stack.length > 0; i += 1) {
+            stack.pop();
+          }
+        }
+        return;
+      }
+
+      if (prefix === "=") {
+        if (finalChar === "u") {
+          const stack = this.activeKittyStack();
+          const flags = (params.length ? p0 : 0) & KITTY_SUPPORTED_FLAGS;
+          const mode = params.length >= 2 ? p1 : 1;
+          const cur = stack.length > 0 ? stack[stack.length - 1] : 0;
+          let next = cur;
+          if (mode === 1) {
+            next = flags;
+          } else if (mode === 2) {
+            next = cur | flags;
+          } else if (mode === 3) {
+            next = cur & ~flags;
+          }
+          if (stack.length > 0) {
+            stack[stack.length - 1] = next;
+          } else {
+            stack.push(next);
           }
         }
         return;
@@ -498,97 +584,120 @@
         case "m":
           this.applySgr(params);
           break;
+        case "c":
+          if (params.length === 0 || (params.length === 1 && p0 === 0)) {
+            this.emitReply(`${CSI_INTRO}?62;22c`);
+          }
+          break;
         default:
           break;
       }
     }
 
-    feedText(text) {
+    feedText(text, opts) {
       if (!text) return;
-      for (let i = 0; i < text.length; i += 1) {
-        const ch = text[i];
-        const code = ch.charCodeAt(0);
-        if (this.parseState === "ground") {
-          if (code === 0x1b) {
-            this.parseState = "esc";
-          } else if (code === 0x0d) {
-            this.cursorX = 0;
-          } else if (code === 0x0a || code === 0x0b || code === 0x0c) {
-            this.lineFeed();
-          } else if (code === 0x08) {
-            this.cursorX = Math.max(0, this.cursorX - 1);
-          } else if (code === 0x09) {
-            const nextTab = (Math.floor(this.cursorX / 8) + 1) * 8;
-            this.cursorX = Math.min(this.cols - 1, nextTab);
-          } else if (code >= 0x20) {
-            this.putChar(ch);
-          }
-        } else if (this.parseState === "esc") {
-          if (code === 0x5b) {
-            this.parseState = "csi";
-            this.csiBuf = "";
-          } else if (code === 0x5d) {
-            this.parseState = "osc";
-            this.oscBuf = "";
-          } else if (ch === "(" || ch === ")") {
-            this.parseState = "charset";
-          } else if (ch === "7") {
-            this.savedX = this.cursorX;
-            this.savedY = this.cursorY;
-            this.parseState = "ground";
-          } else if (ch === "8") {
-            this.cursorX = Math.min(this.cols - 1, this.savedX);
-            this.cursorY = Math.min(this.rows - 1, this.savedY);
-            this.parseState = "ground";
-          } else if (ch === "M") {
-            if (this.cursorY === this.scrollTop) {
-              this.scrollDownRegion(this.scrollTop, this.scrollBottom, 1);
-            } else if (this.cursorY > 0) {
-              this.cursorY -= 1;
+      const collectReplies = Boolean(opts && typeof opts.onReply === "function");
+      const prevReplies = this._pendingReplies;
+      const replies = collectReplies ? [] : null;
+      if (collectReplies) {
+        this._pendingReplies = replies;
+      }
+      try {
+        for (let i = 0; i < text.length; i += 1) {
+          const ch = text[i];
+          const code = ch.charCodeAt(0);
+          if (this.parseState === "ground") {
+            if (code === 0x1b) {
+              this.parseState = "esc";
+            } else if (code === 0x0d) {
+              this.cursorX = 0;
+            } else if (code === 0x0a || code === 0x0b || code === 0x0c) {
+              this.lineFeed();
+            } else if (code === 0x08) {
+              this.cursorX = Math.max(0, this.cursorX - 1);
+            } else if (code === 0x09) {
+              const nextTab = (Math.floor(this.cursorX / 8) + 1) * 8;
+              this.cursorX = Math.min(this.cols - 1, nextTab);
+            } else if (code >= 0x20) {
+              this.putChar(ch);
             }
+          } else if (this.parseState === "esc") {
+            if (code === 0x5b) {
+              this.parseState = "csi";
+              this.csiBuf = "";
+            } else if (code === 0x5d) {
+              this.parseState = "osc";
+              this.oscBuf = "";
+            } else if (ch === "(" || ch === ")") {
+              this.parseState = "charset";
+            } else if (ch === "7") {
+              this.savedX = this.cursorX;
+              this.savedY = this.cursorY;
+              this.parseState = "ground";
+            } else if (ch === "8") {
+              this.cursorX = Math.min(this.cols - 1, this.savedX);
+              this.cursorY = Math.min(this.rows - 1, this.savedY);
+              this.parseState = "ground";
+            } else if (ch === "M") {
+              if (this.cursorY === this.scrollTop) {
+                this.scrollDownRegion(this.scrollTop, this.scrollBottom, 1);
+              } else if (this.cursorY > 0) {
+                this.cursorY -= 1;
+              }
+              this.parseState = "ground";
+            } else if (ch === "D") {
+              this.lineFeed();
+              this.parseState = "ground";
+            } else if (ch === "E") {
+              this.cursorX = 0;
+              this.lineFeed();
+              this.parseState = "ground";
+            } else if (ch === "c") {
+              this.resetStyle();
+              this.eraseInDisplay(2);
+              this.cursorX = 0;
+              this.cursorY = 0;
+              this.kittyKeyStack = [];
+              this.altKittyKeyStack = [];
+              this.modifyOtherKeys = 0;
+              this.parseState = "ground";
+            } else {
+              this.parseState = "ground";
+            }
+          } else if (this.parseState === "charset") {
             this.parseState = "ground";
-          } else if (ch === "D") {
-            this.lineFeed();
-            this.parseState = "ground";
-          } else if (ch === "E") {
-            this.cursorX = 0;
-            this.lineFeed();
-            this.parseState = "ground";
-          } else if (ch === "c") {
-            this.resetStyle();
-            this.eraseInDisplay(2);
-            this.cursorX = 0;
-            this.cursorY = 0;
-            this.parseState = "ground";
-          } else {
+          } else if (this.parseState === "csi") {
+            if (code >= 0x40 && code <= 0x7e) {
+              this.handleCsi(this.csiBuf, ch);
+              this.parseState = "ground";
+            } else {
+              this.csiBuf += ch;
+              if (this.csiBuf.length > 64) this.parseState = "ground";
+            }
+          } else if (this.parseState === "osc") {
+            if (code === 0x07) {
+              this.parseState = "ground";
+            } else if (code === 0x1b) {
+              this.parseState = "osc_esc";
+            } else if (this.oscBuf.length < 256) {
+              this.oscBuf += ch;
+            }
+          } else if (this.parseState === "osc_esc") {
             this.parseState = "ground";
           }
-        } else if (this.parseState === "charset") {
-          this.parseState = "ground";
-        } else if (this.parseState === "csi") {
-          if (code >= 0x40 && code <= 0x7e) {
-            this.handleCsi(this.csiBuf, ch);
-            this.parseState = "ground";
-          } else {
-            this.csiBuf += ch;
-            if (this.csiBuf.length > 64) this.parseState = "ground";
+        }
+        this.scrollOffset = Math.max(0, Math.min(this.maxScrollOffset(), this.scrollOffset));
+      } finally {
+        if (collectReplies) {
+          this._pendingReplies = prevReplies;
+          if (replies.length > 0) {
+            opts.onReply(replies.join(""));
           }
-        } else if (this.parseState === "osc") {
-          if (code === 0x07) {
-            this.parseState = "ground";
-          } else if (code === 0x1b) {
-            this.parseState = "osc_esc";
-          } else if (this.oscBuf.length < 256) {
-            this.oscBuf += ch;
-          }
-        } else if (this.parseState === "osc_esc") {
-          this.parseState = "ground";
         }
       }
-      this.scrollOffset = Math.max(0, Math.min(this.maxScrollOffset(), this.scrollOffset));
     }
 
-    feedBase64(b64) {
+    feedBase64(b64, opts) {
       if (!b64 || typeof atob !== "function") return;
       try {
         const bin = atob(b64);
@@ -599,7 +708,7 @@
         const text = this.utf8Decoder
           ? this.utf8Decoder.decode(bytes, { stream: true })
           : bin;
-        this.feedText(text);
+        this.feedText(text, opts);
       } catch (_) {
         // Ignore malformed base64 chunk.
       }
@@ -1290,7 +1399,7 @@
           head.text = head.text.slice(endIdx);
         }
         const screen = getOrSeedScreen(head.agentId, head.tabId);
-        if (screen.scrollOffset !== 0) {
+        if (!head.preserveScroll && screen.scrollOffset !== 0) {
           screen.scrollOffset = 0;
           scheduleTerminalRender();
         }
@@ -1329,31 +1438,54 @@
     }
   }
 
-  async function sendPtyInput(rawText) {
-    if (!rawText) return;
+  async function enqueuePtyWrite(agentId, tabId, inputPath, rawText, preserveScroll) {
+    if (!agentId || !tabId || !inputPath || !rawText) return;
     const normalized = String(rawText).replace(/\r\n/g, "\n");
     if (!normalized) return;
+    const tail = ptyInputQueue[ptyInputQueue.length - 1];
+    if (
+      tail &&
+      tail.agentId === agentId &&
+      tail.tabId === tabId &&
+      tail.inputPath === inputPath
+    ) {
+      tail.text += normalized;
+      if (!preserveScroll) {
+        tail.preserveScroll = false;
+      }
+    } else {
+      ptyInputQueue.push({
+        agentId,
+        tabId,
+        inputPath,
+        text: normalized,
+        preserveScroll: Boolean(preserveScroll),
+      });
+    }
+    await flushPtyInputQueue();
+  }
+
+  async function sendPtyInput(rawText) {
+    if (!rawText) return;
     const target = currentTerminalTarget();
     if (!target) return;
     const inputPath = target.consoleEl.getAttribute("data-terminal-active-input-path") || "";
     if (!inputPath) return;
-    const tail = ptyInputQueue[ptyInputQueue.length - 1];
-    if (
-      tail &&
-      tail.agentId === target.agentId &&
-      tail.tabId === target.tabId &&
-      tail.inputPath === inputPath
-    ) {
-      tail.text += normalized;
-    } else {
-      ptyInputQueue.push({
-        agentId: target.agentId,
-        tabId: target.tabId,
-        inputPath,
-        text: normalized,
-      });
-    }
-    await flushPtyInputQueue();
+    await enqueuePtyWrite(target.agentId, target.tabId, inputPath, rawText, false);
+  }
+
+  async function sendPtyReply(agentId, tabId, rawText) {
+    if (!agentId || !tabId || !rawText) return;
+    const target = currentTerminalTarget();
+    const activeInputPath =
+      target &&
+      target.agentId === agentId &&
+      target.tabId === tabId &&
+      target.consoleEl.getAttribute("data-terminal-active-input-path");
+    const inputPath =
+      activeInputPath ||
+      `/api/agents/${encodeURIComponent(agentId)}/terminal/tabs/${encodeURIComponent(tabId)}/input`;
+    await enqueuePtyWrite(agentId, tabId, inputPath, rawText, true);
   }
 
   const terminalLiveBusyAgents = new Map();
@@ -1654,8 +1786,42 @@
     if (moveFocus) focusComposerMessage();
   }
 
-  function translateKeyEventToAnsi(event, appCursorKeys) {
+  function translateKeyEventToAnsi(event, screenOrAppCursorKeys) {
     if (event.metaKey) return null;
+    const isScreen = Boolean(screenOrAppCursorKeys && typeof screenOrAppCursorKeys === "object");
+    const appCursorKeys = isScreen
+      ? Boolean(screenOrAppCursorKeys.appCursorKeys)
+      : Boolean(screenOrAppCursorKeys);
+    const kittyFlags =
+      isScreen && typeof screenOrAppCursorKeys.kittyKeyFlags === "function"
+        ? screenOrAppCursorKeys.kittyKeyFlags()
+        : 0;
+    const modifyOtherKeys =
+      isScreen && typeof screenOrAppCursorKeys.modifyOtherKeys === "number"
+        ? screenOrAppCursorKeys.modifyOtherKeys
+        : 0;
+
+    if (event.key === "Enter") {
+      const modMask =
+        (event.shiftKey ? 1 : 0) | (event.altKey ? 2 : 0) | (event.ctrlKey ? 4 : 0);
+      if (modMask === 0) {
+        return (kittyFlags & 8) !== 0 ? `${CSI_INTRO}13u` : "\r";
+      }
+      if ((kittyFlags & 1) !== 0 || (kittyFlags & 8) !== 0) {
+        return `${CSI_INTRO}13;${1 + modMask}u`;
+      }
+      if (modifyOtherKeys >= 1) {
+        return `${CSI_INTRO}27;${1 + modMask};13~`;
+      }
+      if (event.altKey && !event.ctrlKey) {
+        return "\x1b\r";
+      }
+      if (event.shiftKey || event.ctrlKey) {
+        return "\n";
+      }
+      return "\r";
+    }
+
     if (event.ctrlKey && !event.altKey) {
       const key = event.key.toLowerCase();
       if (key === "c") return "\x03";
@@ -1964,6 +2130,28 @@
     ensureTerminalResizeObserver();
     syncTerminalExecOutputs();
 
+    let suppressNextSinkInput = false;
+    let suppressNextSinkInputTimer = 0;
+
+    function clearSinkInputSuppression() {
+      suppressNextSinkInput = false;
+      if (suppressNextSinkInputTimer && typeof clearTimeout === "function") {
+        clearTimeout(suppressNextSinkInputTimer);
+      }
+      suppressNextSinkInputTimer = 0;
+    }
+
+    function armSinkInputSuppression() {
+      clearSinkInputSuppression();
+      suppressNextSinkInput = true;
+      if (typeof setTimeout === "function") {
+        suppressNextSinkInputTimer = setTimeout(() => {
+          suppressNextSinkInput = false;
+          suppressNextSinkInputTimer = 0;
+        }, 0);
+      }
+    }
+
     document.addEventListener(
       "close",
       (event) => {
@@ -2061,19 +2249,23 @@
       }
 
       if ((event.ctrlKey || event.metaKey) && !isAltGr && event.key.toLowerCase() === "v") {
+        clearSinkInputSuppression();
         return;
       }
 
       const target = currentTerminalTarget();
       const screen = target ? getOrSeedScreen(target.agentId, target.tabId) : null;
-      const ansi = translateKeyEventToAnsi(event, Boolean(screen && screen.appCursorKeys));
+      const ansi = translateKeyEventToAnsi(event, screen);
       if (ansi !== null) {
         event.preventDefault();
+        armSinkInputSuppression();
         if (sink) sink.value = "";
         terminalSelection = null;
         await sendPtyInput(ansi);
         return;
       }
+
+      clearSinkInputSuppression();
 
       if (
         !sinkWasFocused &&
@@ -2091,6 +2283,7 @@
     });
 
     document.addEventListener("paste", async (event) => {
+      clearSinkInputSuppression();
       const dialog = terminalDialog();
       if (!dialog || !dialog.open) return;
       if (isAuxiliaryTerminalInput(document.activeElement)) return;
@@ -2233,6 +2426,18 @@
       }
     });
 
+    document.addEventListener("beforeinput", (event) => {
+      if (
+        event.target instanceof HTMLTextAreaElement &&
+        event.target.matches("[data-terminal-key-sink]") &&
+        (suppressNextSinkInput ||
+          event.inputType === "insertLineBreak" ||
+          event.inputType === "insertParagraph")
+      ) {
+        event.preventDefault();
+      }
+    });
+
     document.addEventListener("input", async (event) => {
       if (
         event.target instanceof HTMLTextAreaElement &&
@@ -2241,6 +2446,14 @@
         if (event.isComposing) return;
         const val = event.target.value;
         event.target.value = "";
+        if (
+          suppressNextSinkInput ||
+          event.inputType === "insertLineBreak" ||
+          event.inputType === "insertParagraph"
+        ) {
+          clearSinkInputSuppression();
+          return;
+        }
         if (val) {
           terminalSelection = null;
           await sendPtyInput(val);
@@ -2422,7 +2635,11 @@
         if (typeof event.seq === "number" && event.seq <= screen.seq) {
           return;
         }
-        screen.feedBase64(event.chunk_b64);
+        screen.feedBase64(event.chunk_b64, {
+          onReply: (reply) => {
+            void sendPtyReply(event.agent_id, event.tab_id, reply);
+          },
+        });
         if (typeof event.seq === "number") {
           screen.seq = event.seq;
           if (!screen.seeded) {
