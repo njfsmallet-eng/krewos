@@ -2,7 +2,7 @@
 //!
 //! KrewOS strictly requires WebGL2 (no 2D fallback): `<noscript>` reveals an explicit WebGL2 &
 //! JavaScript requirement notice inside the veil when scripts are disabled, and the shell script
-//! loads Three.js on demand (`import()`) to pre-compile all 9 procedural GLSL shaders
+//! loads Three.js on demand (`import()`) to pre-compile all 13 procedural GLSL shaders
 //! asynchronously before revealing the live 3D sky.
 
 use leptos::prelude::*;

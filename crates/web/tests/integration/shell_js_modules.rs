@@ -61,7 +61,16 @@ fn served_bundle_obfuscates_glsl_shaders_and_uniforms() {
         "SKY_VERTEX",
         "SKY_FRAGMENT",
         "BODY_VERTEX",
-        "BODY_FRAGMENT",
+        "BODY_STAR_FRAGMENT",
+        "BODY_RINGED_FRAGMENT",
+        "BODY_GAS_FRAGMENT",
+        "BODY_ROCKY_FRAGMENT",
+        "BODY_MOON_FRAGMENT",
+        "GLSL_BODY_UNIFORMS",
+        "GLSL_BODY_CORE_EXT",
+        "GLSL_BODY_VORONOI",
+        "GLSL_BODY_RIDGED_FAST",
+        "GLSL_BODY_PLANET_COMMON",
         "ASTEROID_VERTEX",
         "ASTEROID_FRAGMENT",
         "PETROVA_VERTEX",
@@ -98,6 +107,7 @@ fn served_bundle_obfuscates_glsl_shaders_and_uniforms() {
     assert!(
         SHELL_PROGRESSIVE_JS.contains("const _S0=\"")
             && SHELL_PROGRESSIVE_JS.contains("const _S17=\"")
+            && SHELL_PROGRESSIVE_JS.contains("const _S21=\"")
             && SHELL_PROGRESSIVE_JS.contains("_u0")
             && SHELL_PROGRESSIVE_JS.contains("_v0"),
         "served SHELL_PROGRESSIVE_JS must contain obfuscated shader constants and uniform/varying identifiers"
@@ -616,7 +626,7 @@ fn the_sky_is_loaded_by_one_module_from_the_path_the_server_names() {
     let orrery = module("62_orrery");
     assert!(orrery.contains("getAttribute(\"data-three-module\")"));
     assert!(
-        orrery.contains("getContext(\"webgl2\")"),
+        orrery.contains("getContext(\"webgl2\""),
         "WebGL2 is strictly required before loading Three.js"
     );
     assert!(
@@ -677,16 +687,23 @@ fn the_sky_draws_in_the_theme_ink_and_never_adds_light() {
 #[test]
 fn ringed_celestial_bodies_preserve_ansae_and_front_ring_contrast_in_conversation_views() {
     let orrery = module("62_orrery");
+    let ringed_start = orrery
+        .find("const BODY_RINGED_FRAGMENT")
+        .expect("BODY_RINGED_FRAGMENT in 62_orrery.js");
+    let ringed_end = orrery[ringed_start..]
+        .find("const BODY_GAS_FRAGMENT")
+        .expect("BODY_GAS_FRAGMENT after BODY_RINGED_FRAGMENT");
+    let ringed = &orrery[ringed_start..ringed_start + ringed_end];
     assert!(
-        orrery.contains("float maxPlanetR = hasRing ? 1.68")
-            && orrery.contains("float ringEdgeMask = 1.0 - smoothstep(1.62, 1.68, r2d);")
+        ringed.contains("if (r2d > 1.68) discard;")
+            && ringed.contains("float ringEdgeMask = 1.0 - smoothstep(1.62, 1.68, r2d);")
             && orrery.contains("float atmoEdgeMask = 1.0 - smoothstep(1.38, 1.54, r2d);"),
         "ringed planets must use a 1.68 billboard bound and separate atmospheric edge masking so outer ring ansae are never clipped"
     );
     assert!(
-        orrery.contains("pow(max(-cosScatter, 0.0), 1.4)")
-            && orrery.contains("vec3 frontRingHdr = mix(ringCol * 0.38, ringCol, ringPattern);")
-            && orrery.contains("diskCol = mix(diskCol, frontRingHdr, ringOcc * sphereAlpha);"),
+        ringed.contains("pow(max(-cosScatter, 0.0), 1.4)")
+            && ringed.contains("vec3 frontRingHdr = mix(ringCol * 0.38, ringCol, ringPattern);")
+            && ringed.contains("diskCol = mix(diskCol, frontRingHdr, ringOcc * sphereAlpha);"),
         "front rings in studio-lit conversation views must include opposition backscatter and ringlet contrast over the planet disc"
     );
 }

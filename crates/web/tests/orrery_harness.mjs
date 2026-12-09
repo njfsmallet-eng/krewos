@@ -17,7 +17,10 @@ let lastRenderWidth = 0;
 let lastRenderHeight = 0;
 let currentRenderTarget = null;
 let skyCacheRenders = 0;
-let warmTargetRenders = 0;
+let warmOffscreenTargetDraws = 0;
+let warmDefaultFramebufferDraws = 0;
+let warmCacheMisses = 0;
+let clearCalls = 0;
 let inFlightCompiles = 0;
 let maxConcurrentCompiles = 0;
 let lastClearColor = 0;
@@ -28,6 +31,7 @@ let activeScissorTest = false;
 let lastMainRenderState = null;
 let lastMainCameraDistance = null;
 const compiledPrograms = new Set();
+const compiledColorSpacePrograms = new Set();
 class KeepingRenderer {
   constructor(opts) {
     lastRendererOpts = opts || {};
@@ -39,7 +43,9 @@ class KeepingRenderer {
     lastClearColor = color;
     lastClearAlpha = alpha;
   }
-  clear() {}
+  clear() {
+    clearCalls += 1;
+  }
   setViewport(x, y, w, h) {
     activeViewport = { x, y, w, h };
   }
@@ -64,10 +70,12 @@ class KeepingRenderer {
   }
   compile(target) {
     if (!target || typeof target.traverse !== "function") return;
+    const cs = currentRenderTarget === null ? "srgb" : "srgb-linear";
     target.traverse((obj) => {
       const mat = obj.material;
       if (mat && mat.vertexShader && mat.fragmentShader) {
         compiledPrograms.add(`${mat.vertexShader}:::${mat.fragmentShader}`);
+        compiledColorSpacePrograms.add(`${mat.vertexShader}:::${mat.fragmentShader}:::${cs}`);
       }
     });
   }
@@ -82,7 +90,7 @@ class KeepingRenderer {
   render(scene, camera) {
     if (currentRenderTarget && currentRenderTarget.texture) {
       if (currentRenderTarget.width === 1 && currentRenderTarget.height === 1) {
-        warmTargetRenders += 1;
+        warmOffscreenTargetDraws += 1;
       } else {
         skyCacheRenders += 1;
       }
@@ -94,6 +102,24 @@ class KeepingRenderer {
             throw new Error(
               `WebGL feedback loop: uniform ${uName} is bound to active RenderTarget texture`,
             );
+          }
+        }
+      });
+    } else if (
+      activeScissorTest &&
+      activeScissor?.w === 1 &&
+      activeScissor?.h === 1 &&
+      activeViewport?.w === 1 &&
+      activeViewport?.h === 1
+    ) {
+      warmDefaultFramebufferDraws += 1;
+      scene.traverse((obj) => {
+        const mat = obj.material;
+        if (mat && mat.vertexShader && mat.fragmentShader) {
+          const key = `${mat.vertexShader}:::${mat.fragmentShader}:::srgb`;
+          if (!compiledColorSpacePrograms.has(key)) {
+            warmCacheMisses += 1;
+            compiledColorSpacePrograms.add(key);
           }
         }
       });
@@ -302,8 +328,8 @@ const clock60 = js60.slice(
   js60.indexOf("function fieldHeld()"),
 );
 const js62 = fs.readFileSync(path.join(root, "src/js/62_orrery.js"), "utf8");
-vm.runInContext(`${clock60}\n${js62}\nthis.exported = { buildOrrery, placeOrbits, starWorld, craftPersonaSeed, createOrreryLoaderController };`, scope);
-const { buildOrrery, placeOrbits, starWorld, craftPersonaSeed, createOrreryLoaderController } = scope.exported;
+vm.runInContext(`${clock60}\n${js62}\nthis.exported = { buildOrrery, placeOrbits, starWorld, craftPersonaSeed, createOrreryLoaderController, bodyFragmentForType, acquireWebGL2Context };`, scope);
+const { buildOrrery, placeOrbits, starWorld, craftPersonaSeed, createOrreryLoaderController, bodyFragmentForType, acquireWebGL2Context } = scope.exported;
 
 const sky = buildOrrery(THREE, field);
 let frameTime = 16;
@@ -795,7 +821,8 @@ if (sunGroup.visible) {
   fail("circle: non-member planet must be hidden in circle view instead of shown faded in the background");
 }
 let filamentFound = false;
-let raymarchedShaderFound = false;
+let starRaymarchedFound = false;
+let planetRaymarchedFound = false;
 let animatedShaderTime = false;
 let dynamicSunDirFound = false;
 drawn.traverse((object) => {
@@ -803,22 +830,22 @@ drawn.traverse((object) => {
     filamentFound = true;
   }
   if (object.material && typeof object.material.fragmentShader === "string") {
-    if (
-      object.material.fragmentShader.includes("voronoi3D") &&
-      object.material.fragmentShader.includes("blackbody") &&
-      object.material.fragmentShader.includes("computeAtmosphere") &&
-      object.material.fragmentShader.includes("orenNayar") &&
-      object.material.fragmentShader.includes("phaseMie")
-    ) {
-      raymarchedShaderFound = true;
+    const frag = object.material.fragmentShader;
+    if (frag.includes("voronoi3D") && frag.includes("evalBlackbody")) {
+      starRaymarchedFound = true;
+    }
+    if (frag.includes("computeAtmosphere") && frag.includes("orenNayar") && frag.includes("phaseMie")) {
+      planetRaymarchedFound = true;
+    }
+    if (object.material.uniforms?.uBodyType !== undefined) {
       if (object.material.uniforms?.uTime?.value > 0) animatedShaderTime = true;
       if (object.material.uniforms?.uSunDir?.value) dynamicSunDirFound = true;
     }
   }
 });
 if (filamentFound) fail("scene: 3D filaments/conduits between agents must not be rendered");
-if (!raymarchedShaderFound) {
-  fail("scene: raymarched fragment shader (voronoi3D + computeAtmosphere + orenNayar + phaseMie) not found");
+if (!starRaymarchedFound || !planetRaymarchedFound) {
+  fail("scene: specialized raymarched fragment shaders (star voronoi3D+evalBlackbody & planet computeAtmosphere+orenNayar+phaseMie) not found");
 }
 if (!animatedShaderTime) fail("scene: uTime uniform did not advance at rest");
 if (!dynamicSunDirFound) fail("scene: dynamic uSunDir uniform not wired on celestial bodies");
@@ -859,35 +886,62 @@ if (!(planet1EffectiveOmega >= 0.043 && planet1EffectiveOmega <= 0.079)) {
   );
 }
 const sunFrag = sunImpostor.material.fragmentShader;
+const ringedFrag = bodyFragmentForType(1);
+const gasFrag = bodyFragmentForType(2);
+const rockyFrag = bodyFragmentForType(3);
+const moonFrag = bodyFragmentForType(4);
 if (
-  !sunFrag.includes("spinPhase * (0.044 + uEnergy * 0.034)") ||
+  !ringedFrag.includes("spinPhase * (0.044 + uEnergy * 0.034)") ||
+  !gasFrag.includes("spinPhase * (0.044 + uEnergy * 0.034)") ||
+  !rockyFrag.includes("spinPhase * (0.044 + uEnergy * 0.034)") ||
   !sunFrag.includes("spinPhase * (0.046 + uEnergy * 0.028)") ||
   !sunFrag.includes("spinPhase * 0.044") ||
   !sunFrag.includes("uTime * 0.52") ||
-  !sunFrag.includes("sin(q.y * bandFreq * 3.14159265) * 0.032") ||
-  !sunFrag.includes("uTime * (0.0085 + 0.0055 * uEnergy)") ||
-  !sunFrag.includes("uTime * 0.19 / pow(max(rr, 1.0), 1.5)") ||
+  !gasFrag.includes("sin(q.y * bandFreq * 3.14159265) * 0.032") ||
+  !rockyFrag.includes("uTime * (0.0085 + 0.0055 * uEnergy)") ||
+  !ringedFrag.includes("uTime * 0.19 / pow(max(rr, 1.0), 1.5)") ||
   !js62.includes("0.088 + (energy ?? 0.5) * 0.032")
 ) {
   fail(
-    "rotation: BODY_FRAGMENT and populateMoons must use the slowed majestic axial, solar, cloud, ring, and lunar angular velocities",
+    "rotation: specialized body shaders and populateMoons must use the slowed majestic axial, solar, cloud, ring, and lunar angular velocities",
   );
 }
 if (
   !sunFrag.includes("promArch") ||
-  !sunFrag.includes("daySide") ||
-  !sunFrag.includes("atmosphereColor") ||
-  !sunFrag.includes("continentBase") ||
-  !sunFrag.includes("craterRim") ||
-  !sunFrag.includes("polarIce") ||
-  !sunFrag.includes("cloudShadow") ||
-  !sunFrag.includes("lavaGlow") ||
-  !sunFrag.includes("greatSpot") ||
-  !sunFrag.includes("polarVortex") ||
-  !sunFrag.includes("nPertGas") ||
-  !sunFrag.includes("troposphericGlow")
+  !ringedFrag.includes("daySide") ||
+  !ringedFrag.includes("atmosphereColor") ||
+  !rockyFrag.includes("continentBase") ||
+  !rockyFrag.includes("craterRim") ||
+  !rockyFrag.includes("polarIce") ||
+  !rockyFrag.includes("cloudShadow") ||
+  !rockyFrag.includes("lavaGlow") ||
+  !gasFrag.includes("greatSpot") ||
+  !gasFrag.includes("polarVortex") ||
+  !gasFrag.includes("nPertGas") ||
+  !gasFrag.includes("troposphericGlow")
 ) {
-  fail("shader: BODY_FRAGMENT must include solar prominence arches (promArch), atmospheric Fresnel rim light, multi-biome telluric terrain, and multi-regime gas giant atmosphere (greatSpot, polarVortex, nPertGas, troposphericGlow)");
+  fail("shader: specialized body shaders missing required astrophysical surface/atmosphere tokens");
+}
+if (
+  sunFrag.includes("greatSpot") ||
+  sunFrag.includes("continentBase") ||
+  sunFrag.includes("rgssOffset") ||
+  gasFrag.includes("promArch") ||
+  gasFrag.includes("continentBase") ||
+  gasFrag.includes("rgssOffset") ||
+  rockyFrag.includes("promArch") ||
+  rockyFrag.includes("greatSpot") ||
+  rockyFrag.includes("rgssOffset") ||
+  ringedFrag.includes("promArch") ||
+  ringedFrag.includes("greatSpot") ||
+  ringedFrag.includes("continentBase") ||
+  moonFrag.includes("computeAtmosphere") ||
+  moonFrag.includes("evalDiamondEclipse") ||
+  moonFrag.includes("greatSpot") ||
+  moonFrag.includes("continentBase") ||
+  moonFrag.includes("promArch")
+) {
+  fail("shader: specialized body shaders must not contain dead cross-archetype GLSL branches");
 }
 if (sunImpostor.material.uniforms.uWarmth === undefined) {
   fail("shader: celestial bodies must expose uWarmth uniform for real-time telluric climate modulation");
@@ -1444,10 +1498,12 @@ if (!gasGiantSeedFor3) fail("genesis edit: could not find Gas Giant morphSeed fo
 if (
   body3Impostor.material.uniforms.uBodyType.value !== 2 ||
   body3Impostor.material.uniforms.uHoop.value !== 0 ||
-  Math.abs(body3Impostor.material.uniforms.uMaxR.value - 1.16) > 1e-4
+  Math.abs(body3Impostor.material.uniforms.uMaxR.value - 1.16) > 1e-4 ||
+  !body3Impostor.material.fragmentShader.includes("greatSpot") ||
+  body3Impostor.material.fragmentShader.includes("rgssOffset")
 ) {
   fail(
-    `genesis edit: Gas Giant on agent-3 (roster_index 3) must not have rings (got uBodyType=${body3Impostor.material.uniforms.uBodyType.value}, uHoop=${body3Impostor.material.uniforms.uHoop.value}, uMaxR=${body3Impostor.material.uniforms.uMaxR.value})`,
+    `genesis edit: Gas Giant on agent-3 (roster_index 3) must swap to BODY_GAS_FRAGMENT without rings (got uBodyType=${body3Impostor.material.uniforms.uBodyType.value}, uHoop=${body3Impostor.material.uniforms.uHoop.value}, uMaxR=${body3Impostor.material.uniforms.uMaxR.value})`,
   );
 }
 sky.previewGenesis(null);
@@ -1904,17 +1960,19 @@ if (
   !sunFrag.includes("onDisk ? 2 : 5") ||
   !sunFrag.includes("evalBlackbody") ||
   !sunFrag.includes("fwidth(dPerp)") ||
-  !sunFrag.includes("planetHit.x > 0.0 ? 4 : 6") ||
-  !sunFrag.includes("planetHit.x > 0.0 ? 2 : 4")
+  !gasFrag.includes("planetHit.x > 0.0 ? 4 : 6") ||
+  !gasFrag.includes("planetHit.x > 0.0 ? 2 : 4") ||
+  !rockyFrag.includes("planetHit.x > 0.0 ? 4 : 6") ||
+  !ringedFrag.includes("planetHit.x > 0.0 ? 4 : 6")
 ) {
-  fail("gpu-opt: BODY_FRAGMENT must adapt solar corona steps (3/7 close-up, 2/5 distant LOD) and planetary atmosphere steps (4/6 close-up, 2/4 distant LOD) while keeping evalBlackbody and fwidth(dPerp)");
+  fail("gpu-opt: specialized shaders must adapt solar corona steps (3/7 close-up, 2/5 distant LOD) and planetary atmosphere steps (4/6 close-up, 2/4 distant LOD) while keeping evalBlackbody and fwidth(dPerp)");
 }
-const rgssLoopSlice = sunFrag.slice(
-  sunFrag.indexOf("for (int tap = 0; tap < 4; tap++)"),
-  sunFrag.indexOf("float bandEnvelope = envSum * 0.25;"),
+const rgssLoopSlice = ringedFrag.slice(
+  ringedFrag.indexOf("for (int tap = 0; tap < 4; tap++)"),
+  ringedFrag.indexOf("float bandEnvelope = envSum * 0.25;"),
 );
 if (!rgssLoopSlice || rgssLoopSlice.includes("fbm3_vol(")) {
-  fail("gpu-opt: BODY_FRAGMENT must hoist fbm3_vol out of the 4-tap RGSS ring loop");
+  fail("gpu-opt: BODY_RINGED_FRAGMENT must hoist fbm3_vol out of the 4-tap RGSS ring loop");
 }
 if (sunImpostor.material.uniforms.uUseSunCache !== undefined) {
   fail("gpu-opt: Helios must render directly at native resolution without low-res uUseSunCache throttling");
@@ -2665,22 +2723,42 @@ if (craftPersonaSeed("#123", "sun", 0.5, null, null, 0) !== "#123") {
 
 // 11. Async shader precompilation & Eclipse & Horizon loader lifecycle
 {
-  // 11a. Populated cosmos scene dispatches all 9 distinct GLSL shader programs in parallel (KHR_parallel_shader_compile)
-  //      and runs 1x1 PSO warmup draws without premature veil release.
+  // 11a. Populated cosmos scene dispatches all 13 distinct GLSL shader programs in parallel (KHR_parallel_shader_compile),
+  //      warms PSOs on the default "srgb" framebuffer in a 1x1 scissor/viewport with 0 cache misses,
+  //      and yields 0 requestAnimationFrame ticks when compileAsync is warm (< 12ms).
   compiledPrograms.clear();
-  warmTargetRenders = 0;
+  compiledColorSpacePrograms.clear();
+  warmOffscreenTargetDraws = 0;
+  warmDefaultFramebufferDraws = 0;
+  warmCacheMisses = 0;
+  clearCalls = 0;
   inFlightCompiles = 0;
   maxConcurrentCompiles = 0;
   const cosmosProgress = [];
-  await sky.warmShaders((pct, label) => cosmosProgress.push({ pct, label }));
-  if (compiledPrograms.size !== 9) {
-    fail(`warmShaders (cosmos): expected 9 distinct GLSL shader programs compiled, got ${compiledPrograms.size}`);
+  // Stub rAF so any nextOrreryFrame() inside warmShaders would hang and fail the test immediately.
+  scope.requestAnimationFrame = () => 1;
+  try {
+    await sky.warmShaders((pct, label) => cosmosProgress.push({ pct, label }));
+  } finally {
+    delete scope.requestAnimationFrame;
   }
-  if (maxConcurrentCompiles < 9) {
-    fail(`warmShaders (cosmos): expected all 9 shaders dispatched in parallel (maxConcurrentCompiles >= 9), got ${maxConcurrentCompiles}`);
+  if (compiledPrograms.size !== 13) {
+    fail(`warmShaders (cosmos): expected 13 distinct GLSL shader programs compiled, got ${compiledPrograms.size}`);
   }
-  if (warmTargetRenders < 9) {
-    fail(`warmShaders (cosmos): expected >= 9 offscreen 1x1 PSO warmup draws for ANGLE/D3D11, got ${warmTargetRenders}`);
+  if (compiledColorSpacePrograms.size !== 14) {
+    fail(`warmShaders (cosmos): expected 14 (shader, colorSpace) variants (13 srgb + 1 skyCache srgb-linear), got ${compiledColorSpacePrograms.size}`);
+  }
+  if (maxConcurrentCompiles < 13) {
+    fail(`warmShaders (cosmos): expected all 13 shaders dispatched in parallel (maxConcurrentCompiles >= 13), got ${maxConcurrentCompiles}`);
+  }
+  if (warmDefaultFramebufferDraws < 13 || warmOffscreenTargetDraws !== 0) {
+    fail(`warmShaders (cosmos): expected >= 13 default-framebuffer 1x1 PSO warmup draws and 0 offscreen WebGLRenderTarget draws, got default=${warmDefaultFramebufferDraws}, offscreen=${warmOffscreenTargetDraws}`);
+  }
+  if (warmCacheMisses !== 0) {
+    fail(`warmShaders (cosmos): warmDrawOne triggered ${warmCacheMisses} synchronous colorSpace cache-miss recompilations`);
+  }
+  if (activeScissorTest !== false || clearCalls < 1) {
+    fail(`warmShaders (cosmos): expected scissorTest=false and clear() after warmDraws, got scissorTest=${activeScissorTest}, clearCalls=${clearCalls}`);
   }
   if (cosmosProgress.length < 5) {
     fail(`warmShaders (cosmos): expected multi-stage progress reports, got ${cosmosProgress.length}`);
@@ -2695,6 +2773,28 @@ if (craftPersonaSeed("#123", "sun", 0.5, null, null, 0) !== "#123") {
   }
   if (cosmosProgress[cosmosProgress.length - 1].pct < 95) {
     fail(`warmShaders (cosmos): expected final shader warmup progress >= 95, got ${cosmosProgress[cosmosProgress.length - 1].pct}`);
+  }
+
+  // 11a1. Single-context WebGL2 acquisition without a throwaway probe context (never calls WEBGL_lose_context).
+  let probeCalls = 0;
+  let lastCtxAttrs = null;
+  let loseContextCalled = false;
+  const mockCanvas = {
+    getContext(kind, attrs) {
+      probeCalls += 1;
+      if (kind !== "webgl2") return null;
+      lastCtxAttrs = attrs;
+      return {
+        getExtension() {
+          loseContextCalled = true;
+          return { loseContext() { loseContextCalled = true; } };
+        },
+      };
+    },
+  };
+  const acquiredGl = acquireWebGL2Context(mockCanvas);
+  if (!acquiredGl || probeCalls !== 1 || loseContextCalled || lastCtxAttrs?.antialias !== false || lastCtxAttrs?.stencil !== false || lastCtxAttrs?.alpha !== true) {
+    fail(`acquireWebGL2Context bug: expected single webgl2 context without loseContext, got calls=${probeCalls} lose=${loseContextCalled} attrs=${JSON.stringify(lastCtxAttrs)}`);
   }
 
   // 11a2. Super-ultrawide 5120x1440 @ 1.5x DPR must cap WebGL render pixel budget (never 16.6 MP)
@@ -2729,8 +2829,13 @@ if (craftPersonaSeed("#123", "sun", 0.5, null, null, 0) !== "#123") {
   }
   scope.window.devicePixelRatio = prevDpr;
 
-  // 11b. Minimal /login scene (0 rings, 0 orbiters, 1 sun) STILL pre-compiles all 9 GLSL shader programs.
+  // 11b. Minimal /login scene (0 rings, 0 orbiters, 1 sun) STILL pre-compiles all 13 GLSL shader programs
+  //      with 0 offscreen warm draws and 0 cache misses.
   compiledPrograms.clear();
+  compiledColorSpacePrograms.clear();
+  warmOffscreenTargetDraws = 0;
+  warmDefaultFramebufferDraws = 0;
+  warmCacheMisses = 0;
   const loginField = element(
     {
       "data-three-module": "/vendor/three/three.module.js",
@@ -2767,11 +2872,14 @@ if (craftPersonaSeed("#123", "sun", 0.5, null, null, 0) !== "#123") {
   );
   const loginSky = buildOrrery(THREE, loginField);
   await loginSky.warmShaders(() => {});
-  if (compiledPrograms.size !== 9) {
-    fail(`warmShaders (/login minimal): expected all 9 GLSL shader programs precompiled, got ${compiledPrograms.size}`);
+  if (compiledPrograms.size !== 13) {
+    fail(`warmShaders (/login minimal): expected all 13 GLSL shader programs precompiled, got ${compiledPrograms.size}`);
+  }
+  if (warmOffscreenTargetDraws !== 0 || warmCacheMisses !== 0) {
+    fail(`warmShaders (/login minimal): expected 0 offscreen draws and 0 cache misses, got offscreen=${warmOffscreenTargetDraws}, misses=${warmCacheMisses}`);
   }
 
-  // 11c. Loader controller anti-flash warm-cache path (< 150ms) and cold-load lifecycle (>= 150ms).
+  // 11c. Loader controller anti-flash warm-cache path (< 280ms) and cold-load lifecycle (>= 280ms).
   let fakeNow = 0;
   let nextTimerId = 1;
   const pendingTimers = new Map();
@@ -2833,7 +2941,7 @@ if (craftPersonaSeed("#123", "sun", 0.5, null, null, 0) !== "#123") {
   );
   vm.runInContext(`${loaderSrc}\nthis.createOrreryLoaderController = createOrreryLoaderController;`, loaderScope);
 
-  // Warm-cache fast path: finish at t=60ms (< 150ms) -> fast-exit without revealing stage.
+  // Warm-cache fast path: finish at t=200ms (< 280ms) -> fast-exit without revealing stage.
   const warm = makeLoaderDom();
   warm.rootEl._children = {
     "[data-orrery-loader-bar]": warm.barEl,
@@ -2841,11 +2949,14 @@ if (craftPersonaSeed("#123", "sun", 0.5, null, null, 0) !== "#123") {
     "[data-orrery-loader-pct]": warm.pctEl,
   };
   const warmCtrl = loaderScope.createOrreryLoaderController(warm.rootEl, () => fakeNow);
-  advanceTimers(60);
+  advanceTimers(200);
   warmCtrl.update(90, "Tuning resonance arcs…");
+  if (warmCtrl.isStageVisible() !== false) {
+    fail("warm-cache loader bug: isStageVisible() must remain false inside 280ms grace window");
+  }
   warmCtrl.finish(false);
   if (warm.rootEl.getAttribute("data-stage") === "visible") {
-    fail("warm-cache loader bug: stage must not become visible when compile finishes in < 150ms");
+    fail("warm-cache loader bug: stage must not become visible when compile finishes in < 280ms");
   }
   if (warm.rootEl.getAttribute("data-state") !== "fast-exit") {
     fail(`warm-cache loader bug: expected data-state="fast-exit", got ${warm.rootEl.getAttribute("data-state")}`);
@@ -2855,7 +2966,7 @@ if (craftPersonaSeed("#123", "sun", 0.5, null, null, 0) !== "#123") {
     fail("warm-cache loader bug: loader DOM node must be removed after fast-exit dissolve");
   }
 
-  // Cold-load path: stage reveals at 150ms, progress updates monotonically, dwells >= 400ms, pulses complete, then exits.
+  // Cold-load path: stage reveals at 280ms, progress updates monotonically, dwells >= 400ms, pulses complete, then exits.
   fakeNow = 0;
   pendingTimers.clear();
   const cold = makeLoaderDom();
@@ -2865,9 +2976,9 @@ if (craftPersonaSeed("#123", "sun", 0.5, null, null, 0) !== "#123") {
     "[data-orrery-loader-pct]": cold.pctEl,
   };
   const coldCtrl = loaderScope.createOrreryLoaderController(cold.rootEl, () => fakeNow);
-  advanceTimers(160);
-  if (cold.rootEl.getAttribute("data-stage") !== "visible") {
-    fail("cold-load loader bug: expected data-stage=\"visible\" after 150ms grace window");
+  advanceTimers(290);
+  if (cold.rootEl.getAttribute("data-stage") !== "visible" || coldCtrl.isStageVisible() !== true) {
+    fail("cold-load loader bug: expected data-stage=\"visible\" after 280ms grace window");
   }
   coldCtrl.update(72, "Forging celestial bodies…");
   if (cold.barEl.getAttribute("aria-valuenow") !== "72" || cold.pctEl.textContent !== "72%") {
@@ -2876,7 +2987,7 @@ if (craftPersonaSeed("#123", "sun", 0.5, null, null, 0) !== "#123") {
   if (cold.labelEl.textContent !== "Forging celestial bodies…") {
     fail(`cold-load loader bug: expected stage label, got ${cold.labelEl.textContent}`);
   }
-  // Finish at t=260ms (only 110ms after reveal -> must dwell 290ms to meet 400ms minimum dwell).
+  // Finish at t=390ms (only 110ms after reveal -> must dwell 290ms to meet 400ms minimum dwell).
   advanceTimers(100);
   coldCtrl.finish(false);
   if (cold.rootEl.getAttribute("data-state") !== "veil") {

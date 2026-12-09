@@ -35,6 +35,14 @@ const JS_MODULE_NAMES: &[&str] = &[
     "99_boot.js",
 ];
 
+const GLSL_CHUNK_NAMES: &[&str] = &[
+    "GLSL_BODY_UNIFORMS",
+    "GLSL_BODY_CORE_EXT",
+    "GLSL_BODY_VORONOI",
+    "GLSL_BODY_RIDGED_FAST",
+    "GLSL_BODY_PLANET_COMMON",
+];
+
 const SHADER_CONST_NAMES: &[&str] = &[
     "SKY_VERTEX",
     "SKY_FRAGMENT",
@@ -53,7 +61,11 @@ const SHADER_CONST_NAMES: &[&str] = &[
     "PETROVA_VERTEX",
     "PETROVA_FRAGMENT",
     "BODY_VERTEX",
-    "BODY_FRAGMENT",
+    "BODY_STAR_FRAGMENT",
+    "BODY_RINGED_FRAGMENT",
+    "BODY_GAS_FRAGMENT",
+    "BODY_ROCKY_FRAGMENT",
+    "BODY_MOON_FRAGMENT",
 ];
 
 const GLSL_RESERVED: &[&str] = &[
@@ -426,28 +438,53 @@ fn minify_and_obfuscate_glsl(
     out
 }
 
+fn find_template_const<'a>(src: &'a str, const_name: &str) -> (usize, usize, &'a str) {
+    let needle = format!("const {const_name} = `");
+    let start_decl = src
+        .find(&needle)
+        .unwrap_or_else(|| panic!("missing shader constant {const_name} in 62_orrery.js"));
+    let body_start = start_decl + needle.len();
+    let body_end_rel = src[body_start..]
+        .find("`;")
+        .unwrap_or_else(|| panic!("unclosed shader template {const_name} in 62_orrery.js"));
+    let body_end = body_start + body_end_rel;
+    (start_decl, body_end + 2, &src[body_start..body_end])
+}
+
 fn obfuscate_orrery_module(src: &str) -> String {
     let reserved: BTreeSet<&'static str> = GLSL_RESERVED.iter().copied().collect();
 
-    // 1. Locate all 18 shader template literals and collect shared uniform/attribute/varying declarations.
-    let mut shader_spans: Vec<(usize, usize, String, String)> = Vec::new();
+    enum SpanAction {
+        Strip,
+        EmitObfuscated { const_name: String, glsl: String },
+    }
+
+    // 1. Locate shared GLSL chunk template literals so they can be expanded and stripped.
+    let mut spans: Vec<(usize, usize, SpanAction)> = Vec::new();
+    let mut chunks: BTreeMap<&'static str, String> = BTreeMap::new();
+    for chunk_name in GLSL_CHUNK_NAMES {
+        let (start, end, body) = find_template_const(src, chunk_name);
+        chunks.insert(*chunk_name, body.to_string());
+        spans.push((start, end, SpanAction::Strip));
+    }
+
+    // 2. Locate all 22 shader template literals, expand chunks, and collect uniform/attribute/varying decls.
     let mut uniforms = BTreeSet::new();
     let mut attributes = BTreeSet::new();
     let mut varyings = BTreeSet::new();
 
     for const_name in SHADER_CONST_NAMES {
-        let needle = format!("const {const_name} = `");
-        let start_decl = src
-            .find(&needle)
-            .unwrap_or_else(|| panic!("missing shader constant {const_name} in 62_orrery.js"));
-        let body_start = start_decl + needle.len();
-        let body_end_rel = src[body_start..]
-            .find("`;")
-            .unwrap_or_else(|| panic!("unclosed shader template {const_name} in 62_orrery.js"));
-        let body_end = body_start + body_end_rel;
-        let glsl_body = &src[body_start..body_end];
+        let (start, end, glsl_body) = find_template_const(src, const_name);
+        let mut expanded = glsl_body.to_string();
+        for (chunk_name, chunk_body) in &chunks {
+            expanded = expanded.replace(&format!("${{{chunk_name}}}"), chunk_body);
+        }
+        assert!(
+            !expanded.contains("${"),
+            "unexpanded template placeholder in shader {const_name}"
+        );
 
-        let tokens = tokenize_glsl(glsl_body);
+        let tokens = tokenize_glsl(&expanded);
         for window in tokens.windows(3) {
             if let [
                 GlslToken::Ident(qual),
@@ -473,15 +510,23 @@ fn obfuscate_orrery_module(src: &str) -> String {
             }
         }
 
-        shader_spans.push((
-            start_decl,
-            body_end + 2,
-            (*const_name).to_string(),
-            glsl_body.to_string(),
+        spans.push((
+            start,
+            end,
+            SpanAction::EmitObfuscated {
+                const_name: (*const_name).to_string(),
+                glsl: expanded,
+            },
         ));
     }
 
-    shader_spans.sort_by_key(|(start, _, _, _)| *start);
+    spans.sort_by_key(|(start, _, _)| *start);
+    for pair in spans.windows(2) {
+        assert!(
+            pair[0].1 <= pair[1].0,
+            "overlapping GLSL span in 62_orrery.js"
+        );
+    }
 
     let mut shared_renames: BTreeMap<String, String> = BTreeMap::new();
     for (idx, u) in uniforms.iter().enumerate() {
@@ -499,10 +544,10 @@ fn obfuscate_orrery_module(src: &str) -> String {
         shader_const_renames.insert((*name).to_string(), format!("_S{idx}"));
     }
 
-    // 2. Rebuild 62_orrery.js with minified/obfuscated GLSL templates and renamed JS uniform/attribute/shader refs.
+    // 3. Rebuild 62_orrery.js with minified/obfuscated GLSL templates and renamed JS uniform/attribute/shader refs.
     let mut rebuilt = String::with_capacity(src.len());
     let mut cursor = 0usize;
-    for (start, end, const_name, glsl_body) in &shader_spans {
+    for (start, end, action) in &spans {
         let js_chunk = &src[cursor..*start];
         rebuilt.push_str(&replace_js_shader_identifiers(
             js_chunk,
@@ -511,11 +556,16 @@ fn obfuscate_orrery_module(src: &str) -> String {
             &shared_renames,
             &shader_const_renames,
         ));
-        let obf_const = shader_const_renames
-            .get(const_name)
-            .expect("shader const rename");
-        let obf_glsl = minify_and_obfuscate_glsl(glsl_body, &shared_renames, &reserved);
-        rebuilt.push_str(&format!("const {obf_const}=\"{obf_glsl}\";"));
+        match action {
+            SpanAction::Strip => {}
+            SpanAction::EmitObfuscated { const_name, glsl } => {
+                let obf_const = shader_const_renames
+                    .get(const_name)
+                    .expect("shader const rename");
+                let obf_glsl = minify_and_obfuscate_glsl(glsl, &shared_renames, &reserved);
+                rebuilt.push_str(&format!("const {obf_const}=\"{obf_glsl}\";"));
+            }
+        }
         cursor = *end;
     }
     rebuilt.push_str(&replace_js_shader_identifiers(

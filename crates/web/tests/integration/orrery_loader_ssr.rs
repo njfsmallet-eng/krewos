@@ -131,11 +131,12 @@ fn orrery_js_owns_async_shader_precompiler_and_loader_lifecycle() {
     for needle in [
         "warmShaders",
         "compileAsync",
+        "acquireWebGL2Context",
         "data-orrery-loader",
         "data-orrery-loader-bar",
         "data-orrery-loader-label",
         "data-orrery-loader-pct",
-        "GRACE_MS = 150",
+        "GRACE_MS = 280",
         "MIN_VISIBLE_MS = 400",
         "COMPLETE_PULSE_MS = 140",
         "SAFETY_TIMEOUT_MS = 45000",
@@ -155,6 +156,10 @@ fn orrery_js_owns_async_shader_precompiler_and_loader_lifecycle() {
             "62_orrery.js missing shader preloader contract token: {needle}"
         );
     }
+    assert!(
+        !js.contains("webglAvailable"),
+        "62_orrery.js must reuse a single WebGL2 context via acquireWebGL2Context instead of a throwaway probe context"
+    );
     assert!(
         !js.contains("releaseOrreryLoader"),
         "62_orrery.js must fail closed instead of releasing the veil to a 2D fallback"
