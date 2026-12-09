@@ -440,6 +440,7 @@
       window.location.assign(url.href);
       return false;
     }
+    if (typeof composerFlushOpenDraft === "function") composerFlushOpenDraft(root);
     morphCosmos(root, fresh);
     if ($("[data-workspace-dialog][open]", root)) {
       $("[data-circles-workspace]", root)?.setAttribute("data-tool-open", "");
@@ -488,6 +489,10 @@
     followOrbit();
     const view = root.getAttribute("data-view");
     if (view === "intimate" || view === "circle") {
+      const composerForm = $("form[data-chat-composer]", root);
+      if (composerForm && typeof composerRestoreSavedDraft === "function") {
+        composerRestoreSavedDraft(composerForm);
+      }
       pinStream();
       focusComposerMessage();
     }

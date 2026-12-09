@@ -319,12 +319,26 @@
   async function fade(fadeZone) {
     const refused = $("[data-agent-fade-refused]", fadeZone);
     if (refused) refused.hidden = true;
-    const reply = await sendJson("DELETE", fadeZone.getAttribute("data-agent-delete-path") || "");
+    const deletePath = fadeZone.getAttribute("data-agent-delete-path") || "";
+    const reply = await sendJson("DELETE", deletePath);
     if (!reply.ok) {
       askFade(fadeZone, false);
       if (refused) refused.hidden = false;
       refused?.scrollIntoView({ block: "nearest" });
       return;
+    }
+    const pathMatch = /\/api\/agents\/([^/?#]+)$/.exec(deletePath);
+    let agentId = "";
+    if (pathMatch) {
+      try {
+        agentId = decodeURIComponent(pathMatch[1]);
+      } catch (_) {}
+    }
+    if (!agentId && cosmosData("data-view") === "intimate") {
+      agentId = cosmosData("data-view-id");
+    }
+    if (agentId && typeof clearComposerDraftForAgent === "function") {
+      clearComposerDraftForAgent(agentId);
     }
     fadeZone.closest("dialog")?.close();
     await navigate("/", "push");

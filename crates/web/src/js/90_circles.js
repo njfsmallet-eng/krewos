@@ -725,6 +725,10 @@
     const reply = await sendJson("DELETE", path);
     delete row.dataset.circleSubmitting;
     if (!reply.ok) return;
+    const circleId = row.getAttribute("data-circle-id") || "";
+    if (circleId && typeof clearComposerDraftForCircle === "function") {
+      clearComposerDraftForCircle(circleId);
+    }
     closeCircleRename(row);
     if (current) await navigate("/", "push");
     else await refreshView();
@@ -742,6 +746,9 @@
   });
   onEvent("thread.deleted", (event) => {
     if (typeof event.id !== "string") return;
+    if (typeof clearComposerDraftForCircle === "function") {
+      clearComposerDraftForCircle(event.id);
+    }
     const row = circleRowOf(event.id);
     if (row && row.dataset.circleSubmitting) return;
     if (new URLSearchParams(viewSearch()).get("circle") === event.id) navigate("/", "push");

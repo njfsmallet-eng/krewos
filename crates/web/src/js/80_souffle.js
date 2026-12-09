@@ -503,6 +503,7 @@
     const field = $("[data-composer-message]", form);
     if (!field || !isValidSkillSlug(skillId)) return false;
     field.value = `/${skillId} `;
+    if (typeof composerSaveDraftText === "function") composerSaveDraftText(form, field.value);
     openSlashForms.delete(form);
     dismissedSkillQueries.delete(form);
     closeComposerSkillsMenu(form);
@@ -629,7 +630,9 @@
     await reportTurnError(form, reply, pending, false);
     const live = souffleComposerForm();
     if (live && composerHoldsDraftConversation(live, draft)) composerRestoreDraft(live, draft);
-    else composerReleaseDraft(draft);
+    else if (typeof composerRestoreDraftToConversation === "function") {
+      composerRestoreDraftToConversation(draft);
+    } else composerReleaseDraft(draft);
   }
 
   async function retryFailedTurn(form) {

@@ -287,6 +287,71 @@ fn switching_to_a_conversation_focuses_the_composer_message_at_the_end_of_any_dr
 }
 
 #[test]
+fn composer_draft_persistence_and_cleanup_ownership() {
+    assert_eq!(
+        owners("COMPOSER_DRAFT_STORAGE_PREFIX"),
+        ["78_composer_attachments.js"],
+        "78_composer_attachments.js must own composer draft storage"
+    );
+    let attachments = module("78_composer_attachments");
+    assert!(
+        attachments.contains("function composerRestoreSavedDraft(")
+            && attachments.contains("function composerFlushOpenDraft(")
+            && attachments.contains("function composerRestoreDraftToConversation(")
+            && attachments.contains("function clearComposerDraftForAgent(")
+            && attachments.contains("function clearComposerDraftForCircle(")
+            && attachments.contains("function clearAllComposerDrafts(")
+            && attachments.contains("function pruneOrphanedComposerDrafts("),
+        "78_composer_attachments.js must define draft persistence, flush, restore, and cleanup helpers"
+    );
+
+    let constellation = module("60_constellation");
+    let navigate_body = constellation
+        .split("async function navigate(")
+        .nth(1)
+        .expect("60_constellation.js must define async function navigate");
+    let flush_pos = navigate_body
+        .find("composerFlushOpenDraft")
+        .expect("60_constellation.js navigate must call composerFlushOpenDraft");
+    let morph_pos = navigate_body
+        .find("morphCosmos(root, fresh);")
+        .expect("60_constellation.js navigate must call morphCosmos");
+    assert!(
+        flush_pos < morph_pos,
+        "navigate() must flush the open composer draft before morphCosmos replaces the DOM"
+    );
+    let restore_pos = navigate_body
+        .find("composerRestoreSavedDraft")
+        .expect("60_constellation.js navigate must call composerRestoreSavedDraft");
+    let focus_pos = navigate_body
+        .find("focusComposerMessage()")
+        .expect("60_constellation.js navigate must call focusComposerMessage()");
+    assert!(
+        restore_pos > morph_pos && restore_pos < focus_pos,
+        "navigate() must restore the saved draft after morphCosmos and before focusComposerMessage()"
+    );
+
+    let souffle = module("80_souffle");
+    assert!(
+        souffle.contains("composerSaveDraftText"),
+        "80_souffle.js must persist completed slash-skill drafts"
+    );
+    assert!(
+        souffle.contains("composerRestoreDraftToConversation"),
+        "80_souffle.js must restore refused drafts to their originating conversation when switched away"
+    );
+
+    assert!(
+        module("85_genesis").contains("clearComposerDraftForAgent"),
+        "85_genesis.js must clear the agent draft when an agent is deleted"
+    );
+    assert!(
+        module("90_circles").contains("clearComposerDraftForCircle"),
+        "90_circles.js must clear the circle draft when a circle is deleted"
+    );
+}
+
+#[test]
 fn field_view_takes_no_deltas() {
     // The field shows no transcript, so a streamed draft there would vanish once persisted.
     let stream = module("70_stream");

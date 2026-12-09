@@ -536,6 +536,9 @@ function createRuntime(js78 = JS78, js80 = JS80, js70 = JS70, options = {}) {
   const cosmosRootEl = new HTMLElement("div");
   cosmosRootEl.setAttribute("data-cosmos", "");
   const composerPane = new HTMLElement("div");
+  if (cosmosLayout) {
+    body.append(cosmosRootEl);
+  }
   if (includeInitialComposer) {
     const built = makeComposerForm();
     form = built.form;
@@ -550,7 +553,6 @@ function createRuntime(js78 = JS78, js80 = JS80, js70 = JS70, options = {}) {
     if (cosmosLayout) {
       composerPane.append(form);
       cosmosRootEl.append(composerPane);
-      body.append(cosmosRootEl);
     } else {
       body.append(form);
     }
@@ -697,6 +699,13 @@ function createRuntime(js78 = JS78, js80 = JS80, js70 = JS70, options = {}) {
     $: (selector, root) => querySelector(root ?? body, selector),
     $$: (selector, root) => querySelectorAll(root ?? body, selector),
   };
+  if (options.storage) {
+    sandbox.localStorage = options.storage;
+    sandbox.window = {
+      localStorage: options.storage,
+      addEventListener() {},
+    };
+  }
   if (!disableMutationObserver) {
     installMutationObserverPolyfill(sandbox);
     mutationHooks.notify = sandbox.__mutationAdded;
@@ -809,6 +818,20 @@ function createRuntime(js78 = JS78, js80 = JS80, js70 = JS70, options = {}) {
     refreshStream,
     morphCosmos,
     wireLightbox,
+    composerRestoreSavedDraft:
+      typeof composerRestoreSavedDraft === "function" ? composerRestoreSavedDraft : undefined,
+    composerFlushOpenDraft:
+      typeof composerFlushOpenDraft === "function" ? composerFlushOpenDraft : undefined,
+    clearComposerDraftForAgent:
+      typeof clearComposerDraftForAgent === "function" ? clearComposerDraftForAgent : undefined,
+    clearComposerDraftForCircle:
+      typeof clearComposerDraftForCircle === "function" ? clearComposerDraftForCircle : undefined,
+    clearAllComposerDrafts:
+      typeof clearAllComposerDrafts === "function" ? clearAllComposerDrafts : undefined,
+    pruneOrphanedComposerDrafts:
+      typeof pruneOrphanedComposerDrafts === "function" ? pruneOrphanedComposerDrafts : undefined,
+    completeComposerSkill:
+      typeof completeComposerSkill === "function" ? completeComposerSkill : undefined,
   };
 })()`;
 
@@ -1477,9 +1500,9 @@ async function stageOneUploadedImage(r, id = "att_persist") {
   await waitTicks();
 }
 
-async function waitForComposerSending(r) {
+async function waitForComposerSending(r, targetForm = r.form) {
   for (let i = 0; i < 50; i++) {
-    if (r.form.getAttribute("data-composer-sending") !== null) return;
+    if (targetForm.getAttribute("data-composer-sending") !== null) return;
     await new Promise((res) => setTimeout(res, 2));
   }
   throw new Error("timed out waiting for data-composer-sending");
@@ -2388,6 +2411,7 @@ async function runSuite(js78, js80 = JS80) {
   await assertComposerStopAndLivePreemptContracts(js78, js80);
   await assertCometLaunchAnimationLifecycleContracts(js78, js80);
   await assertStaircaseArmedAndLaunchGlideContracts(js78, js80);
+  await assertDraftTextFollowsConversationAndPersists(js78, js80);
 
   // 6 allowed, 7th refused (pending uploads count toward cap)
   {
@@ -3010,6 +3034,360 @@ async function assertStaircaseArmedAndLaunchGlideContracts(js78, js80 = JS80) {
     assert(
       r.form.classList.contains("has-text") && r.submit.classList.contains("is-armed"),
       "restored draft after refusal must immediately re-arm .has-text and .is-armed",
+    );
+  }
+}
+
+function makeMockStorage() {
+  const map = new Map();
+  return {
+    get length() {
+      return map.size;
+    },
+    key(index) {
+      return [...map.keys()][index] ?? null;
+    },
+    getItem(key) {
+      return map.has(key) ? map.get(key) : null;
+    },
+    setItem(key, value) {
+      map.set(String(key), String(value));
+    },
+    removeItem(key) {
+      map.delete(String(key));
+    },
+    dump() {
+      return Object.fromEntries(map.entries());
+    },
+  };
+}
+
+function makeThrowingStorage() {
+  return {
+    get length() {
+      return 0;
+    },
+    key() {
+      throw new Error("storage disabled");
+    },
+    getItem() {
+      throw new Error("storage disabled");
+    },
+    setItem() {
+      throw new Error("QuotaExceededError");
+    },
+    removeItem() {
+      throw new Error("storage disabled");
+    },
+  };
+}
+
+function makeDmComposer(r, agentId) {
+  const built = r.makeComposerForm();
+  built.form.removeAttribute("data-composer-thread-id");
+  built.form.setAttribute("data-composer-agent-id", agentId);
+  built.form.setAttribute("data-composer-thread-kind", "agent");
+  return built;
+}
+
+function makeCircleComposer(r, threadId) {
+  const built = r.makeComposerForm();
+  built.form.setAttribute("data-composer-thread-id", threadId);
+  built.form.setAttribute("data-composer-agent-id", "");
+  built.form.setAttribute("data-composer-thread-kind", "group");
+  return built;
+}
+
+async function assertDraftTextFollowsConversationAndPersists(js78, js80 = JS80) {
+  // 1. 1:1 DM drafts survive switching between Agent A and Agent B and back, and arm submit.
+  {
+    const storage = makeMockStorage();
+    const r = createRuntime(js78, js80, JS70, {
+      cosmosLayout: true,
+      includeInitialComposer: false,
+      storage,
+    });
+    const nova = makeDmComposer(r, "nova");
+    r.api.morphCosmos(r.cosmosRootEl, r.newCosmosWithComposer(nova.form));
+    nova.textarea.value = "Draft for Nova ";
+    nova.textarea.dispatchEvent({ type: "input" });
+    assert(nova.form.classList.contains("has-text"), "Nova composer arms with draft");
+
+    const rook = makeDmComposer(r, "rook");
+    r.api.morphCosmos(r.cosmosRootEl, r.newCosmosWithComposer(rook.form));
+    assert(rook.textarea.value === "", "Rook starts empty without leaking Nova draft");
+    assert(!rook.form.classList.contains("has-text"), "Rook starts unarmed");
+    rook.textarea.value = "Draft for Rook";
+    rook.textarea.dispatchEvent({ type: "input" });
+
+    const novaBack = makeDmComposer(r, "nova");
+    r.api.morphCosmos(r.cosmosRootEl, r.newCosmosWithComposer(novaBack.form));
+    assert(
+      novaBack.textarea.value === "Draft for Nova ",
+      `switching back to Nova restores exact draft, got ${JSON.stringify(novaBack.textarea.value)}`,
+    );
+    assert(
+      novaBack.form.classList.contains("has-text") && !novaBack.submit.hasAttribute("disabled"),
+      "restored draft arms submit",
+    );
+
+    const rookBack = makeDmComposer(r, "rook");
+    r.api.morphCosmos(r.cosmosRootEl, r.newCosmosWithComposer(rookBack.form));
+    assert(
+      rookBack.textarea.value === "Draft for Rook",
+      `switching back to Rook restores its draft, got ${JSON.stringify(rookBack.textarea.value)}`,
+    );
+
+    // 2. Circle drafts persist independently of 1:1 agent drafts and other circles.
+    const circle1 = makeCircleComposer(r, "circle-1");
+    r.api.morphCosmos(r.cosmosRootEl, r.newCosmosWithComposer(circle1.form));
+    assert(circle1.textarea.value === "", "Circle 1 starts empty");
+    circle1.textarea.value = "Hello circle";
+    circle1.textarea.dispatchEvent({ type: "input" });
+
+    const circle2 = makeCircleComposer(r, "circle-2");
+    r.api.morphCosmos(r.cosmosRootEl, r.newCosmosWithComposer(circle2.form));
+    assert(circle2.textarea.value === "", "Circle 2 starts empty");
+
+    const circle1Back = makeCircleComposer(r, "circle-1");
+    r.api.morphCosmos(r.cosmosRootEl, r.newCosmosWithComposer(circle1Back.form));
+    assert(
+      circle1Back.textarea.value === "Hello circle",
+      `Circle 1 draft restored, got ${JSON.stringify(circle1Back.textarea.value)}`,
+    );
+
+    // 3. Reload persistence: new runtime sharing localStorage restores saved draft on wireComposerAttachments().
+    const rReload = createRuntime(js78, js80, JS70, {
+      cosmosLayout: true,
+      includeInitialComposer: false,
+      autoWire: false,
+      storage,
+    });
+    const novaReload = makeDmComposer(rReload, "nova");
+    rReload.cosmosRootEl.replaceChildren(rReload.newCosmosWithComposer(novaReload.form).children[0]);
+    rReload.api.wireComposerAttachments();
+    assert(
+      novaReload.textarea.value === "Draft for Nova ",
+      `reload restores Nova draft from localStorage, got ${JSON.stringify(novaReload.textarea.value)}`,
+    );
+    assert(
+      novaReload.form.classList.contains("has-text") &&
+        !novaReload.submit.hasAttribute("disabled"),
+      "reload arms submit for restored draft",
+    );
+
+    // 4. Clearing text or leaving whitespace-only removes localStorage key.
+    novaReload.textarea.value = "   \n  ";
+    novaReload.textarea.dispatchEvent({ type: "input" });
+    const rReloadAfterClear = createRuntime(js78, js80, JS70, {
+      cosmosLayout: true,
+      includeInitialComposer: false,
+      autoWire: false,
+      storage,
+    });
+    const novaCleared = makeDmComposer(rReloadAfterClear, "nova");
+    rReloadAfterClear.cosmosRootEl.replaceChildren(
+      rReloadAfterClear.newCosmosWithComposer(novaCleared.form).children[0],
+    );
+    rReloadAfterClear.api.wireComposerAttachments();
+    assert(
+      novaCleared.textarea.value === "",
+      `whitespace-only draft must not restore after reload, got ${JSON.stringify(novaCleared.textarea.value)}`,
+    );
+  }
+
+  // 5. Sending clears saved draft; typing while send is in flight saves the new draft.
+  {
+    const storage = makeMockStorage();
+    const r = createRuntime(js78, js80, JS70, {
+      cosmosLayout: true,
+      includeInitialComposer: false,
+      storage,
+    });
+    const nova = makeDmComposer(r, "nova");
+    r.api.morphCosmos(r.cosmosRootEl, r.newCosmosWithComposer(nova.form));
+    nova.textarea.value = "First message";
+    nova.textarea.dispatchEvent({ type: "input" });
+    let releasePost;
+    r.setPostJsonQueue([
+      () =>
+        new Promise((resolve) => {
+          releasePost = () =>
+            resolve({ ok: true, status: 200, json: { user_message_id: "u-draft-1" } });
+        }),
+    ]);
+    const sendPromise = r.api.breathe(nova.form);
+    await waitForComposerSending(r, nova.form);
+    assert(
+      !storage.getItem("krewos.composer.draft.v1:agent:nova"),
+      "sending must clear the stored draft immediately",
+    );
+    nova.textarea.value = "Follow-up while in flight";
+    nova.textarea.dispatchEvent({ type: "input" });
+    releasePost();
+    await sendPromise;
+    assert(
+      storage.getItem("krewos.composer.draft.v1:agent:nova") === "Follow-up while in flight",
+      "draft typed while send is in flight must stay saved",
+    );
+  }
+
+  // 6. Slash-skill completion persists the completed command.
+  {
+    const storage = makeMockStorage();
+    const r = createRuntime(js78, js80, JS70, {
+      cosmosLayout: true,
+      includeInitialComposer: false,
+      storage,
+    });
+    const nova = makeDmComposer(r, "nova");
+    r.api.morphCosmos(r.cosmosRootEl, r.newCosmosWithComposer(nova.form));
+    assert(
+      typeof r.api.completeComposerSkill === "function",
+      "completeComposerSkill must be available",
+    );
+    r.api.completeComposerSkill(nova.form, "env-setup");
+    assert(
+      nova.textarea.value === "/env-setup ",
+      `skill completion sets textarea value, got ${JSON.stringify(nova.textarea.value)}`,
+    );
+    assert(
+      storage.getItem("krewos.composer.draft.v1:agent:nova") === "/env-setup ",
+      `skill completion must persist to localStorage, got ${JSON.stringify(storage.getItem("krewos.composer.draft.v1:agent:nova"))}`,
+    );
+  }
+
+  // 7. Refused send after switching to another conversation restores draft text to originating conversation.
+  {
+    const storage = makeMockStorage();
+    const r = createRuntime(js78, js80, JS70, {
+      cosmosLayout: true,
+      includeInitialComposer: false,
+      storage,
+    });
+    const nova = makeDmComposer(r, "nova");
+    r.api.morphCosmos(r.cosmosRootEl, r.newCosmosWithComposer(nova.form));
+    nova.textarea.value = "Important prompt for Nova";
+    nova.textarea.dispatchEvent({ type: "input" });
+    r.setAttachmentQueue([{ ok: true, status: 201, json: { id: "att_away", mime: "image/png" } }]);
+    r.api.composerTryAddFiles(nova.form, [r.makePngFile()]);
+    await waitTicks();
+
+    let releasePost;
+    r.setPostJsonQueue([
+      () =>
+        new Promise((resolve) => {
+          releasePost = () =>
+            resolve({ ok: false, status: 409, json: { error: "turn_in_progress" } });
+        }),
+    ]);
+    const turn = r.api.breathe(nova.form);
+    await waitTicks();
+
+    const rook = makeDmComposer(r, "rook");
+    r.api.morphCosmos(r.cosmosRootEl, r.newCosmosWithComposer(rook.form));
+    assert(rook.textarea.value === "", "Rook composer stays empty");
+
+    releasePost();
+    await turn;
+
+    assert(rook.textarea.value === "", "refusal must not leak Nova text into Rook");
+    assert(r.objectUrls.size === 0, "refusal away from origin revokes preview object URLs");
+    assert(
+      storage.getItem("krewos.composer.draft.v1:agent:nova") === "Important prompt for Nova",
+      "refusal away from origin restores text into originating Nova draft",
+    );
+    const novaBack = makeDmComposer(r, "nova");
+    r.api.morphCosmos(r.cosmosRootEl, r.newCosmosWithComposer(novaBack.form));
+    assert(
+      novaBack.textarea.value === "Important prompt for Nova",
+      "switching back to Nova shows the restored refused prompt",
+    );
+  }
+
+  // 8. Cleanup: agent delete, circle delete, logout submit, and orphaned pruning.
+  {
+    const storage = makeMockStorage();
+    storage.setItem("krewos.composer.draft.v1:agent:nova", "keep nova");
+    storage.setItem("krewos.composer.draft.v1:agent:ghost", "orphan agent");
+    storage.setItem("krewos.composer.draft.v1:circle:c1", "keep circle");
+    storage.setItem("krewos.composer.draft.v1:circle:c-gone", "orphan circle");
+    storage.setItem("unrelated.key", "stay");
+
+    const r = createRuntime(js78, js80, JS70, {
+      cosmosLayout: true,
+      includeInitialComposer: false,
+      autoWire: false,
+      storage,
+    });
+    const fieldEl = r.document.createElement("section");
+    fieldEl.setAttribute("data-field", "");
+    fieldEl.setAttribute(
+      "data-orrery-scene",
+      JSON.stringify({ agents: [{ id: "nova" }], circles: [{ id: "c1" }] }),
+    );
+    r.cosmosRootEl.append(fieldEl);
+    r.api.wireComposerAttachments();
+
+    assert(
+      storage.getItem("krewos.composer.draft.v1:agent:ghost") === null,
+      "orphan agent draft pruned on boot",
+    );
+    assert(
+      storage.getItem("krewos.composer.draft.v1:circle:c-gone") === null,
+      "orphan circle draft pruned on boot",
+    );
+    assert(
+      storage.getItem("krewos.composer.draft.v1:agent:nova") === "keep nova" &&
+        storage.getItem("krewos.composer.draft.v1:circle:c1") === "keep circle" &&
+        storage.getItem("unrelated.key") === "stay",
+      "live drafts and unrelated keys survive orphan pruning",
+    );
+
+    r.api.clearComposerDraftForAgent("nova");
+    assert(
+      storage.getItem("krewos.composer.draft.v1:agent:nova") === null,
+      "clearComposerDraftForAgent deletes agent draft",
+    );
+    r.api.clearComposerDraftForCircle("c1");
+    assert(
+      storage.getItem("krewos.composer.draft.v1:circle:c1") === null,
+      "clearComposerDraftForCircle deletes circle draft",
+    );
+
+    storage.setItem("krewos.composer.draft.v1:agent:nova", "before logout");
+    const logoutForm = r.document.createElement("form");
+    logoutForm.setAttribute("action", "/logout");
+    r.dispatchDocument({ type: "submit", target: logoutForm });
+    assert(
+      storage.getItem("krewos.composer.draft.v1:agent:nova") === null &&
+        storage.getItem("unrelated.key") === "stay",
+      "logout submit clears all composer drafts without touching unrelated storage keys",
+    );
+  }
+
+  // 9. Graceful fallback when localStorage throws.
+  {
+    const storage = makeThrowingStorage();
+    const r = createRuntime(js78, js80, JS70, {
+      cosmosLayout: true,
+      includeInitialComposer: false,
+      storage,
+    });
+    const nova = makeDmComposer(r, "nova");
+    r.api.morphCosmos(r.cosmosRootEl, r.newCosmosWithComposer(nova.form));
+    nova.textarea.value = "In-memory fallback";
+    nova.textarea.dispatchEvent({ type: "input" });
+
+    const rook = makeDmComposer(r, "rook");
+    r.api.morphCosmos(r.cosmosRootEl, r.newCosmosWithComposer(rook.form));
+    assert(rook.textarea.value === "", "Rook empty under throwing storage");
+
+    const novaBack = makeDmComposer(r, "nova");
+    r.api.morphCosmos(r.cosmosRootEl, r.newCosmosWithComposer(novaBack.form));
+    assert(
+      novaBack.textarea.value === "In-memory fallback",
+      "in-memory fallback preserves Nova draft when localStorage throws",
     );
   }
 }

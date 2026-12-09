@@ -8,17 +8,51 @@
     "image/webp",
   ]);
 
+  const COMPOSER_DRAFT_STORAGE_PREFIX = "krewos.composer.draft.v1:";
+
   /**
-   * Staged images and the send lock belong to a conversation, not to one `<form>`: navigation
-   * re-renders the composer, and the new element must show (and lock) what the old one held.
-   * @type {Map<string, { items: Array<{ id?: string, objectUrl?: string, uploading: boolean }>, sending: boolean }>}
+   * Staged images, draft text, and the send lock belong to a conversation, not to one `<form>`:
+   * navigation re-renders the composer, and the new element must show (and lock) what the old
+   * one held.
+   * @type {Map<string, { items: Array<{ id?: string, objectUrl?: string, uploading: boolean }>, sending: boolean, draftText: string | null, draftStorageFailed: boolean }>}
    */
   const composerConversations = new Map();
+
+  function composerConversationKeyFor(threadId, agentId) {
+    return `${threadId || ""}\n${agentId || ""}`;
+  }
 
   function composerConversationKey(form) {
     const threadId = form.getAttribute("data-composer-thread-id") || "";
     const agentId = form.getAttribute("data-composer-agent-id") || "";
-    return `${threadId}\n${agentId}`;
+    return composerConversationKeyFor(threadId, agentId);
+  }
+
+  function composerDraftStorageKey(threadId, agentId) {
+    const cleanThread = String(threadId || "");
+    const cleanAgent = String(agentId || "");
+    if (cleanThread && !cleanAgent) {
+      return `${COMPOSER_DRAFT_STORAGE_PREFIX}circle:${encodeURIComponent(cleanThread)}`;
+    }
+    if (cleanAgent && !cleanThread) {
+      return `${COMPOSER_DRAFT_STORAGE_PREFIX}agent:${encodeURIComponent(cleanAgent)}`;
+    }
+    if (cleanThread && cleanAgent) {
+      return `${COMPOSER_DRAFT_STORAGE_PREFIX}thread:${encodeURIComponent(cleanThread)}:${encodeURIComponent(cleanAgent)}`;
+    }
+    return "";
+  }
+
+  function composerDraftStorage() {
+    try {
+      if (typeof window !== "undefined" && window && window.localStorage) {
+        return window.localStorage;
+      }
+      if (typeof localStorage !== "undefined" && localStorage) {
+        return localStorage;
+      }
+    } catch (_) {}
+    return null;
   }
 
   const COMPOSER_LAUNCH_GLIDE_MS = 380;
@@ -44,9 +78,7 @@
     return String(el.className || "").split(/\s+/).includes(name);
   }
 
-  function composerAttachmentBucket(form) {
-    if (!(form instanceof HTMLFormElement)) return null;
-    const key = composerConversationKey(form);
+  function composerBucketForKey(key) {
     let bucket = composerConversations.get(key);
     if (!bucket) {
       bucket = {
@@ -61,10 +93,169 @@
         glideTimer: 0,
         resetting: false,
         resetTimer: 0,
+        draftText: null,
+        draftStorageFailed: false,
       };
       composerConversations.set(key, bucket);
     }
     return bucket;
+  }
+
+  function composerAttachmentBucket(form) {
+    if (!(form instanceof HTMLFormElement)) return null;
+    return composerBucketForKey(composerConversationKey(form));
+  }
+
+  function composerReadDraftTextFor(threadId, agentId) {
+    const bucket = composerBucketForKey(composerConversationKeyFor(threadId, agentId));
+    const storageKey = composerDraftStorageKey(threadId, agentId);
+    const storage = storageKey && !bucket.draftStorageFailed ? composerDraftStorage() : null;
+    if (storage) {
+      try {
+        const raw = storage.getItem(storageKey);
+        bucket.draftText = raw === null || raw === undefined ? "" : String(raw);
+        return bucket.draftText;
+      } catch (_) {
+        bucket.draftStorageFailed = true;
+      }
+    }
+    return typeof bucket.draftText === "string" ? bucket.draftText : "";
+  }
+
+  function composerSaveDraftTextFor(threadId, agentId, text) {
+    const bucket = composerBucketForKey(composerConversationKeyFor(threadId, agentId));
+    const next = String(text ?? "");
+    bucket.draftText = next;
+    const storageKey = composerDraftStorageKey(threadId, agentId);
+    const storage = storageKey ? composerDraftStorage() : null;
+    if (!storage) return;
+    try {
+      if (next.trim().length > 0) {
+        storage.setItem(storageKey, next);
+      } else {
+        storage.removeItem(storageKey);
+      }
+      bucket.draftStorageFailed = false;
+    } catch (_) {
+      bucket.draftStorageFailed = true;
+    }
+  }
+
+  function composerSaveDraftText(form, text) {
+    if (!(form instanceof HTMLFormElement)) return;
+    const threadId = form.getAttribute("data-composer-thread-id") || "";
+    const agentId = form.getAttribute("data-composer-agent-id") || "";
+    composerSaveDraftTextFor(threadId, agentId, text);
+  }
+
+  function composerClearDraftText(form) {
+    composerSaveDraftText(form, "");
+  }
+
+  function composerRestoreSavedDraft(form) {
+    if (!(form instanceof HTMLFormElement)) return;
+    const field = $("[data-composer-message]", form);
+    if (!field || field.value) return;
+    const threadId = form.getAttribute("data-composer-thread-id") || "";
+    const agentId = form.getAttribute("data-composer-agent-id") || "";
+    const saved = composerReadDraftTextFor(threadId, agentId);
+    if (saved && saved.trim().length > 0) {
+      field.value = saved;
+      syncComposerSubmitState(form);
+    }
+  }
+
+  function composerFlushOpenDraft(root) {
+    const form = $("form[data-chat-composer]", root || document);
+    const field = form ? $("[data-composer-message]", form) : null;
+    if (form && field && wiredComposerForms.has(form)) {
+      composerSaveDraftText(form, field.value);
+    }
+  }
+
+  function composerRestoreDraftToConversation(draft) {
+    if (!draft) return;
+    const existing = composerReadDraftTextFor(draft.threadId, draft.agentId);
+    const merged = draft.text && existing ? `${draft.text}\n${existing}` : draft.text || existing;
+    composerSaveDraftTextFor(draft.threadId, draft.agentId, merged);
+    composerReleaseDraft(draft);
+  }
+
+  function clearComposerDraftForAgent(agentId) {
+    if (!agentId) return;
+    composerSaveDraftTextFor("", agentId, "");
+  }
+
+  function clearComposerDraftForCircle(threadId) {
+    if (!threadId) return;
+    composerSaveDraftTextFor(threadId, "", "");
+  }
+
+  function clearAllComposerDrafts() {
+    for (const bucket of composerConversations.values()) {
+      bucket.draftText = "";
+      bucket.draftStorageFailed = false;
+    }
+    const storage = composerDraftStorage();
+    if (!storage) return;
+    try {
+      const keys = [];
+      for (let i = 0; i < storage.length; i += 1) {
+        const key = storage.key(i);
+        if (typeof key === "string" && key.startsWith(COMPOSER_DRAFT_STORAGE_PREFIX)) {
+          keys.push(key);
+        }
+      }
+      for (const key of keys) {
+        storage.removeItem(key);
+      }
+    } catch (_) {}
+  }
+
+  function pruneOrphanedComposerDrafts() {
+    const field = $("[data-field][data-orrery-scene]");
+    if (!field) return;
+    let scene;
+    try {
+      scene = JSON.parse(field.getAttribute("data-orrery-scene") || "");
+    } catch (_) {
+      return;
+    }
+    if (!scene || !Array.isArray(scene.agents) || !Array.isArray(scene.circles)) return;
+    const liveAgents = new Set(scene.agents.map((a) => String(a?.id || "")).filter(Boolean));
+    const liveCircles = new Set(scene.circles.map((c) => String(c?.id || "")).filter(Boolean));
+    const storage = composerDraftStorage();
+    if (!storage) return;
+    try {
+      const keysToRemove = [];
+      for (let i = 0; i < storage.length; i += 1) {
+        const key = storage.key(i);
+        if (typeof key !== "string" || !key.startsWith(COMPOSER_DRAFT_STORAGE_PREFIX)) continue;
+        const suffix = key.slice(COMPOSER_DRAFT_STORAGE_PREFIX.length);
+        if (suffix.startsWith("agent:")) {
+          let agentId = "";
+          try {
+            agentId = decodeURIComponent(suffix.slice("agent:".length));
+          } catch (_) {
+            keysToRemove.push(key);
+            continue;
+          }
+          if (!liveAgents.has(agentId)) keysToRemove.push(key);
+        } else if (suffix.startsWith("circle:")) {
+          let circleId = "";
+          try {
+            circleId = decodeURIComponent(suffix.slice("circle:".length));
+          } catch (_) {
+            keysToRemove.push(key);
+            continue;
+          }
+          if (!liveCircles.has(circleId)) keysToRemove.push(key);
+        }
+      }
+      for (const key of keysToRemove) {
+        storage.removeItem(key);
+      }
+    } catch (_) {}
   }
 
   function composerApplyGlideClasses(form, bucket) {
@@ -367,6 +558,7 @@
       agentId: form.getAttribute("data-composer-agent-id") || "",
     };
     if (field) field.value = "";
+    composerClearDraftText(form);
     if (bucket) bucket.items = [];
     renderComposerAttachmentStrip(form);
     showComposerAttachmentNotice(form, "");
@@ -394,6 +586,7 @@
     if (field) {
       const typed = field.value;
       field.value = draft.text && typed ? `${draft.text}\n${typed}` : draft.text || typed;
+      composerSaveDraftText(form, field.value);
       field.focus();
       if (typeof field.setSelectionRange === "function" && typeof field.value === "string") {
         const end = field.value.length;
@@ -664,18 +857,35 @@
       event.preventDefault();
       composerTryAddFiles(form, files);
     });
-    field?.addEventListener("input", () => syncComposerSubmitState(form));
-    field?.addEventListener("change", () => syncComposerSubmitState(form));
+    field?.addEventListener("input", () => {
+      composerSaveDraftText(form, field.value);
+      syncComposerSubmitState(form);
+    });
+    field?.addEventListener("change", () => {
+      composerSaveDraftText(form, field.value);
+      syncComposerSubmitState(form);
+    });
     wireComposerDrop(form);
-    // A re-rendered composer picks up its conversation's staged images and send lock.
+    // A re-rendered composer picks up its conversation's staged images, draft text, and send lock.
+    composerRestoreSavedDraft(form);
     syncComposerSendingLock(form);
     renderComposerAttachmentStrip(form);
   }
 
   function wireComposerAttachments() {
+    pruneOrphanedComposerDrafts();
     for (const form of $$("[data-chat-composer]")) initComposerAttachmentsForm(form);
     if (composerAttachmentsObserverStarted) return;
     composerAttachmentsObserverStarted = true;
+    document.addEventListener("submit", (event) => {
+      const form = event?.target;
+      if (
+        form instanceof HTMLFormElement &&
+        (form.getAttribute("action") === "/logout" || form.matches(".circles__logout"))
+      ) {
+        clearAllComposerDrafts();
+      }
+    });
     const root = typeof cosmosRoot === "function" ? cosmosRoot() : null;
     const observeTarget = root || document.body;
     if (!observeTarget) return;
