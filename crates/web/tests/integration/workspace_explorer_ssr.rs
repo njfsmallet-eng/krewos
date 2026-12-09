@@ -97,6 +97,17 @@ fn cosmos_renders_workspace_meridian_station_and_modal_dialog() {
             && APP_CSS.contains(".workspace__markdown pre,\n.workspace__markdown .markdown-table {\n  background: var(--bg-recessed);"),
         "Explorer delete (×) buttons must stay hidden at rest and reveal on hover/focus, and Markdown code/table wells in the elevated right pane must use --bg-recessed"
     );
+    assert!(
+        APP_CSS.contains(
+            ".workspace__entry--dir:not(.workspace__entry--parent) .workspace__glyph-slot"
+        ) && APP_CSS.contains("--sigil-hue")
+            && APP_CSS.contains("[data-workspace-entry-hidden=\"true\"]")
+            && APP_CSS.contains("stroke-dasharray:")
+            && APP_CSS.contains(".workspace__section-head {\n  position: sticky;\n  top: 0;")
+            && APP_CSS.contains("background: var(--bg-canvas);")
+            && APP_CSS.contains(".workspace__dir-chevron"),
+        "Explorer CSS must tint non-parent folders with --sigil-hue, render dashed ghost icons for hidden entries, style sticky section headers on --bg-canvas, and reveal folder chevrons"
+    );
 }
 
 #[test]
@@ -457,5 +468,125 @@ fn meridian_consoles_prefer_lit_agent_outside_intimate_view_and_sync_pill_lit_on
         term_js.contains("onEvent(\"presence.changed\"")
             && term_js.contains("toggleAttribute(\"data-lit\""),
         "96_terminal.js must sync `data-lit` on terminal agent pills on presence.changed"
+    );
+}
+
+#[test]
+fn workspace_console_groups_four_entry_categories_with_sticky_headers_and_counts() {
+    let bootstrap = sample_bootstrap(CosmosView::Field);
+    let make_entry = |name: &str, kind: &str, hidden: bool| WorkspaceEntryView {
+        name: name.to_string(),
+        path: name.to_string(),
+        kind: kind.to_string(),
+        size_label: if kind == "dir" {
+            "0 B".to_string()
+        } else {
+            "1.0 KB".to_string()
+        },
+        modified_label: "2026-12-09 · 10:00 UTC".to_string(),
+        hidden,
+    };
+
+    // Mixed input order: hidden file, hidden dir, normal file, two normal dirs
+    let model = WorkspaceConsoleModel {
+        selected_agent_id: "helios".to_string(),
+        current_path: "sub".to_string(),
+        parent_path: Some(String::new()),
+        show_hidden: true,
+        sort_order: WorkspaceSortOrder::Alpha,
+        entries: vec![
+            make_entry(".env", "file", true),
+            make_entry(".git", "dir", true),
+            make_entry("README.md", "file", false),
+            make_entry("docs", "dir", false),
+            make_entry("src", "dir", false),
+        ],
+        selected_file: None,
+        preview: None,
+        notice: None,
+    };
+
+    let html = workspace_console_html(&bootstrap, &model);
+    let pos_parent = html.find("workspace__row--parent").expect("parent row");
+    let pos_sec_dirs = html
+        .find("data-workspace-section=\"dirs\"")
+        .expect("dirs section");
+    let pos_docs = html.find("data-workspace-dir=\"docs\"").expect("docs dir");
+    let pos_src = html.find("data-workspace-dir=\"src\"").expect("src dir");
+    let pos_sec_hdirs = html
+        .find("data-workspace-section=\"hidden-dirs\"")
+        .expect("hidden-dirs section");
+    let pos_git = html
+        .find("data-workspace-dir=\".git\"")
+        .expect(".git hidden dir");
+    let pos_sec_files = html
+        .find("data-workspace-section=\"files\"")
+        .expect("files section");
+    let pos_readme = html
+        .find("data-workspace-file=\"README.md\"")
+        .expect("README.md");
+    let pos_sec_hfiles = html
+        .find("data-workspace-section=\"hidden-files\"")
+        .expect("hidden-files section");
+    let pos_env = html
+        .find("data-workspace-file=\".env\"")
+        .expect(".env hidden file");
+
+    assert!(
+        pos_parent < pos_sec_dirs
+            && pos_sec_dirs < pos_docs
+            && pos_docs < pos_src
+            && pos_src < pos_sec_hdirs
+            && pos_sec_hdirs < pos_git
+            && pos_git < pos_sec_files
+            && pos_sec_files < pos_readme
+            && pos_readme < pos_sec_hfiles
+            && pos_sec_hfiles < pos_env,
+        "Explorer must emit parent row then the 4 grouped sections in order: {html}"
+    );
+    assert!(
+        html.contains("data-workspace-section=\"dirs\" data-workspace-section-hidden=\"false\"")
+            && html.contains(">Folders<")
+            && html.contains(">2<")
+            && html.contains(
+                "data-workspace-section=\"hidden-dirs\" data-workspace-section-hidden=\"true\""
+            )
+            && html.contains(">Hidden folders<")
+            && html.contains(
+                "data-workspace-section=\"files\" data-workspace-section-hidden=\"false\""
+            )
+            && html.contains(">Files<")
+            && html.contains(
+                "data-workspace-section=\"hidden-files\" data-workspace-section-hidden=\"true\""
+            )
+            && html.contains(">Hidden files<"),
+        "section headers must carry English labels, hidden flags, and exact counts: {html}"
+    );
+
+    // Folders (2 normal + 1 hidden) get `.workspace__dir-chevron`, while `..` and files do not.
+    assert_eq!(
+        html.matches("workspace__dir-chevron").count(),
+        3,
+        "only non-parent folder rows should render `.workspace__dir-chevron`: {html}"
+    );
+
+    // Empty directory must emit zero section headers (hidden template_row must never count).
+    let empty_model = WorkspaceConsoleModel::from_bootstrap(&bootstrap);
+    let empty_html = workspace_console_html(&bootstrap, &empty_model);
+    assert!(
+        !empty_html.contains("data-workspace-section="),
+        "empty workspace must emit zero section headers: {empty_html}"
+    );
+
+    // Partial directory (only normal files) must emit only the `files` section.
+    let mut files_only_model = WorkspaceConsoleModel::from_bootstrap(&bootstrap);
+    files_only_model.entries = vec![make_entry("only.txt", "file", false)];
+    let files_only_html = workspace_console_html(&bootstrap, &files_only_model);
+    assert!(
+        files_only_html.contains("data-workspace-section=\"files\"")
+            && !files_only_html.contains("data-workspace-section=\"dirs\"")
+            && !files_only_html.contains("data-workspace-section=\"hidden-dirs\"")
+            && !files_only_html.contains("data-workspace-section=\"hidden-files\""),
+        "partial directory must emit only non-empty section headers: {files_only_html}"
     );
 }

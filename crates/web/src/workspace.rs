@@ -234,6 +234,7 @@ fn render_entry_row(
                         <span class="workspace__entry-meta">{meta_text}</span>
                     })}
                 </span>
+                <span class="workspace__dir-chevron" aria-hidden="true">"›"</span>
             </button>
         }
         .into_any()
@@ -306,6 +307,50 @@ fn render_entry_row(
     }
 }
 
+fn render_section_head(
+    key: &'static str,
+    label: &'static str,
+    is_hidden: bool,
+    count: usize,
+) -> impl IntoView + use<> {
+    view! {
+        <li
+            class="workspace__section-head"
+            data-workspace-section=key
+            data-workspace-section-hidden=if is_hidden { "true" } else { "false" }
+            role="presentation"
+        >
+            <span class="workspace__section-label">{label}</span>
+            <span class="workspace__section-sep" aria-hidden="true">"·"</span>
+            <span class="workspace__section-count">{count}</span>
+            <span class="workspace__section-rule" aria-hidden="true"></span>
+        </li>
+    }
+}
+
+fn bucket_workspace_entries(
+    entries: &[WorkspaceEntryView],
+) -> [(&'static str, &'static str, bool, Vec<&WorkspaceEntryView>); 4] {
+    let mut dirs = Vec::new();
+    let mut hidden_dirs = Vec::new();
+    let mut files = Vec::new();
+    let mut hidden_files = Vec::new();
+    for entry in entries {
+        match (entry.kind == "dir", entry.hidden) {
+            (true, false) => dirs.push(entry),
+            (true, true) => hidden_dirs.push(entry),
+            (false, false) => files.push(entry),
+            (false, true) => hidden_files.push(entry),
+        }
+    }
+    [
+        ("dirs", "Folders", false, dirs),
+        ("hidden-dirs", "Hidden folders", true, hidden_dirs),
+        ("files", "Files", false, files),
+        ("hidden-files", "Hidden files", true, hidden_files),
+    ]
+}
+
 /// `.workspace__console`: rendered both inside `<dialog data-workspace-dialog>` on initial SSR and
 /// returned by `GET /ui/workspace`.
 pub fn workspace_console(
@@ -365,12 +410,21 @@ pub fn workspace_console(
         })
         .collect_view();
 
-    let visible_entries: Vec<&WorkspaceEntryView> = model.entries.iter().collect();
     let selected_file_ref = model.selected_file.as_deref();
-
-    let rows = visible_entries
+    let sections = bucket_workspace_entries(&model.entries)
         .into_iter()
-        .map(|entry| render_entry_row(&agent_id, entry, selected_file_ref, false))
+        .filter(|(_, _, _, group)| !group.is_empty())
+        .map(|(key, label, is_hidden, group)| {
+            let count = group.len();
+            let group_rows = group
+                .into_iter()
+                .map(|entry| render_entry_row(&agent_id, entry, selected_file_ref, false))
+                .collect_view();
+            view! {
+                {render_section_head(key, label, is_hidden, count)}
+                {group_rows}
+            }
+        })
         .collect_view();
 
     // Hidden template row ensures SSR attribute contract tests always see entry-level `data-workspace-*` markers.
@@ -619,7 +673,7 @@ pub fn workspace_console(
                 >
                     <ul class="workspace__list" role="list">
                         {parent_row}
-                        {rows}
+                        {sections}
                         {template_row}
                     </ul>
                 </section>

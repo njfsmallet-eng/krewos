@@ -1001,41 +1001,38 @@ async fn list_workspace_directory(
         Err(FsAccessAttemptError::Op(err)) => return Err(err),
     };
 
-    entries.sort_by(|a, b| {
-        compare_workspace_entries(
-            sort_order,
-            a.kind == "dir",
-            &a.name,
-            a.modified_dur,
-            b.kind == "dir",
-            &b.name,
-            b.modified_dur,
-        )
-    });
+    entries.sort_by(|a, b| compare_workspace_entries(sort_order, a, b));
     Ok(entries)
+}
+
+fn workspace_entry_group_rank(is_dir: bool, hidden: bool) -> u8 {
+    match (is_dir, hidden) {
+        (true, false) => 0,
+        (true, true) => 1,
+        (false, false) => 2,
+        (false, true) => 3,
+    }
 }
 
 fn compare_workspace_entries(
     sort_order: krewos_web::workspace::WorkspaceSortOrder,
-    a_is_dir: bool,
-    a_name: &str,
-    a_modified: Option<Duration>,
-    b_is_dir: bool,
-    b_name: &str,
-    b_modified: Option<Duration>,
+    a: &RawWorkspaceEntry,
+    b: &RawWorkspaceEntry,
 ) -> std::cmp::Ordering {
-    b_is_dir
-        .cmp(&a_is_dir)
+    workspace_entry_group_rank(a.kind == "dir", a.hidden)
+        .cmp(&workspace_entry_group_rank(b.kind == "dir", b.hidden))
         .then_with(|| match sort_order {
             krewos_web::workspace::WorkspaceSortOrder::Alpha => std::cmp::Ordering::Equal,
-            krewos_web::workspace::WorkspaceSortOrder::Recent => b_modified.cmp(&a_modified),
+            krewos_web::workspace::WorkspaceSortOrder::Recent => {
+                b.modified_dur.cmp(&a.modified_dur)
+            }
         })
         .then_with(|| {
-            a_name
+            a.name
                 .to_ascii_lowercase()
-                .cmp(&b_name.to_ascii_lowercase())
+                .cmp(&b.name.to_ascii_lowercase())
         })
-        .then_with(|| a_name.cmp(b_name))
+        .then_with(|| a.name.cmp(&b.name))
 }
 
 #[allow(clippy::result_large_err)]
@@ -2445,6 +2442,49 @@ mod tests {
                     Some(1_795_100_000),
                     true
                 ),
+            ]
+        );
+    }
+
+    #[test]
+    fn compare_workspace_entries_groups_four_categories_in_alpha_and_recent_sort() {
+        use krewos_web::workspace::WorkspaceSortOrder;
+
+        let make = |name: &str, kind: &'static str, hidden: bool, secs: u64| RawWorkspaceEntry {
+            name: name.to_string(),
+            path: name.to_string(),
+            kind,
+            size: 0,
+            modified_dur: Some(Duration::from_secs(secs)),
+            hidden,
+        };
+
+        let mut entries = [
+            make(".z_link", "symlink", true, 900),
+            make("a_link", "symlink", false, 200),
+            make(".b_file", "file", true, 850),
+            make("b_file", "file", false, 500),
+            make(".b_dir", "dir", true, 999),
+            make("b_dir", "dir", false, 400),
+            make("a_dir", "dir", false, 100),
+            make(".a_dir", "dir", true, 300),
+        ];
+
+        entries.sort_by(|a, b| compare_workspace_entries(WorkspaceSortOrder::Alpha, a, b));
+        let alpha_names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(
+            alpha_names,
+            vec![
+                "a_dir", "b_dir", ".a_dir", ".b_dir", "a_link", "b_file", ".b_file", ".z_link",
+            ]
+        );
+
+        entries.sort_by(|a, b| compare_workspace_entries(WorkspaceSortOrder::Recent, a, b));
+        let recent_names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(
+            recent_names,
+            vec![
+                "b_dir", "a_dir", ".b_dir", ".a_dir", "b_file", "a_link", ".z_link", ".b_file",
             ]
         );
     }

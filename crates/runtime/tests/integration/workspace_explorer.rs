@@ -182,7 +182,7 @@ async fn mkdir_upload_list_preview_download_and_delete_round_trip() {
     .await;
     assert_eq!(status, StatusCode::OK);
 
-    // 3. List root: directories first (`.agents`, `reports`), then files (`notes.txt`)
+    // 3. List root: normal directories (`reports`), then hidden directories (`.agents`), then files (`notes.txt`)
     let (status, root_list) =
         request_json(&app, Method::GET, "/api/agents/helios/workspace", None).await;
     assert_eq!(status, StatusCode::OK, "{root_list}");
@@ -200,8 +200,8 @@ async fn mkdir_upload_list_preview_download_and_delete_round_trip() {
     assert_eq!(
         summary,
         vec![
-            (".agents", "dir", true),
             ("reports", "dir", false),
+            (".agents", "dir", true),
             ("notes.txt", "file", false),
         ]
     );
@@ -933,5 +933,172 @@ async fn ui_workspace_file_preview_redacts_agent_vault_secrets() {
     assert!(
         html.contains("[REDACTED:API_SECRET_TOKEN]"),
         "SSR workspace preview must show redaction marker, got: {html}"
+    );
+}
+
+#[tokio::test]
+async fn workspace_lists_four_groups_in_alpha_and_recent_sort() {
+    use std::fs::{FileTimes, OpenOptions};
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let app = test_app(temp.path());
+
+    for dir in ["alpha_dir", "zeta_dir", ".a_dir", ".z_dir"] {
+        let (st, _) = request_json(
+            &app,
+            Method::POST,
+            "/api/agents/helios/workspace/mkdir",
+            Some(json!({ "path": dir })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+    }
+
+    for (path, content) in [
+        ("alpha_dir/old.txt", b"old dir file" as &[u8]),
+        ("zeta_dir/fresh.txt", b"fresh dir file"),
+        (".a_dir/old.txt", b"old hidden dir file"),
+        (".z_dir/fresh.txt", b"newest hidden dir file"),
+        ("alpha.txt", b"older root file"),
+        ("zeta.txt", b"newer root file"),
+        (".a_file", b"older hidden file"),
+        (".z_file", b"newest hidden file"),
+    ] {
+        let encoded = krewos_web::bootstrap::query_escape(path);
+        let (st, _) = upload_bytes(
+            &app,
+            &format!("/api/agents/helios/workspace/file?path={encoded}"),
+            content,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+    }
+
+    let helios_root = temp.path().join("helios");
+    let set_file_mtime = |rel: &str, secs: u64| {
+        let p = helios_root.join(rel);
+        let t = UNIX_EPOCH + Duration::from_secs(secs);
+        let times = FileTimes::new().set_modified(t);
+        let f = OpenOptions::new().write(true).open(&p).expect("open file");
+        f.set_times(times).expect("set file times");
+    };
+
+    set_file_mtime("alpha_dir/old.txt", 2_000_000_100);
+    set_file_mtime("zeta_dir/fresh.txt", 2_000_000_900);
+    set_file_mtime(".a_dir/old.txt", 2_000_000_150);
+    set_file_mtime(".z_dir/fresh.txt", 2_000_000_990);
+    set_file_mtime("alpha.txt", 2_000_000_200);
+    set_file_mtime("zeta.txt", 2_000_000_800);
+    set_file_mtime(".a_file", 2_000_000_250);
+    set_file_mtime(".z_file", 2_000_000_999);
+
+    let (st, alpha_list) =
+        request_json(&app, Method::GET, "/api/agents/helios/workspace", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let alpha_names: Vec<&str> = alpha_list["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        alpha_names,
+        vec![
+            "alpha_dir",
+            "zeta_dir",
+            ".a_dir",
+            ".z_dir",
+            "alpha.txt",
+            "zeta.txt",
+            ".a_file",
+            ".z_file",
+        ]
+    );
+
+    let (st, recent_list) = request_json(
+        &app,
+        Method::GET,
+        "/api/agents/helios/workspace?sort=recent",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let recent_names: Vec<&str> = recent_list["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        recent_names,
+        vec![
+            "zeta_dir",
+            "alpha_dir",
+            ".z_dir",
+            ".a_dir",
+            "zeta.txt",
+            "alpha.txt",
+            ".z_file",
+            ".a_file",
+        ]
+    );
+
+    let full_state = {
+        let store = SqliteStore::open(":memory:").expect("in-memory sqlite");
+        store.migrate().expect("migrate");
+        store.create_agent("Helios").expect("create helios");
+        RuntimeApiState::with_sqlite_store(RuntimeEventBus::new(), store)
+            .with_workspace_root(temp.path().to_path_buf())
+    };
+    let full_app = krewos_runtime::app_router(
+        leptos::config::LeptosOptions::builder()
+            .output_name("krewos")
+            .build(),
+        full_state,
+    );
+    let ui_resp = full_app
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/ui/workspace?agent=helios&sort=recent")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ui_resp.status(), StatusCode::OK);
+    let html = String::from_utf8(
+        ui_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+
+    let pos_dirs = html
+        .find("data-workspace-section=\"dirs\"")
+        .expect("dirs section");
+    let pos_hidden_dirs = html
+        .find("data-workspace-section=\"hidden-dirs\"")
+        .expect("hidden-dirs section");
+    let pos_files = html
+        .find("data-workspace-section=\"files\"")
+        .expect("files section");
+    let pos_hidden_files = html
+        .find("data-workspace-section=\"hidden-files\"")
+        .expect("hidden-files section");
+    assert!(
+        pos_dirs < pos_hidden_dirs && pos_hidden_dirs < pos_files && pos_files < pos_hidden_files,
+        "SSR HTML must order the 4 section headers cleanly: {html}"
+    );
+    assert_eq!(
+        html.matches("class=\"workspace__section-count\">2<")
+            .count(),
+        4,
+        "each of the 4 groups must display count 2: {html}"
     );
 }

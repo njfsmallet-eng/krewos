@@ -316,9 +316,67 @@
 .workspace__list {
   flex: 1 1 auto;
   margin: 0;
-  padding: 0.35rem;
+  padding: 0 0.35rem 0.45rem;
   list-style: none;
   overflow-y: auto;
+}
+
+.workspace__row--parent {
+  margin-top: 0.3rem;
+}
+
+.workspace__section-head {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  margin: 0.55rem 0 0.18rem;
+  padding: 0.34rem 0.55rem 0.24rem;
+  background: var(--bg-canvas);
+  font-size: 0.64rem;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: rgb(163 169 194 / 0.72);
+  user-select: none;
+}
+
+.workspace__list > .workspace__section-head:first-child,
+.workspace__row--parent + .workspace__section-head {
+  margin-top: 0;
+  padding-top: 0.42rem;
+}
+
+.workspace__section-sep {
+  opacity: 0.5;
+}
+
+.workspace__section-count {
+  font-variant-numeric: tabular-nums;
+  color: rgb(163 169 194 / 0.58);
+}
+
+.workspace__section-rule {
+  flex: 1 1 auto;
+  height: 1px;
+  margin-left: 0.2rem;
+  background: var(--border-subtle);
+}
+
+.workspace__section-head[data-workspace-section-hidden="true"] {
+  color: rgb(163 169 194 / 0.52);
+}
+
+.workspace__section-head[data-workspace-section-hidden="true"] .workspace__section-count {
+  color: rgb(163 169 194 / 0.44);
+}
+
+.workspace__section-head[data-workspace-section-hidden="true"] .workspace__section-rule {
+  height: 0;
+  background: none;
+  border-top: 1px dashed rgb(255 255 255 / 0.09);
 }
 
 .workspace__row {
@@ -364,7 +422,7 @@
   width: 1.35rem;
   height: 1.35rem;
   line-height: 0;
-  color: rgb(163 169 194 / 0.68);
+  color: rgb(186 192 214 / 0.72);
   transition: color 160ms var(--ease-out);
 }
 
@@ -377,24 +435,12 @@
 }
 
 .workspace__entry-glyph--dir .glyph__frame {
-  fill: rgb(255 255 255 / 0.04);
+  fill: none;
   transition: fill 160ms var(--ease-out);
 }
 
-.workspace__row:hover .workspace__glyph-slot,
-.workspace__entry:focus-visible .workspace__glyph-slot {
-  color: rgb(232 235 247 / 0.88);
-}
-
-.workspace__entry[data-chosen] .workspace__glyph-slot {
-  color: hsl(var(--sigil-hue, 200) 72% 70%);
-}
-
-.workspace__entry[data-chosen] .workspace__entry-glyph--dir .glyph__frame {
-  fill: hsl(var(--sigil-hue, 200) 75% 62% / 0.16);
-}
-
 .workspace__entry-main {
+  flex: 1 1 auto;
   display: flex;
   flex-direction: column;
   min-width: 0;
@@ -402,11 +448,12 @@
 
 .workspace__entry-name {
   font-size: 0.83rem;
-  font-weight: 500;
+  font-weight: 400;
   color: var(--ink);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  transition: color 160ms var(--ease-out);
 }
 
 .workspace__entry-meta {
@@ -415,6 +462,151 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  transition: opacity 160ms var(--ease-out);
+}
+
+/* Normal directories: tinted with the active agent's --sigil-hue, semibold name, hover chevron. */
+.workspace__entry--dir:not(.workspace__entry--parent) .workspace__glyph-slot {
+  color: hsl(var(--sigil-hue, 200) 72% 68% / 0.92);
+}
+
+.workspace__entry--dir:not(.workspace__entry--parent) .workspace__entry-glyph--dir .glyph__frame {
+  fill: hsl(var(--sigil-hue, 200) 74% 58% / 0.22);
+}
+
+.workspace__entry--dir:not(.workspace__entry--parent) .workspace__entry-name {
+  font-weight: 600;
+}
+
+.workspace__row:hover .workspace__entry--dir:not(.workspace__entry--parent) .workspace__glyph-slot,
+.workspace__entry--dir:not(.workspace__entry--parent):focus-visible .workspace__glyph-slot {
+  color: hsl(var(--sigil-hue, 200) 82% 76%);
+}
+
+.workspace__row:hover .workspace__entry--dir:not(.workspace__entry--parent) .workspace__entry-glyph--dir .glyph__frame,
+.workspace__entry--dir:not(.workspace__entry--parent):focus-visible .workspace__entry-glyph--dir .glyph__frame {
+  fill: hsl(var(--sigil-hue, 200) 78% 62% / 0.3);
+}
+
+.workspace__dir-chevron {
+  flex: 0 0 auto;
+  margin-left: auto;
+  padding-left: 0.25rem;
+  font-size: 1rem;
+  line-height: 1;
+  color: hsl(var(--sigil-hue, 200) 65% 72% / 0.75);
+  opacity: 0;
+  transform: translateX(-2px);
+  transition:
+    opacity 150ms var(--ease-out),
+    transform 150ms var(--ease-out),
+    color 150ms var(--ease-out);
+}
+
+.workspace__row:hover .workspace__dir-chevron,
+.workspace__entry:focus-visible .workspace__dir-chevron {
+  opacity: 0.8;
+  transform: translateX(0);
+}
+
+/* Parent `..` row stays neutral without fill. */
+.workspace__entry--parent .workspace__glyph-slot {
+  color: rgb(163 169 194 / 0.62);
+}
+
+.workspace__entry--parent .workspace__entry-name {
+  font-weight: 500;
+  color: var(--ink-dim);
+}
+
+.workspace__row:hover .workspace__entry--parent .workspace__glyph-slot,
+.workspace__entry--parent:focus-visible .workspace__glyph-slot,
+.workspace__row:hover .workspace__entry--parent .workspace__entry-name,
+.workspace__entry--parent:focus-visible .workspace__entry-name {
+  color: var(--ink);
+}
+
+/* Normal files: neutral outline at rest, brighter on hover, --sigil-hue accent when chosen. */
+.workspace__row:hover .workspace__entry--file .workspace__glyph-slot,
+.workspace__entry--file:focus-visible .workspace__glyph-slot {
+  color: rgb(232 235 247 / 0.92);
+}
+
+.workspace__entry[data-chosen] .workspace__glyph-slot {
+  color: hsl(var(--sigil-hue, 200) 76% 72%);
+}
+
+/* Hidden entries (ghost style): muted name/meta and dashed unfilled outline icons. */
+.workspace__row[data-workspace-entry-hidden="true"] .workspace__entry-name {
+  color: var(--ink-dim);
+}
+
+.workspace__row[data-workspace-entry-hidden="true"] .workspace__entry-meta {
+  opacity: 0.72;
+}
+
+.workspace__row[data-workspace-entry-hidden="true"] .workspace__entry--dir .workspace__glyph-slot {
+  color: hsl(var(--sigil-hue, 200) 48% 64% / 0.56);
+}
+
+.workspace__row[data-workspace-entry-hidden="true"] .workspace__entry--dir .workspace__entry-glyph--dir .glyph__frame {
+  fill: none;
+  stroke-dasharray: 2.4 1.8;
+  stroke-linecap: round;
+}
+
+.workspace__row[data-workspace-entry-hidden="true"] .workspace__entry--dir .workspace__entry-name {
+  font-weight: 500;
+}
+
+.workspace__row[data-workspace-entry-hidden="true"] .workspace__dir-chevron {
+  color: var(--ink-dim);
+}
+
+.workspace__row[data-workspace-entry-hidden="true"] .workspace__entry--file .workspace__glyph-slot {
+  color: rgb(163 169 194 / 0.44);
+}
+
+.workspace__row[data-workspace-entry-hidden="true"] .workspace__entry--file .workspace__entry-glyph--file .glyph__frame {
+  fill: none;
+  stroke-dasharray: 2.4 1.8;
+  stroke-linecap: round;
+}
+
+.workspace__row[data-workspace-entry-hidden="true"] .workspace__entry--file .workspace__entry-glyph--file .glyph__horizon {
+  opacity: 0.7;
+}
+
+/* Restore full legibility on hover/focus/selection while preserving dashed ghost outlines. */
+.workspace__row[data-workspace-entry-hidden="true"]:hover .workspace__entry-name,
+.workspace__row[data-workspace-entry-hidden="true"] .workspace__entry:focus-visible .workspace__entry-name,
+.workspace__row[data-workspace-entry-hidden="true"] .workspace__entry[data-chosen] .workspace__entry-name {
+  color: var(--ink);
+}
+
+.workspace__row[data-workspace-entry-hidden="true"]:hover .workspace__entry-meta,
+.workspace__row[data-workspace-entry-hidden="true"] .workspace__entry:focus-visible .workspace__entry-meta,
+.workspace__row[data-workspace-entry-hidden="true"] .workspace__entry[data-chosen] .workspace__entry-meta {
+  opacity: 1;
+}
+
+.workspace__row[data-workspace-entry-hidden="true"]:hover .workspace__entry--dir .workspace__glyph-slot,
+.workspace__row[data-workspace-entry-hidden="true"] .workspace__entry--dir:focus-visible .workspace__glyph-slot {
+  color: hsl(var(--sigil-hue, 200) 68% 70% / 0.88);
+}
+
+.workspace__row[data-workspace-entry-hidden="true"]:hover .workspace__entry--dir .workspace__entry-glyph--dir .glyph__frame,
+.workspace__row[data-workspace-entry-hidden="true"] .workspace__entry--dir:focus-visible .workspace__entry-glyph--dir .glyph__frame {
+  fill: none;
+}
+
+.workspace__row[data-workspace-entry-hidden="true"]:hover .workspace__entry--file .workspace__glyph-slot,
+.workspace__row[data-workspace-entry-hidden="true"] .workspace__entry--file:focus-visible .workspace__glyph-slot {
+  color: rgb(232 235 247 / 0.82);
+}
+
+.workspace__row[data-workspace-entry-hidden="true"] .workspace__entry[data-chosen] .workspace__glyph-slot {
+  color: hsl(var(--sigil-hue, 200) 76% 72%);
 }
 
 .workspace__row-actions {
