@@ -32,8 +32,21 @@ class MockElement {
 
   appendChild(child) {
     child.parentNode = this;
+    child._doc = this._doc;
     this.children.push(child);
     return child;
+  }
+
+  get childNodes() {
+    return this.children;
+  }
+
+  replaceChildren(...nodes) {
+    for (const c of this.children) c.parentNode = null;
+    this.children = [];
+    for (const n of nodes) {
+      if (n) this.appendChild(n);
+    }
   }
 
   getAttribute(name) {
@@ -203,32 +216,6 @@ function matchesSimpleSelector(el, selector) {
   return true;
 }
 
-class MockCanvas extends MockElement {
-  constructor(attrs = {}, rect = null) {
-    super("canvas", attrs, rect);
-    this.width = 0;
-    this.height = 0;
-  }
-  getContext() {
-    return {
-      font: "",
-      fillStyle: "",
-      strokeStyle: "",
-      lineWidth: 1,
-      globalAlpha: 1,
-      textBaseline: "top",
-      save() {},
-      restore() {},
-      scale() {},
-      clearRect() {},
-      fillRect() {},
-      strokeRect() {},
-      fillText() {},
-      measureText: () => ({ width: 7 }),
-    };
-  }
-}
-
 class MockTextArea extends MockElement {
   constructor(attrs = {}, rect = null) {
     super("textarea", attrs, rect);
@@ -240,6 +227,86 @@ class MockDetails extends MockElement {
     super("details", attrs, rect);
   }
 }
+
+class MockXtermTerminal {
+  constructor(opts = {}) {
+    this.opts = opts;
+    this.cols = 80;
+    this.rows = 24;
+    this.unicode = { activeVersion: "6" };
+    this.parser = {
+      registerCsiHandler: () => ({ dispose() {} }),
+    };
+    this.focusCount = 0;
+    this.disposed = false;
+    this._selection = "";
+    this._customKeyHandler = null;
+    this._onData = null;
+    this._onResize = null;
+    this._host = null;
+    this._textarea = null;
+  }
+  loadAddon() {}
+  registerCsiHandler() {
+    return { dispose() {} };
+  }
+  attachCustomKeyEventHandler(fn) {
+    this._customKeyHandler = fn;
+  }
+  onData(fn) {
+    this._onData = fn;
+    return { dispose() {} };
+  }
+  onResize(fn) {
+    this._onResize = fn;
+    return { dispose() {} };
+  }
+  open(host) {
+    this._host = host;
+    this._textarea = new MockTextArea({ class: "xterm-helper-textarea" }, host._rect);
+    host.appendChild(this._textarea);
+  }
+  focus() {
+    this.focusCount += 1;
+    if (this._textarea) this._textarea.focus();
+  }
+  hasSelection() {
+    return this._selection.length > 0;
+  }
+  getSelection() {
+    return this._selection;
+  }
+  clearSelection() {
+    this._selection = "";
+  }
+  write(_data, cb) {
+    if (typeof cb === "function") cb();
+  }
+  reset() {}
+  dispose() {
+    this.disposed = true;
+  }
+  simulateKey(event) {
+    if (this._customKeyHandler && this._customKeyHandler(event) === false) {
+      return;
+    }
+    if (
+      event.type === "keydown" &&
+      (event.ctrlKey || event.metaKey) &&
+      !event.altKey &&
+      String(event.key || "").toLowerCase() === "c" &&
+      this._onData
+    ) {
+      this._onData("\x03");
+    }
+  }
+}
+
+class MockFitAddon {
+  fit() {}
+}
+
+class MockUnicode11Addon {}
 
 function createHarnessEnv() {
   const docListeners = [];
@@ -295,6 +362,10 @@ function createHarnessEnv() {
       "data-terminal-agent": "ash",
       "data-terminal-active-tab": "main",
       "data-terminal-active-input-path": "/api/agents/ash/terminal/tabs/main/input",
+      "data-terminal-active-ws-path": "/api/agents/ash/terminal/tabs/main/ws",
+      "data-xterm-module": "/vendor/xterm-6.0.0/xterm.mjs",
+      "data-xterm-fit-module": "/vendor/xterm-6.0.0/addon-fit.mjs",
+      "data-xterm-unicode-module": "/vendor/xterm-6.0.0/addon-unicode11.mjs",
       "data-terminal-hue": "195",
     },
     splitRect,
@@ -304,13 +375,12 @@ function createHarnessEnv() {
     { class: "terminal__viewport", "data-terminal-viewport": "" },
     { left: 220, top: 52, right: 1020, bottom: 900, width: 800, height: 848 },
   );
-  const terminalCanvas = new MockCanvas(
-    { class: "terminal__canvas", "data-terminal-canvas": "" },
+  const terminalXtermHost = new MockElement(
+    "div",
+    { class: "terminal__xterm-host", "data-terminal-xterm-host": "" },
     { left: 220, top: 52, right: 1020, bottom: 900, width: 800, height: 848 },
   );
-  const terminalKeySink = new MockTextArea({ class: "terminal__key-sink", "data-terminal-key-sink": "" });
-  terminalViewport.appendChild(terminalCanvas);
-  terminalViewport.appendChild(terminalKeySink);
+  terminalViewport.appendChild(terminalXtermHost);
   const terminalDrawer = new MockElement(
     "aside",
     { class: "terminal__drawer", "data-terminal-drawer": "" },
@@ -548,9 +618,33 @@ function createHarnessEnv() {
     HTMLDetailsElement: MockDetails,
     HTMLInputElement: class {},
     HTMLFormElement: class {},
+    WebSocket: class MockWebSocket {
+      constructor(url) {
+        this.url = url;
+        this.readyState = 1;
+        this.binaryType = "arraybuffer";
+        this.onopen = null;
+        this.onmessage = null;
+        this.onerror = null;
+        this.onclose = null;
+      }
+      send(data) {
+        if (data instanceof Uint8Array && data.length > 0 && data[0] === 0) {
+          ptyInputs.push(Buffer.from(data.subarray(1)).toString("utf8"));
+        }
+      }
+      close() {
+        this.readyState = 3;
+      }
+    },
     CSS: window.CSS,
     document,
     window,
+    __krewosXtermLoader: async () => ({
+      Terminal: MockXtermTerminal,
+      FitAddon: MockFitAddon,
+      Unicode11Addon: MockUnicode11Addon,
+    }),
     navigator: {
       clipboard: {
         async writeText(text) {
@@ -602,7 +696,7 @@ function createHarnessEnv() {
 
   vm.createContext(sandbox);
   vm.runInContext(
-    `(function () {\n"use strict";\n${combined}\nif (typeof wireDialogBackdropGuard === "function") wireDialogBackdropGuard();\nwireLightbox();\nwireGenesis();\nwireCircles();\nwireWorkspace();\nwireBrowser();\nwireRoutines();\nwireVault();\nwireTerminal();\nwirePermissions();\nwireDiff();\nglobalThis.__test = { getOrSeedScreen, selectedTerminalText };\n})();`,
+    `(function () {\n"use strict";\n${combined}\nif (typeof wireDialogBackdropGuard === "function") wireDialogBackdropGuard();\nwireLightbox();\nwireGenesis();\nwireCircles();\nwireWorkspace();\nwireBrowser();\nwireRoutines();\nwireVault();\nwireTerminal();\nwirePermissions();\nwireDiff();\nglobalThis.__test = { mountActiveTerminalSession, getActiveSession: () => activeTerminalSession };\n})();`,
     sandbox,
   );
 
@@ -616,8 +710,7 @@ function createHarnessEnv() {
     terminalBtn,
     signOutBtn,
     terminalDialog,
-    terminalCanvas,
-    terminalKeySink,
+    terminalXtermHost,
     terminalExecCode,
     workspace,
     browser,
@@ -637,17 +730,17 @@ function createHarnessEnv() {
   };
 }
 
-// 1. Terminal right-to-left canvas selection released outside over left Meridian sidebar
+// 1. Terminal right-to-left xterm selection released outside over left Meridian sidebar
 {
   const env = createHarnessEnv();
   env.terminalDialog.showModal();
-  const screen = env.sandbox.__test.getOrSeedScreen("ash", "main");
-  screen.seeded = true;
-  screen.feedText("  160 20007     20   0   7852   6016   3200 S   0.0  0.0   0:00.01 bash");
+  await env.sandbox.__test.mountActiveTerminalSession();
+  const session = env.sandbox.__test.getActiveSession();
+  session.term._selection = "160 20007";
 
-  // Start right-to-left drag on the PTY canvas (`x=310, y=62` -> col 11) and drag outside left (`x=90, y=62`)
-  await env.dispatchDoc("pointerdown", { target: env.terminalCanvas, clientX: 310, clientY: 62, buttons: 1 });
-  await env.dispatchDoc("mousedown", { target: env.terminalCanvas, clientX: 310, clientY: 62, buttons: 1 });
+  // Start right-to-left drag on the PTY xterm host (`x=310, y=62`) and drag outside left (`x=90, y=62`)
+  await env.dispatchDoc("pointerdown", { target: env.terminalXtermHost, clientX: 310, clientY: 62, buttons: 1 });
+  await env.dispatchDoc("mousedown", { target: env.terminalXtermHost, clientX: 310, clientY: 62, buttons: 1 });
 
   // Moving across the left Meridian sidebar with button held must NOT light up sidebar hover/pointer
   await env.dispatchDoc("pointermove", { target: env.terminalDialog, clientX: 90, clientY: 400, buttons: 1 });
@@ -668,16 +761,18 @@ function createHarnessEnv() {
   await env.dispatchWin("mouseup", { target: env.terminalDialog, clientX: 90, clientY: 400, buttons: 0 });
   await env.dispatchDoc("click", { target: env.terminalDialog, clientX: 90, clientY: 400 });
 
-  assert.equal(env.terminalDialog.open, true, "releasing a right-to-left canvas drag outside Terminal must keep Terminal open");
+  assert.equal(env.terminalDialog.open, true, "releasing a right-to-left xterm drag outside Terminal must keep Terminal open");
   assert.equal(env.explorerBtn.clickCount, 0, "releasing a drag over Explorer sidebar button must not activate Explorer");
   assert.equal(
-    env.sandbox.__test.selectedTerminalText(screen),
+    session.term.getSelection(),
     "160 20007",
-    "terminal canvas selection must remain intact after releasing outside the panel",
+    "terminal xterm selection must remain intact after releasing outside the panel",
   );
 
-  // Pressing Ctrl+C copies the selection to clipboard instead of sending SIGINT
-  await env.dispatchDoc("keydown", { key: "c", ctrlKey: true });
+  // Pressing Ctrl+C copies the xterm selection to clipboard instead of sending SIGINT
+  const keyEvt = { key: "c", ctrlKey: true, type: "keydown", preventDefault() { this.defaultPrevented = true; }, defaultPrevented: false };
+  session.term.simulateKey(keyEvt);
+  await env.dispatchDoc("keydown", keyEvt);
   assert.deepEqual(env.copiedTexts, ["160 20007"], "Ctrl+C must copy the preserved terminal selection");
   assert.deepEqual(env.ptyInputs, [], "Ctrl+C with a terminal selection must not send SIGINT");
 }
@@ -688,8 +783,8 @@ function createHarnessEnv() {
   env.terminalDialog.showModal();
   await env.dispatchDoc("pointerdown", { target: env.terminalDialog, clientX: 90, clientY: 400, buttons: 1 });
   await env.dispatchDoc("mousedown", { target: env.terminalDialog, clientX: 90, clientY: 400, buttons: 1 });
-  await env.dispatchDoc("pointerup", { target: env.terminalCanvas, clientX: 350, clientY: 400, buttons: 0 });
-  await env.dispatchDoc("mouseup", { target: env.terminalCanvas, clientX: 350, clientY: 400, buttons: 0 });
+  await env.dispatchDoc("pointerup", { target: env.terminalXtermHost, clientX: 350, clientY: 400, buttons: 0 });
+  await env.dispatchDoc("mouseup", { target: env.terminalXtermHost, clientX: 350, clientY: 400, buttons: 0 });
   await env.dispatchDoc("click", { target: env.terminalDialog, clientX: 350, clientY: 400 });
 
   assert.equal(env.terminalDialog.open, true, "pressing on backdrop and releasing inside panel must keep panel open");
@@ -744,12 +839,12 @@ function createHarnessEnv() {
   assert.equal(env.genesis.dlg.open, true, "round-trip drag returning to start pixel must keep modal open");
 
   // pointercancel or window blur during drag must fail closed (never close on subsequent trusted click)
-  await env.dispatchDoc("pointerdown", { target: env.terminalCanvas, clientX: 310, clientY: 62, buttons: 1 });
-  await env.dispatchDoc("pointercancel", { target: env.terminalCanvas });
+  await env.dispatchDoc("pointerdown", { target: env.terminalXtermHost, clientX: 310, clientY: 62, buttons: 1 });
+  await env.dispatchDoc("pointercancel", { target: env.terminalXtermHost });
   await env.dispatchDoc("click", { target: env.terminalDialog, clientX: 90, clientY: 400, isTrusted: true });
   assert.equal(env.terminalDialog.open, true, "pointercancel during drag must fail closed and keep panel open");
 
-  await env.dispatchDoc("pointerdown", { target: env.terminalCanvas, clientX: 310, clientY: 62, buttons: 1 });
+  await env.dispatchDoc("pointerdown", { target: env.terminalXtermHost, clientX: 310, clientY: 62, buttons: 1 });
   await env.dispatchWin("blur", {});
   await env.dispatchDoc("click", { target: env.terminalDialog, clientX: 90, clientY: 400, isTrusted: true });
   assert.equal(env.terminalDialog.open, true, "window blur during drag must fail closed and keep panel open");
@@ -763,7 +858,9 @@ function createHarnessEnv() {
 {
   const env = createHarnessEnv();
   env.terminalDialog.showModal();
-  env.terminalKeySink.focusCount = 0;
+  await env.sandbox.__test.mountActiveTerminalSession();
+  const session = env.sandbox.__test.getActiveSession();
+  session.term.focusCount = 0;
   env.document.activeElement = env.terminalExecCode;
 
   env.selectionState.isCollapsed = false;
@@ -777,22 +874,26 @@ function createHarnessEnv() {
 
   assert.equal(env.terminalDialog.open, true, "releasing Agent Activity selection outside Terminal must keep Terminal open");
   assert.equal(
-    env.terminalKeySink.focusCount,
+    session.term.focusCount,
     0,
-    "click after DOM text selection in Agent Activity must not steal focus to PTY textarea",
+    "click after DOM text selection in Agent Activity must not steal focus to xterm",
   );
 
   await env.dispatchDoc("keydown", { key: "Control", ctrlKey: true });
-  assert.equal(env.terminalKeySink.focusCount, 0, "pressing Control while Agent Activity text is selected must not focus PTY textarea");
+  assert.equal(session.term.focusCount, 0, "pressing Control while Agent Activity text is selected must not focus xterm");
 
-  const copyEvt = await env.dispatchDoc("keydown", { key: "c", ctrlKey: true });
+  const copyEvt = { key: "c", ctrlKey: true, type: "keydown", preventDefault() { this.defaultPrevented = true; }, defaultPrevented: false };
+  session.term.simulateKey(copyEvt);
+  await env.dispatchDoc("keydown", copyEvt);
   assert.equal(copyEvt.defaultPrevented, false, "Ctrl+C with DOM selection in Agent Activity must allow native copy");
   assert.deepEqual(env.ptyInputs, [], "Ctrl+C with DOM selection in Agent Activity must not send SIGINT to PTY");
 
-  // Clicking back into PTY viewport clears stale DOM selection and restores normal Ctrl+C -> SIGINT
-  await env.dispatchDoc("mousedown", { target: env.terminalCanvas, clientX: 300, clientY: 200, buttons: 1 });
-  assert.equal(env.selectionState.removeAllRangesCount, 1, "clicking PTY canvas must clear stale DOM selection");
-  await env.dispatchDoc("keydown", { key: "c", ctrlKey: true });
+  // Clicking back into PTY xterm host clears stale DOM selection and restores normal Ctrl+C -> SIGINT
+  await env.dispatchDoc("mousedown", { target: env.terminalXtermHost, clientX: 300, clientY: 200, button: 0, buttons: 1 });
+  assert.equal(env.selectionState.removeAllRangesCount, 1, "clicking PTY host must clear stale DOM selection");
+  const sigintEvt = { key: "c", ctrlKey: true, type: "keydown", preventDefault() { this.defaultPrevented = true; }, defaultPrevented: false };
+  session.term.simulateKey(sigintEvt);
+  await env.dispatchDoc("keydown", sigintEvt);
   assert.deepEqual(env.ptyInputs, ["\x03"], "Ctrl+C after clearing selection must send SIGINT to PTY");
 }
 

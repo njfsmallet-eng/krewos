@@ -374,6 +374,10 @@ async fn protect(State(auth): State<Arc<AuthService>>, request: Request, next: N
                 | krewos_web::meridian::MONO_FONT_PATH
                 | krewos_web::orrery::THREE_MODULE_PATH
                 | krewos_web::orrery::THREE_CORE_PATH
+                | krewos_web::terminal::XTERM_MODULE_PATH
+                | krewos_web::terminal::XTERM_FIT_PATH
+                | krewos_web::terminal::XTERM_UNICODE11_PATH
+                | krewos_web::terminal::XTERM_CSS_PATH
                 | krewos_web::shell_progressive::SHELL_PROGRESSIVE_SCRIPT_PATH
         ) && *request.method() == Method::GET)
     {

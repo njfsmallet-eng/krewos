@@ -1526,3 +1526,82 @@ async fn get_ui_terminal_includes_initial_prompt_on_slow_bashrc_without_enter() 
         "expected initial GET /ui/terminal buffer to contain `~ $` prompt without pressing Enter, got: {screen:?}"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn terminal_websocket_streams_live_pty_prompt_input_and_output() {
+    use futures::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message as WsMsg;
+
+    let (state, _dir) = test_state_with_terminal();
+    let helios_id = create_agent_in_store(&state, "Helios").await;
+
+    let leptos_opts = leptos::config::LeptosOptions::builder()
+        .output_name("krewos")
+        .build();
+    let app = app_router(leptos_opts, state.clone());
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("local addr");
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    // Trigger SSR fragment once so the `main` PTY shell is spawned before attaching WebSocket.
+    let client = reqwest::Client::new();
+    let ui_resp = client
+        .get(format!(
+            "http://{addr}/ui/terminal?agent={helios_id}&tab=main"
+        ))
+        .send()
+        .await
+        .expect("ui terminal");
+    assert_eq!(ui_resp.status(), StatusCode::OK);
+
+    let ws_url = format!("ws://{addr}/api/agents/{helios_id}/terminal/tabs/main/ws");
+    let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url)
+        .await
+        .expect("connect terminal ws");
+
+    let meta_msg = ws.next().await.expect("meta").expect("ws ok");
+    let WsMsg::Text(meta_txt) = meta_msg else {
+        panic!("expected meta text frame, got {meta_msg:?}");
+    };
+    let meta: Value = serde_json::from_str(&meta_txt).expect("meta json");
+    assert_eq!(meta["type"], "meta");
+
+    let snap_msg = ws.next().await.expect("snapshot").expect("ws ok");
+    let WsMsg::Binary(snap) = snap_msg else {
+        panic!("expected binary snapshot frame, got {snap_msg:?}");
+    };
+    assert_eq!(snap.first().copied(), Some(0x01));
+
+    let mut payload = vec![0x00_u8];
+    payload.extend_from_slice(b"printf 'ws-live-ok\\n'\n");
+    ws.send(WsMsg::Binary(payload))
+        .await
+        .expect("send pty input");
+
+    let mut collected = String::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline && !collected.contains("ws-live-ok") {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(remaining, ws.next()).await {
+            Ok(Some(Ok(WsMsg::Binary(frame))))
+                if matches!(frame.first().copied(), Some(0x00 | 0x01)) =>
+            {
+                collected.push_str(&String::from_utf8_lossy(&frame[1..]));
+            }
+            Ok(Some(Ok(_))) => {}
+            _ => break,
+        }
+    }
+    assert!(
+        collected.contains("ws-live-ok"),
+        "expected live PTY WebSocket stream to contain command output, got: {collected:?}"
+    );
+
+    server_task.abort();
+}

@@ -60,6 +60,7 @@ pub fn shell(_options: leptos::config::LeptosOptions) -> impl IntoView {
                 />
                 <link rel="modulepreload" href=orrery::THREE_MODULE_PATH/>
                 <link rel="modulepreload" href=orrery::THREE_CORE_PATH/>
+                <link rel="stylesheet" href=terminal::XTERM_CSS_PATH/>
                 <noscript><style>{orrery::ORRERY_LOADER_NOSCRIPT_CSS}</style></noscript>
                 <MetaTags/>
             </head>

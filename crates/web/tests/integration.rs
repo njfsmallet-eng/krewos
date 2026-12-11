@@ -72,3 +72,5 @@ mod vault_console_ssr;
 mod whispers_ssr;
 #[path = "integration/workspace_explorer_ssr.rs"]
 mod workspace_explorer_ssr;
+#[path = "integration/xterm_vendor.rs"]
+mod xterm_vendor;

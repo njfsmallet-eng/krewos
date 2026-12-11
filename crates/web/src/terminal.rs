@@ -2,8 +2,8 @@
 //! and `/ui/terminal` HTML fragment.
 //!
 //! Styled as an Obsidian Glass Console tinted with the selected agent's `--sigil-hue`, combining:
-//! 1. Multi-tab persistent PTY shells (`main`, `+`, rename, close) rendered on a HiDPI VT100/xterm
-//!    2D canvas (`[data-terminal-canvas]`) with a screen-reader/no-JS `<pre>` fallback.
+//! 1. Multi-tab persistent PTY shells (`main`, `+`, rename, close) rendered via vendored
+//!    `@xterm/xterm` (`[data-terminal-xterm-host]`) with a screen-reader/no-JS `<pre>` fallback.
 //! 2. Synchronized **"Agent Activity"** split drawer (`[data-terminal-drawer]`) streaming live
 //!    `shell_exec` runs with `Stop (Ctrl+C)` and recent run history.
 
@@ -16,6 +16,22 @@ use crate::ssr_render::ssr_render_to_html;
 
 /// Fragment route returning `.terminal__console` for an agent and its active PTY tab.
 pub const UI_TERMINAL_PATH: &str = "/ui/terminal";
+
+/// Vendored `@xterm/xterm` + addons in `assets/vendor/xterm/` (MIT, see `LICENSE*` there).
+pub const XTERM_VERSION: &str = "6.0.0";
+pub const XTERM_FIT_VERSION: &str = "0.11.0";
+pub const XTERM_UNICODE11_VERSION: &str = "0.9.0";
+
+pub const XTERM_MODULE_PATH: &str = "/vendor/xterm-6.0.0/xterm.mjs";
+pub const XTERM_FIT_PATH: &str = "/vendor/xterm-6.0.0/addon-fit.mjs";
+pub const XTERM_UNICODE11_PATH: &str = "/vendor/xterm-6.0.0/addon-unicode11.mjs";
+pub const XTERM_CSS_PATH: &str = "/vendor/xterm-6.0.0/xterm.css";
+
+pub const XTERM_MODULE_JS: &str = include_str!("../assets/vendor/xterm/xterm.mjs");
+pub const XTERM_FIT_JS: &str = include_str!("../assets/vendor/xterm/addon-fit.mjs");
+pub const XTERM_UNICODE11_JS: &str = include_str!("../assets/vendor/xterm/addon-unicode11.mjs");
+pub const XTERM_CSS: &str = include_str!("../assets/vendor/xterm/xterm.css");
+pub const XTERM_LICENSE: &str = include_str!("../assets/vendor/xterm/LICENSE");
 
 /// Maximum persistent PTY tabs per agent.
 pub const MAX_TERMINAL_TABS_PER_AGENT: usize = 6;
@@ -39,6 +55,14 @@ pub fn terminal_tab_item_api_path(agent_id: &str, tab_id: &str) -> String {
 pub fn terminal_tab_input_api_path(agent_id: &str, tab_id: &str) -> String {
     format!(
         "/api/agents/{}/terminal/tabs/{}/input",
+        query_escape(agent_id),
+        query_escape(tab_id)
+    )
+}
+
+pub fn terminal_tab_ws_api_path(agent_id: &str, tab_id: &str) -> String {
+    format!(
+        "/api/agents/{}/terminal/tabs/{}/ws",
         query_escape(agent_id),
         query_escape(tab_id)
     )
@@ -138,6 +162,7 @@ fn render_terminal_tab_pill(
     let tab_cwd = tab.cwd.clone();
     let item_path = terminal_tab_item_api_path(agent_id, &tab.id);
     let input_path = terminal_tab_input_api_path(agent_id, &tab.id);
+    let ws_path = terminal_tab_ws_api_path(agent_id, &tab.id);
 
     view! {
         <div
@@ -147,6 +172,7 @@ fn render_terminal_tab_pill(
             data-terminal-tab-id=group_tab_id
             data-terminal-tab-path=item_path
             data-terminal-tab-input-path=input_path
+            data-terminal-tab-ws-path=ws_path
             data-terminal-tab-seq=tab.seq.to_string()
             data-terminal-tab-buffer=tab.buffer_b64.clone()
             data-terminal-tab-cwd=tab_cwd
@@ -357,6 +383,7 @@ pub fn terminal_console(
     let tabs_api = terminal_tabs_api_path(&agent_id);
     let active_item_api = terminal_tab_item_api_path(&agent_id, &active_tab_id);
     let active_input_api = terminal_tab_input_api_path(&agent_id, &active_tab_id);
+    let active_ws_api = terminal_tab_ws_api_path(&agent_id, &active_tab_id);
 
     view! {
         <div
@@ -371,6 +398,10 @@ pub fn terminal_console(
             data-terminal-tabs-path=tabs_api
             data-terminal-active-item-path=active_item_api
             data-terminal-active-input-path=active_input_api
+            data-terminal-active-ws-path=active_ws_api
+            data-xterm-module=XTERM_MODULE_PATH
+            data-xterm-fit-module=XTERM_FIT_PATH
+            data-xterm-unicode-module=XTERM_UNICODE11_PATH
             style=console_style
         >
             <div class="terminal__body">
@@ -431,20 +462,10 @@ pub fn terminal_console(
                         role="application"
                         aria-label="Interactive terminal screen"
                     >
-                        <canvas
-                            class="terminal__canvas"
-                            data-terminal-canvas
-                        ></canvas>
-                        <textarea
-                            class="terminal__key-sink"
-                            data-terminal-key-sink
-                            autocapitalize="off"
-                            autocomplete="off"
-                            autocorrect="off"
-                            spellcheck="false"
-                            tabindex="-1"
-                            aria-label="Terminal keyboard input"
-                        ></textarea>
+                        <div
+                            class="terminal__xterm-host"
+                            data-terminal-xterm-host
+                        ></div>
                         <pre
                             class="terminal__screen-fallback sr-only"
                             data-terminal-screen-fallback

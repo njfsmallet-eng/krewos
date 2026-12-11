@@ -10,6 +10,8 @@
 //!   with `VaultRedactor` scrubbing on all terminal outputs returned to the model.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::fmt::Write as _;
+use std::num::NonZeroU16;
 use std::path::{Component, Path};
 #[cfg(any(unix, test))]
 use std::sync::atomic::AtomicBool;
@@ -21,6 +23,7 @@ use axum::{
     Json,
     body::Bytes,
     extract::State,
+    extract::ws::{Message, WebSocket, WebSocketUpgrade},
     http::StatusCode,
     response::{IntoResponse, Response},
 };
@@ -54,6 +57,11 @@ pub const TERMINAL_TOOL_AUDIT_TOKEN: &str = "audit-terminal";
 
 pub const MAX_PTY_TABS_PER_AGENT: usize = 6;
 pub const PTY_RINGBUFFER_MAX_BYTES: usize = 64 * 1024;
+pub const PTY_VT100_SCROLLBACK_LINES: usize = 2000;
+const PTY_WS_STREAM_CAPACITY: usize = 4096;
+const PTY_WS_FRAME_TAG_OUTPUT: u8 = 0x00;
+const PTY_WS_FRAME_TAG_SNAPSHOT: u8 = 0x01;
+const PTY_RECENT_TAIL_MAX_BYTES: usize = 8192;
 pub const MAX_TERMINAL_INPUT_BYTES: usize = 64 * 1024;
 pub const MAX_EXEC_HISTORY_PER_AGENT: usize = 12;
 pub const DEFAULT_PTY_COLS: u16 = 100;
@@ -167,23 +175,390 @@ pub struct TerminalInputBody {
     pub data: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+pub enum PtyStreamFrame {
+    Output { seq: u64, bytes: Arc<[u8]> },
+    Exited,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeyProtoParseState {
+    Ground,
+    Esc,
+    Csi,
+    Osc,
+    OscEsc,
+    Charset,
+    StringIgnore,
+    StringIgnoreEsc,
+}
+
+const KITTY_SUPPORTED_FLAGS_MASK: u8 = 1 | 8;
+const KITTY_KEY_STACK_MAX: usize = 32;
+
+/// Tracks Kitty keyboard protocol (`CSI > flags u`, `CSI < n u`, `CSI = flags;mode u`) and
+/// `modifyOtherKeys` (`CSI > 4 ; level m`) across main/alternate screens so reconnecting clients
+/// receive exact protocol restoration after a `vt100` snapshot.
+#[derive(Debug, Clone)]
+struct KeyboardProtocolState {
+    parse_state: KeyProtoParseState,
+    csi_buf: String,
+    use_alt: bool,
+    main_kitty_stack: Vec<u8>,
+    alt_kitty_stack: Vec<u8>,
+    modify_other_keys: u8,
+}
+
+impl Default for KeyboardProtocolState {
+    fn default() -> Self {
+        Self {
+            parse_state: KeyProtoParseState::Ground,
+            csi_buf: String::new(),
+            use_alt: false,
+            main_kitty_stack: Vec::new(),
+            alt_kitty_stack: Vec::new(),
+            modify_other_keys: 0,
+        }
+    }
+}
+
+impl KeyboardProtocolState {
+    fn active_stack_mut(&mut self) -> &mut Vec<u8> {
+        if self.use_alt {
+            &mut self.alt_kitty_stack
+        } else {
+            &mut self.main_kitty_stack
+        }
+    }
+
+    fn feed(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            match self.parse_state {
+                KeyProtoParseState::Ground => {
+                    if b == 0x1b {
+                        self.parse_state = KeyProtoParseState::Esc;
+                    }
+                }
+                KeyProtoParseState::Esc => match b {
+                    b'[' => {
+                        self.parse_state = KeyProtoParseState::Csi;
+                        self.csi_buf.clear();
+                    }
+                    b']' => {
+                        self.parse_state = KeyProtoParseState::Osc;
+                    }
+                    b'(' | b')' => {
+                        self.parse_state = KeyProtoParseState::Charset;
+                    }
+                    b'P' | b'_' | b'^' | b'X' => {
+                        self.parse_state = KeyProtoParseState::StringIgnore;
+                    }
+                    b'c' => {
+                        self.main_kitty_stack.clear();
+                        self.alt_kitty_stack.clear();
+                        self.use_alt = false;
+                        self.modify_other_keys = 0;
+                        self.parse_state = KeyProtoParseState::Ground;
+                    }
+                    _ => {
+                        self.parse_state = KeyProtoParseState::Ground;
+                    }
+                },
+                KeyProtoParseState::Charset => {
+                    self.parse_state = KeyProtoParseState::Ground;
+                }
+                KeyProtoParseState::Csi => {
+                    if (0x40..=0x7e).contains(&b) {
+                        self.handle_csi(b as char);
+                        self.parse_state = KeyProtoParseState::Ground;
+                    } else if b == 0x18 || b == 0x1a {
+                        self.parse_state = KeyProtoParseState::Ground;
+                    } else if b == 0x1b {
+                        self.parse_state = KeyProtoParseState::Esc;
+                    } else if self.csi_buf.len() < 64 {
+                        self.csi_buf.push(b as char);
+                    } else {
+                        self.parse_state = KeyProtoParseState::Ground;
+                    }
+                }
+                KeyProtoParseState::Osc => {
+                    if b == 0x07 || b == 0x18 || b == 0x1a {
+                        self.parse_state = KeyProtoParseState::Ground;
+                    } else if b == 0x1b {
+                        self.parse_state = KeyProtoParseState::OscEsc;
+                    }
+                }
+                KeyProtoParseState::OscEsc | KeyProtoParseState::StringIgnoreEsc => {
+                    self.parse_state = KeyProtoParseState::Ground;
+                }
+                KeyProtoParseState::StringIgnore => {
+                    if b == 0x18 || b == 0x1a {
+                        self.parse_state = KeyProtoParseState::Ground;
+                    } else if b == 0x1b {
+                        self.parse_state = KeyProtoParseState::StringIgnoreEsc;
+                    }
+                }
+            }
+        }
+    }
+
+    fn handle_csi(&mut self, final_char: char) {
+        let raw = self.csi_buf.as_str();
+        let (prefix, body) = match raw.chars().next() {
+            Some(c @ ('?' | '>' | '<' | '=')) => (Some(c), &raw[1..]),
+            _ => (None, raw),
+        };
+        let params: Vec<u16> = if body.is_empty() {
+            Vec::new()
+        } else {
+            body.split(';')
+                .map(|seg| seg.parse::<u16>().unwrap_or(0))
+                .collect()
+        };
+        let p0 = params.first().copied().unwrap_or(0);
+        let p1 = params.get(1).copied().unwrap_or(0);
+
+        match (prefix, final_char) {
+            (Some('>'), 'u') => {
+                let flags = (p0 as u8) & KITTY_SUPPORTED_FLAGS_MASK;
+                let stack = self.active_stack_mut();
+                if stack.len() >= KITTY_KEY_STACK_MAX {
+                    stack.remove(0);
+                }
+                stack.push(flags);
+            }
+            (Some('<'), 'u') => {
+                let count = usize::from(p0.max(1));
+                let stack = self.active_stack_mut();
+                for _ in 0..count {
+                    if stack.pop().is_none() {
+                        break;
+                    }
+                }
+            }
+            (Some('='), 'u') => {
+                let flags = (p0 as u8) & KITTY_SUPPORTED_FLAGS_MASK;
+                let mode = if params.len() >= 2 { p1 } else { 1 };
+                let stack = self.active_stack_mut();
+                let cur = stack.last().copied().unwrap_or(0);
+                let next = match mode {
+                    1 => flags,
+                    2 => cur | flags,
+                    3 => cur & !flags,
+                    _ => cur,
+                };
+                if let Some(top) = stack.last_mut() {
+                    *top = next;
+                } else {
+                    stack.push(next);
+                }
+            }
+            (Some('>'), 'm') => {
+                if params.is_empty() {
+                    self.modify_other_keys = 0;
+                } else if p0 == 4 {
+                    self.modify_other_keys = if params.len() >= 2 {
+                        (p1.min(2)) as u8
+                    } else {
+                        0
+                    };
+                }
+            }
+            (Some('?'), 'h' | 'l') => {
+                let set_mode = final_char == 'h';
+                for mode in params {
+                    if matches!(mode, 47 | 1047 | 1049) {
+                        if set_mode && !self.use_alt {
+                            self.use_alt = true;
+                            self.alt_kitty_stack.clear();
+                        } else if !set_mode && self.use_alt {
+                            self.use_alt = false;
+                            self.alt_kitty_stack.clear();
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn emit_main_restore(&self, out: &mut String) {
+        for &flags in &self.main_kitty_stack {
+            let _ = write!(out, "\x1b[>{flags}u");
+        }
+    }
+
+    fn emit_alt_restore(&self, out: &mut String) {
+        for &flags in &self.alt_kitty_stack {
+            let _ = write!(out, "\x1b[>{flags}u");
+        }
+    }
+
+    fn emit_mok_restore(&self, out: &mut String) {
+        if self.modify_other_keys > 0 {
+            let _ = write!(out, "\x1b[>4;{}m", self.modify_other_keys);
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ScrollbackCellAttrs {
+    fg: vt100::Color,
+    bg: vt100::Color,
+    bold: bool,
+    dim: bool,
+    italic: bool,
+    underline: bool,
+    inverse: bool,
+}
+
+impl Default for ScrollbackCellAttrs {
+    fn default() -> Self {
+        Self {
+            fg: vt100::Color::Default,
+            bg: vt100::Color::Default,
+            bold: false,
+            dim: false,
+            italic: false,
+            underline: false,
+            inverse: false,
+        }
+    }
+}
+
+impl ScrollbackCellAttrs {
+    fn from_cell(cell: &vt100::Cell) -> Self {
+        Self {
+            fg: cell.fgcolor(),
+            bg: cell.bgcolor(),
+            bold: cell.bold(),
+            dim: cell.dim(),
+            italic: cell.italic(),
+            underline: cell.underline(),
+            inverse: cell.inverse(),
+        }
+    }
+
+    fn write_sgr(self, out: &mut String) {
+        out.push_str("\x1b[0");
+        if self.bold {
+            out.push_str(";1");
+        } else if self.dim {
+            out.push_str(";2");
+        }
+        if self.italic {
+            out.push_str(";3");
+        }
+        if self.underline {
+            out.push_str(";4");
+        }
+        if self.inverse {
+            out.push_str(";7");
+        }
+        match self.fg {
+            vt100::Color::Default => {}
+            vt100::Color::Idx(idx) if idx < 8 => {
+                let _ = write!(out, ";{}", 30 + idx);
+            }
+            vt100::Color::Idx(idx) if idx < 16 => {
+                let _ = write!(out, ";{}", 90 + (idx - 8));
+            }
+            vt100::Color::Idx(idx) => {
+                let _ = write!(out, ";38;5;{idx}");
+            }
+            vt100::Color::Rgb(r, g, b) => {
+                let _ = write!(out, ";38;2;{r};{g};{b}");
+            }
+        }
+        match self.bg {
+            vt100::Color::Default => {}
+            vt100::Color::Idx(idx) if idx < 8 => {
+                let _ = write!(out, ";{}", 40 + idx);
+            }
+            vt100::Color::Idx(idx) if idx < 16 => {
+                let _ = write!(out, ";{}", 100 + (idx - 8));
+            }
+            vt100::Color::Idx(idx) => {
+                let _ = write!(out, ";48;5;{idx}");
+            }
+            vt100::Color::Rgb(r, g, b) => {
+                let _ = write!(out, ";48;2;{r};{g};{b}");
+            }
+        }
+        out.push('m');
+    }
+}
+
+fn write_vt100_scrollback_row(screen: &vt100::Screen, cols: u16, out: &mut String) {
+    let wrapped = screen.row_wrapped(0);
+    let limit = if wrapped {
+        cols
+    } else {
+        let mut last = 0u16;
+        for c in 0..cols {
+            if let Some(cell) = screen.cell(0, c) {
+                let has_visual = cell.has_contents()
+                    || cell.fgcolor() != vt100::Color::Default
+                    || cell.bgcolor() != vt100::Color::Default
+                    || cell.underline()
+                    || cell.inverse();
+                if has_visual {
+                    last = c + 1;
+                }
+            }
+        }
+        last
+    };
+    let mut cur_attrs = ScrollbackCellAttrs::default();
+    for c in 0..limit {
+        let Some(cell) = screen.cell(0, c) else {
+            continue;
+        };
+        if cell.is_wide_continuation() {
+            continue;
+        }
+        let next_attrs = ScrollbackCellAttrs::from_cell(cell);
+        if next_attrs != cur_attrs {
+            next_attrs.write_sgr(out);
+            cur_attrs = next_attrs;
+        }
+        if cell.has_contents() {
+            out.push_str(cell.contents());
+        } else {
+            out.push(' ');
+        }
+    }
+    if cur_attrs != ScrollbackCellAttrs::default() {
+        out.push_str("\x1b[0m");
+    }
+}
+
 struct PtyTabBuffer {
-    ring: VecDeque<u8>,
+    parser: vt100::Parser,
+    keyboard_protocol: KeyboardProtocolState,
+    recent_tail: VecDeque<u8>,
     seq: u64,
     running: bool,
-    #[cfg(any(unix, test))]
     total_bytes_written: u64,
     #[cfg(any(unix, test))]
     shell_ready_byte_offset: Option<u64>,
 }
 
 impl PtyTabBuffer {
+    #[cfg(test)]
     fn new(seq: u64) -> Self {
+        Self::with_size(seq, DEFAULT_PTY_COLS, DEFAULT_PTY_ROWS)
+    }
+
+    fn with_size(seq: u64, cols: u16, rows: u16) -> Self {
+        let safe_cols = NonZeroU16::new(cols.max(1)).unwrap_or(vt100::Parser::DEFAULT_COLS);
+        let safe_rows = NonZeroU16::new(rows.max(1)).unwrap_or(vt100::Parser::DEFAULT_ROWS);
         Self {
-            ring: VecDeque::with_capacity(8192),
+            parser: vt100::Parser::new(safe_rows, safe_cols, PTY_VT100_SCROLLBACK_LINES),
+            keyboard_protocol: KeyboardProtocolState::default(),
+            recent_tail: VecDeque::with_capacity(1024),
             seq,
             running: true,
-            #[cfg(any(unix, test))]
             total_bytes_written: 0,
             #[cfg(any(unix, test))]
             shell_ready_byte_offset: None,
@@ -191,16 +566,106 @@ impl PtyTabBuffer {
     }
 
     fn push_bytes(&mut self, bytes: &[u8]) {
+        self.parser.process(bytes);
+        self.keyboard_protocol.feed(bytes);
         for &b in bytes {
-            if self.ring.len() >= PTY_RINGBUFFER_MAX_BYTES {
-                self.ring.pop_front();
+            if self.recent_tail.len() >= PTY_RECENT_TAIL_MAX_BYTES {
+                self.recent_tail.pop_front();
             }
-            self.ring.push_back(b);
+            self.recent_tail.push_back(b);
         }
-        #[cfg(any(unix, test))]
-        {
-            self.total_bytes_written = self.total_bytes_written.saturating_add(bytes.len() as u64);
+        self.total_bytes_written = self.total_bytes_written.saturating_add(bytes.len() as u64);
+    }
+
+    fn resize(&mut self, cols: u16, rows: u16) {
+        if let (Some(r), Some(c)) = (NonZeroU16::new(rows), NonZeroU16::new(cols)) {
+            self.parser.screen_mut().set_size(r, c);
         }
+    }
+
+    fn plain_text(&mut self) -> String {
+        if self.parser.screen().alternate_screen() {
+            return self.parser.screen().contents();
+        }
+        let sb_len = self.parser.screen().scrollback_len();
+        if sb_len == 0 {
+            return self.parser.screen().contents();
+        }
+        let cols = self.parser.screen().size().1.get();
+        let mut out = String::new();
+        for sb_offset in (1..=sb_len).rev() {
+            self.parser.screen_mut().set_scrollback(sb_offset);
+            let row_text = self
+                .parser
+                .screen()
+                .rows(0, cols)
+                .next()
+                .unwrap_or_default();
+            let wrapped = self.parser.screen().row_wrapped(0);
+            out.push_str(&row_text);
+            if !wrapped {
+                out.push('\n');
+            }
+        }
+        self.parser.screen_mut().set_scrollback(0);
+        out.push_str(&self.parser.screen().contents());
+        while out.ends_with('\n') {
+            out.pop();
+        }
+        out
+    }
+
+    fn formatted_snapshot_bytes(&mut self) -> Vec<u8> {
+        if self.total_bytes_written == 0 {
+            return Vec::new();
+        }
+        let mut out = String::new();
+        let use_alt = self.parser.screen().alternate_screen();
+        if use_alt {
+            self.keyboard_protocol.emit_main_restore(&mut out);
+            out.push_str("\x1b[?1049h");
+            out.push_str(&self.parser.screen().state_formatted());
+            self.keyboard_protocol.emit_alt_restore(&mut out);
+        } else {
+            let (rows, cols) = {
+                let s = self.parser.screen().size();
+                (s.0.get(), s.1.get())
+            };
+            let sb_len = self.parser.screen().scrollback_len();
+            if sb_len > 0 {
+                let _ = write!(out, "\x1b[{rows};1H");
+                for sb_offset in (1..=sb_len).rev() {
+                    self.parser.screen_mut().set_scrollback(sb_offset);
+                    write_vt100_scrollback_row(self.parser.screen(), cols, &mut out);
+                    let wrapped = self.parser.screen().row_wrapped(0);
+                    if !wrapped || sb_offset == 1 {
+                        out.push_str("\r\n");
+                    }
+                }
+                for _ in 1..rows {
+                    out.push_str("\r\n");
+                }
+                self.parser.screen_mut().set_scrollback(0);
+            }
+            out.push_str(&self.parser.screen().state_formatted());
+            self.keyboard_protocol.emit_main_restore(&mut out);
+        }
+        self.keyboard_protocol.emit_mok_restore(&mut out);
+        out.into_bytes()
+    }
+
+    fn current_cursor_line(&self) -> String {
+        let screen = self.parser.screen();
+        let (row, col) = screen.cursor_position();
+        let cols = screen.size().1.get();
+        let mut line = screen
+            .rows(0, cols)
+            .nth(usize::from(row))
+            .unwrap_or_default();
+        while line.len() < usize::from(col) {
+            line.push(' ');
+        }
+        line
     }
 }
 
@@ -215,6 +680,7 @@ struct PtyTabEntry {
     rows: u16,
     buffer: Arc<Mutex<PtyTabBuffer>>,
     redactor: Arc<RwLock<VaultRedactor>>,
+    stream_tx: tokio::sync::broadcast::Sender<PtyStreamFrame>,
     generation: Arc<AtomicU64>,
     secrets_fingerprint: [u8; 32],
     #[cfg(unix)]
@@ -480,6 +946,7 @@ impl TerminalSessionManager {
             rows: u16,
             buffer: Arc<Mutex<PtyTabBuffer>>,
             redactor: Arc<RwLock<VaultRedactor>>,
+            stream_tx: tokio::sync::broadcast::Sender<PtyStreamFrame>,
             generation: Arc<AtomicU64>,
             next_gen: u64,
             prev_fp: [u8; 32],
@@ -509,6 +976,7 @@ impl TerminalSessionManager {
                         rows: t.rows,
                         buffer: Arc::clone(&t.buffer),
                         redactor: Arc::clone(&t.redactor),
+                        stream_tx: t.stream_tx.clone(),
                         generation: Arc::clone(&t.generation),
                         next_gen,
                         prev_fp,
@@ -556,8 +1024,12 @@ impl TerminalSessionManager {
                 let _ = lock_ok(&spec.old_master_write_fd).take();
                 kill_pty_tab_process(spec.prev_pid);
 
-                let seq_before_spawn =
-                    self.prepare_tab_buffer_for_respawn(agent_id, &spec.id, &spec.buffer);
+                let seq_before_spawn = self.prepare_tab_buffer_for_respawn_with_stream(
+                    agent_id,
+                    &spec.id,
+                    &spec.buffer,
+                    Some(&spec.stream_tx),
+                );
                 let new_shell_ready = Arc::new(AtomicBool::new(false));
                 let new_prompt_ready = Arc::new(AtomicBool::new(false));
                 let new_has_received_input = Arc::new(AtomicBool::new(false));
@@ -573,6 +1045,7 @@ impl TerminalSessionManager {
                     &spec.id,
                     Arc::clone(&spec.buffer),
                     Arc::clone(&spec.redactor),
+                    spec.stream_tx.clone(),
                     Arc::clone(&spec.generation),
                     spec.next_gen,
                     Arc::clone(&new_shell_ready),
@@ -630,7 +1103,12 @@ impl TerminalSessionManager {
             }
             #[cfg(not(unix))]
             {
-                let _ = self.prepare_tab_buffer_for_respawn(agent_id, &spec.id, &spec.buffer);
+                let _ = self.prepare_tab_buffer_for_respawn_with_stream(
+                    agent_id,
+                    &spec.id,
+                    &spec.buffer,
+                    Some(&spec.stream_tx),
+                );
                 let mut guard = lock_ok(&self.by_agent);
                 if let Some(agent_state) = guard.get_mut(agent_id)
                     && let Some(entry) = agent_state.tabs.iter_mut().find(|t| t.id == spec.id)
@@ -647,11 +1125,22 @@ impl TerminalSessionManager {
     /// Emit a line-reset (`\r\x1b[2K`) when the current PTY line is blank or sitting at an idle
     /// shell prompt (or `\r\n` if partial non-prompt output is present) before respawning a shell
     /// into the same [`PtyTabBuffer`], preventing duplicate `~ $ ~ $ ` prompts on Vault updates.
+    #[cfg(test)]
     fn prepare_tab_buffer_for_respawn(
         &self,
         agent_id: &str,
         tab_id: &str,
         buffer: &Arc<Mutex<PtyTabBuffer>>,
+    ) -> u64 {
+        self.prepare_tab_buffer_for_respawn_with_stream(agent_id, tab_id, buffer, None)
+    }
+
+    fn prepare_tab_buffer_for_respawn_with_stream(
+        &self,
+        agent_id: &str,
+        tab_id: &str,
+        buffer: &Arc<Mutex<PtyTabBuffer>>,
+        stream_tx: Option<&tokio::sync::broadcast::Sender<PtyStreamFrame>>,
     ) -> u64 {
         let (reset_bytes, seq) = {
             let mut buf = lock_ok(buffer);
@@ -659,11 +1148,10 @@ impl TerminalSessionManager {
             {
                 buf.shell_ready_byte_offset = None;
             }
-            if buf.ring.is_empty() {
+            if buf.recent_tail.is_empty() {
                 return buf.seq;
             }
-            let existing: Vec<u8> = buf.ring.iter().copied().collect();
-            let reset = respawn_line_reset_sequence(&existing);
+            let reset = respawn_line_reset_sequence_from_buffer(&buf);
             if reset.is_empty() {
                 return buf.seq;
             }
@@ -673,6 +1161,12 @@ impl TerminalSessionManager {
                 .fetch_max(buf.seq.saturating_add(1), Ordering::Relaxed);
             (reset, buf.seq)
         };
+        if let Some(tx) = stream_tx {
+            let _ = tx.send(PtyStreamFrame::Output {
+                seq,
+                bytes: Arc::<[u8]>::from(reset_bytes),
+            });
+        }
         let b64 = base64::engine::general_purpose::STANDARD.encode(reset_bytes);
         self.event_bus
             .publish(RuntimeEvent::TerminalUpdated(TerminalUpdated {
@@ -766,9 +1260,10 @@ impl TerminalSessionManager {
         };
 
         let initial_seq = self.global_seq.fetch_add(1, Ordering::Relaxed);
-        let buffer = Arc::new(Mutex::new(PtyTabBuffer::new(initial_seq)));
+        let buffer = Arc::new(Mutex::new(PtyTabBuffer::with_size(initial_seq, cols, rows)));
         let initial_redactor = VaultRedactor::new(secrets);
         let tab_redactor = Arc::new(RwLock::new(initial_redactor.clone()));
+        let (stream_tx, _) = tokio::sync::broadcast::channel(PTY_WS_STREAM_CAPACITY);
         let generation = Arc::new(AtomicU64::new(1));
         let secrets_fingerprint = compute_secrets_fingerprint(secrets);
         #[cfg(unix)]
@@ -790,6 +1285,7 @@ impl TerminalSessionManager {
             &tab_id,
             Arc::clone(&buffer),
             Arc::clone(&tab_redactor),
+            stream_tx.clone(),
             Arc::clone(&generation),
             1,
             Arc::clone(&shell_ready),
@@ -848,6 +1344,7 @@ impl TerminalSessionManager {
                 rows,
                 buffer,
                 redactor: tab_redactor,
+                stream_tx,
                 generation,
                 secrets_fingerprint,
                 #[cfg(unix)]
@@ -901,6 +1398,7 @@ impl TerminalSessionManager {
         tab_id: &str,
         buffer: Arc<Mutex<PtyTabBuffer>>,
         tab_redactor: Arc<RwLock<VaultRedactor>>,
+        stream_tx: tokio::sync::broadcast::Sender<PtyStreamFrame>,
         generation: Arc<AtomicU64>,
         expected_gen: u64,
         shell_ready: Arc<AtomicBool>,
@@ -1054,6 +1552,10 @@ impl TerminalSessionManager {
                         }
                         buf.seq
                     };
+                    let _ = stream_tx.send(PtyStreamFrame::Output {
+                        seq,
+                        bytes: Arc::<[u8]>::from(scrubbed),
+                    });
                     let b64 = base64::engine::general_purpose::STANDARD.encode(scrubbed);
                     bus.publish(RuntimeEvent::TerminalUpdated(TerminalUpdated {
                         agent_id: agent_owned.clone(),
@@ -1150,6 +1652,7 @@ impl TerminalSessionManager {
                         });
                     }
                 }
+                let _ = stream_tx.send(PtyStreamFrame::Exited);
                 bus.publish(RuntimeEvent::TerminalUpdated(TerminalUpdated {
                     agent_id: agent_owned,
                     status: TerminalEventStatus::TabExited,
@@ -1185,6 +1688,7 @@ impl TerminalSessionManager {
             if next_cols != entry.cols || next_rows != entry.rows {
                 entry.cols = next_cols;
                 entry.rows = next_rows;
+                lock_ok(&entry.buffer).resize(next_cols, next_rows);
                 #[cfg(unix)]
                 resize_unix_pty(
                     &entry.master_write_fd,
@@ -1196,6 +1700,48 @@ impl TerminalSessionManager {
             entry.snapshot()
         };
         Some(tab_snapshot_to_view(&snap, redactor))
+    }
+
+    pub fn resize_tab(&self, agent_id: &str, tab_id: &str, cols: u16, rows: u16) -> bool {
+        let mut guard = lock_ok(&self.by_agent);
+        let Some(agent_state) = guard.get_mut(agent_id) else {
+            return false;
+        };
+        let Some(entry) = agent_state.tabs.iter_mut().find(|t| t.id == tab_id) else {
+            return false;
+        };
+        let next_cols = cols.clamp(20, 300);
+        let next_rows = rows.clamp(8, 120);
+        if next_cols != entry.cols || next_rows != entry.rows {
+            entry.cols = next_cols;
+            entry.rows = next_rows;
+            lock_ok(&entry.buffer).resize(next_cols, next_rows);
+            #[cfg(unix)]
+            resize_unix_pty(
+                &entry.master_write_fd,
+                entry.child_pid,
+                next_cols,
+                next_rows,
+            );
+        }
+        true
+    }
+
+    fn subscribe_tab_stream(
+        &self,
+        agent_id: &str,
+        tab_id: &str,
+    ) -> Option<TerminalTabStreamHandle> {
+        let guard = lock_ok(&self.by_agent);
+        let agent_state = guard.get(agent_id)?;
+        let entry = agent_state.tabs.iter().find(|t| t.id == tab_id)?;
+        Some(TerminalTabStreamHandle {
+            buffer: Arc::clone(&entry.buffer),
+            redactor: Arc::clone(&entry.redactor),
+            stream_rx: entry.stream_tx.subscribe(),
+            cols: entry.cols,
+            rows: entry.rows,
+        })
     }
 
     pub fn tab_seq(&self, agent_id: &str, tab_id: &str) -> Option<u64> {
@@ -1359,6 +1905,7 @@ impl TerminalSessionManager {
             let _ = lock_ok(&removed.master_write_fd).take();
             kill_pty_tab_process(removed.child_pid);
         }
+        let _ = removed.stream_tx.send(PtyStreamFrame::Exited);
         let _ = removed.child_pid;
         self.event_bus
             .publish(RuntimeEvent::TerminalUpdated(TerminalUpdated {
@@ -1384,6 +1931,7 @@ impl TerminalSessionManager {
                     let _ = lock_ok(&tab.master_write_fd).take();
                     kill_pty_tab_process(tab.child_pid);
                 }
+                let _ = tab.stream_tx.send(PtyStreamFrame::Exited);
                 let _ = tab.child_pid;
             }
             for mut run in state.exec_runs.drain(..) {
@@ -1979,11 +2527,20 @@ fn sanitize_relative_cwd(raw: &str) -> Result<String, OpenTabError> {
     Ok(parts.join("/"))
 }
 
+struct TerminalTabStreamHandle {
+    buffer: Arc<Mutex<PtyTabBuffer>>,
+    redactor: Arc<RwLock<VaultRedactor>>,
+    stream_rx: tokio::sync::broadcast::Receiver<PtyStreamFrame>,
+    cols: u16,
+    rows: u16,
+}
+
 fn tab_snapshot_to_view(snap: &PtyTabSnapshot, caller_redactor: &VaultRedactor) -> TerminalTabView {
-    let (raw_bytes, seq, running) = {
-        let buf = lock_ok(&snap.buffer);
-        let bytes: Vec<u8> = buf.ring.iter().copied().collect();
-        (bytes, buf.seq, buf.running)
+    let (raw_bytes, plain, seq, running) = {
+        let mut buf = lock_ok(&snap.buffer);
+        let bytes = buf.formatted_snapshot_bytes();
+        let text = buf.plain_text();
+        (bytes, text, buf.seq, buf.running)
     };
     let mut scrubbed_bytes = {
         let entry_red = rw_read_ok(&snap.redactor);
@@ -1993,10 +2550,9 @@ fn tab_snapshot_to_view(snap: &PtyTabSnapshot, caller_redactor: &VaultRedactor) 
         scrubbed_bytes = caller_redactor.redact_bytes(&scrubbed_bytes);
     }
     let buffer_b64 = base64::engine::general_purpose::STANDARD.encode(&scrubbed_bytes);
-    let stripped = strip_ansi_for_screen_text(&scrubbed_bytes);
     let mut screen_text = {
         let entry_red = rw_read_ok(&snap.redactor);
-        entry_red.redact_text(&stripped)
+        entry_red.redact_text(&plain)
     };
     if !caller_redactor.is_empty() {
         screen_text = caller_redactor.redact_text(&screen_text);
@@ -2012,6 +2568,27 @@ fn tab_snapshot_to_view(snap: &PtyTabSnapshot, caller_redactor: &VaultRedactor) 
         buffer_b64,
         screen_text,
     }
+}
+
+fn snapshot_ws_payload(
+    buffer: &Arc<Mutex<PtyTabBuffer>>,
+    entry_redactor: &Arc<RwLock<VaultRedactor>>,
+    caller_redactor: &VaultRedactor,
+) -> (u64, u16, u16, Vec<u8>) {
+    let (raw_bytes, seq, cols, rows) = {
+        let mut buf = lock_ok(buffer);
+        let bytes = buf.formatted_snapshot_bytes();
+        let (r, c) = buf.parser.screen().size();
+        (bytes, buf.seq, c.get(), r.get())
+    };
+    let mut scrubbed = {
+        let entry_red = rw_read_ok(entry_redactor);
+        entry_red.redact_bytes(&raw_bytes)
+    };
+    if !caller_redactor.is_empty() {
+        scrubbed = caller_redactor.redact_bytes(&scrubbed);
+    }
+    (seq, cols, rows, scrubbed)
 }
 
 #[cfg(test)]
@@ -2083,13 +2660,12 @@ fn is_idle_shell_prompt_line(line: &str) -> bool {
         )
 }
 
-fn respawn_line_reset_sequence(existing_ring_bytes: &[u8]) -> &'static [u8] {
-    if existing_ring_bytes.is_empty() {
+fn respawn_line_reset_sequence_from_buffer(buf: &PtyTabBuffer) -> &'static [u8] {
+    if buf.total_bytes_written == 0 {
         return b"";
     }
-    let screen = strip_ansi_for_screen_text(existing_ring_bytes);
-    let last_line = screen.rsplit('\n').next().unwrap_or("");
-    if is_idle_shell_prompt_line(last_line) {
+    let line = buf.current_cursor_line();
+    if is_idle_shell_prompt_line(&line) {
         b"\r\x1b[2K"
     } else {
         b"\r\n"
@@ -2266,9 +2842,9 @@ fn tail_has_visible_text(buf: &PtyTabBuffer, since_byte_offset: u64) -> bool {
     if delta == 0 {
         return false;
     }
-    let take = delta.min(buf.ring.len());
-    let start = buf.ring.len().saturating_sub(take);
-    let tail: Vec<u8> = buf.ring.iter().skip(start).copied().collect();
+    let take = delta.min(buf.recent_tail.len());
+    let start = buf.recent_tail.len().saturating_sub(take);
+    let tail: Vec<u8> = buf.recent_tail.iter().skip(start).copied().collect();
     !strip_ansi_for_screen_text(&tail).trim().is_empty()
 }
 
@@ -2945,6 +3521,195 @@ pub async fn post_api_terminal_tab_input(
     }
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum TerminalWsClientMsg {
+    Resize { cols: u16, rows: u16 },
+    Input { data: String },
+}
+
+/// `GET /api/agents/:agent_id/terminal/tabs/:tab_id/ws`
+pub async fn get_api_terminal_tab_ws(
+    State(state): State<RuntimeApiState>,
+    ApiPath((agent_id, tab_id)): ApiPath<(String, String)>,
+    ws: WebSocketUpgrade,
+) -> Response {
+    if let Err(resp) = verify_agent_exists(&state, &agent_id).await {
+        return *resp;
+    }
+    let (secrets, redactor) = match resolve_agent_secrets_and_redactor(&state, &agent_id).await {
+        Ok(pair) => pair,
+        Err(err) => return store_error_response(err),
+    };
+    if tab_id == "main"
+        && let Some(cfg) = state.shell_exec_config_for_agent(&agent_id).await
+    {
+        let mgr = Arc::clone(state.terminal_manager());
+        let agent_for_tab = agent_id.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = mgr.ensure_main_tab(&cfg, &agent_for_tab, &secrets);
+        })
+        .await;
+    }
+    let Some(handle) = state
+        .terminal_manager()
+        .subscribe_tab_stream(&agent_id, &tab_id)
+    else {
+        return api_error(
+            StatusCode::NOT_FOUND,
+            "terminal_tab_not_found",
+            format!("PTY tab `{tab_id}` does not exist."),
+        );
+    };
+    ws.max_message_size(MAX_TERMINAL_INPUT_BYTES + 4096)
+        .max_frame_size(MAX_TERMINAL_INPUT_BYTES + 4096)
+        .on_upgrade(move |socket| {
+            handle_terminal_ws(socket, state, agent_id, tab_id, handle, redactor)
+        })
+}
+
+async fn handle_terminal_ws(
+    mut socket: WebSocket,
+    state: RuntimeApiState,
+    agent_id: String,
+    tab_id: String,
+    mut handle: TerminalTabStreamHandle,
+    caller_redactor: VaultRedactor,
+) {
+    let (snapshot_seq, snap_cols, snap_rows, snapshot_bytes) =
+        snapshot_ws_payload(&handle.buffer, &handle.redactor, &caller_redactor);
+    let cols = if snap_cols > 0 {
+        snap_cols
+    } else {
+        handle.cols
+    };
+    let rows = if snap_rows > 0 {
+        snap_rows
+    } else {
+        handle.rows
+    };
+    let meta = json!({
+        "type": "meta",
+        "cols": cols,
+        "rows": rows,
+        "seq": snapshot_seq,
+    })
+    .to_string();
+    if socket.send(Message::Text(meta)).await.is_err() {
+        return;
+    }
+    let mut initial_frame = Vec::with_capacity(1 + snapshot_bytes.len());
+    initial_frame.push(PTY_WS_FRAME_TAG_SNAPSHOT);
+    initial_frame.extend_from_slice(&snapshot_bytes);
+    if socket.send(Message::Binary(initial_frame)).await.is_err() {
+        return;
+    }
+
+    let mut last_sent_seq = snapshot_seq;
+    let mut keepalive = tokio::time::interval(std::time::Duration::from_secs(30));
+    keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Consume the immediate first tick so keepalive fires 30s after attach.
+    keepalive.tick().await;
+
+    loop {
+        tokio::select! {
+            recv_res = handle.stream_rx.recv() => {
+                match recv_res {
+                    Ok(PtyStreamFrame::Output { seq, bytes }) => {
+                        if seq <= last_sent_seq || bytes.is_empty() {
+                            continue;
+                        }
+                        last_sent_seq = seq;
+                        let mut frame = Vec::with_capacity(1 + bytes.len());
+                        frame.push(PTY_WS_FRAME_TAG_OUTPUT);
+                        frame.extend_from_slice(&bytes);
+                        if socket.send(Message::Binary(frame)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(PtyStreamFrame::Exited)
+                    | Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        let exited = json!({ "type": "exited" }).to_string();
+                        let _ = socket.send(Message::Text(exited)).await;
+                        let _ = socket.close().await;
+                        break;
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        let (next_seq, _, _, snap_bytes) =
+                            snapshot_ws_payload(&handle.buffer, &handle.redactor, &caller_redactor);
+                        last_sent_seq = next_seq;
+                        let mut frame = Vec::with_capacity(1 + snap_bytes.len());
+                        frame.push(PTY_WS_FRAME_TAG_SNAPSHOT);
+                        frame.extend_from_slice(&snap_bytes);
+                        if socket.send(Message::Binary(frame)).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            msg_opt = socket.recv() => {
+                match msg_opt {
+                    Some(Ok(Message::Binary(data))) => {
+                        if data.first().copied() == Some(PTY_WS_FRAME_TAG_OUTPUT) {
+                            let payload_len = data.len().saturating_sub(1);
+                            if payload_len > 0 && payload_len <= MAX_TERMINAL_INPUT_BYTES {
+                                let mgr = Arc::clone(state.terminal_manager());
+                                let agent = agent_id.clone();
+                                let tab = tab_id.clone();
+                                let input = data[1..].to_vec();
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    let _ = mgr.write_tab_input(&agent, &tab, &input);
+                                })
+                                .await;
+                            }
+                        }
+                    }
+                    Some(Ok(Message::Text(text))) => {
+                        if let Ok(parsed) = serde_json::from_str::<TerminalWsClientMsg>(&text) {
+                            match parsed {
+                                TerminalWsClientMsg::Resize { cols, rows } => {
+                                    let _ = state.terminal_manager().resize_tab(
+                                        &agent_id,
+                                        &tab_id,
+                                        cols,
+                                        rows,
+                                    );
+                                }
+                                TerminalWsClientMsg::Input { data } => {
+                                    if !data.is_empty() && data.len() <= MAX_TERMINAL_INPUT_BYTES {
+                                        let mgr = Arc::clone(state.terminal_manager());
+                                        let agent = agent_id.clone();
+                                        let tab = tab_id.clone();
+                                        let input = data.into_bytes();
+                                        let _ = tokio::task::spawn_blocking(move || {
+                                            let _ = mgr.write_tab_input(&agent, &tab, &input);
+                                        })
+                                        .await;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Some(Ok(Message::Ping(payload))) => {
+                        if socket.send(Message::Pong(payload)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Pong(_))) => {}
+                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => {
+                        break;
+                    }
+                }
+            }
+            _ = keepalive.tick() => {
+                if socket.send(Message::Ping(Vec::new())).await.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+}
+
 /// `POST /api/agents/:agent_id/terminal/exec/:exec_id/kill`
 pub async fn post_api_terminal_exec_kill(
     State(state): State<RuntimeApiState>,
@@ -3097,6 +3862,7 @@ mod tests {
         let mut tab_buf = PtyTabBuffer::new(7);
         tab_buf.push_bytes(payload.as_bytes());
         let buffer = Arc::new(Mutex::new(tab_buf));
+        let (stream_tx, _) = tokio::sync::broadcast::channel(PTY_WS_STREAM_CAPACITY);
         let entry = PtyTabEntry {
             id: "main".into(),
             title: "main".into(),
@@ -3105,6 +3871,7 @@ mod tests {
             rows: 30,
             buffer,
             redactor: Arc::new(RwLock::new(VaultRedactor::default())),
+            stream_tx,
             generation: Arc::new(AtomicU64::new(1)),
             secrets_fingerprint: [0u8; 32],
             #[cfg(unix)]
@@ -3180,8 +3947,7 @@ mod tests {
             buf.push_bytes(b"\x1b[?2004h~ $ ");
             buf.seq += 1;
         }
-        let raw_after_idle: Vec<u8> = lock_ok(&buffer).ring.iter().copied().collect();
-        assert_eq!(strip_ansi_for_screen_text(&raw_after_idle), "~ $ ");
+        assert_eq!(lock_ok(&buffer).plain_text(), "~ $ ");
 
         // 2. Tab with prior command history ending at an idle prompt (`~/tooling $ ` -> `~ $ `):
         let mut hist_init = PtyTabBuffer::new(5);
@@ -3192,9 +3958,8 @@ mod tests {
             let mut buf = lock_ok(&history_buf);
             buf.push_bytes(b"\x1b[?2004h~/tooling $ ");
         }
-        let raw_after_hist: Vec<u8> = lock_ok(&history_buf).ring.iter().copied().collect();
         assert_eq!(
-            strip_ansi_for_screen_text(&raw_after_hist),
+            lock_ok(&history_buf).plain_text(),
             "~ $ cd tooling\n~/tooling $ "
         );
 
@@ -3207,11 +3972,7 @@ mod tests {
             let mut buf = lock_ok(&partial_buf);
             buf.push_bytes(b"\x1b[?2004h~ $ ");
         }
-        let raw_after_partial: Vec<u8> = lock_ok(&partial_buf).ring.iter().copied().collect();
-        assert_eq!(
-            strip_ansi_for_screen_text(&raw_after_partial),
-            "downloading 50%\n~ $ "
-        );
+        assert_eq!(lock_ok(&partial_buf).plain_text(), "downloading 50%\n~ $ ");
 
         // 4. Idle custom prompts (Starship / Oh My Posh glyphs like `→`, `➜`, `›`, `λ`, `>`)
         //    erase the current line cleanly instead of duplicating the prompt:
@@ -3230,10 +3991,9 @@ mod tests {
                 let mut buf = lock_ok(&custom_buf);
                 buf.push_bytes(prompt.as_bytes());
             }
-            let raw_after: Vec<u8> = lock_ok(&custom_buf).ring.iter().copied().collect();
             let expected = strip_ansi_for_screen_text(prompt.as_bytes());
             assert_eq!(
-                strip_ansi_for_screen_text(&raw_after),
+                lock_ok(&custom_buf).plain_text(),
                 expected,
                 "idle custom prompt {expected:?} must be overwritten cleanly on respawn"
             );
@@ -3409,8 +4169,7 @@ mod tests {
         wait_for_tab_output_after(&buffer, 10, &shell_ready, &prompt_ready);
         handle.join().expect("writer thread");
 
-        let raw: Vec<u8> = lock_ok(&buffer).ring.iter().copied().collect();
-        assert_eq!(strip_ansi_for_screen_text(&raw), "~ $ ");
+        assert_eq!(lock_ok(&buffer).plain_text(), "~ $ ");
         assert!(prompt_ready.load(Ordering::Acquire));
 
         // 3. Empty `PS1=""` (shell_ready + ANSI-only output, no visible chars) exits after the
@@ -3435,5 +4194,329 @@ mod tests {
             started.elapsed() < std::time::Duration::from_millis(250),
             "empty PS1 grace wait should return promptly instead of waiting full max_wait"
         );
+    }
+
+    #[test]
+    fn vt100_handles_differential_csi_sequences_pending_wrap_and_unicode() {
+        let mut buf = PtyTabBuffer::with_size(1, 80, 24);
+        // HPA (`\x1b[nG` and `\x1b[n``), omitted-row CUP (`\x1b[;nH` -> row 1), REP (`\x1b[nb`), and UTF-8 wide chars.
+        buf.push_bytes(b"d\xc3\xa9p\x1b[20`iler NAI1\x1b[;35HCOL35");
+        buf.push_bytes(b"\x1b[2;1HX\x1b[4b!");
+        buf.push_bytes(b"\x1b[3;1HROW3\x1b[10GCOL10");
+        buf.push_bytes(b"\x1b[4;1H");
+        buf.push_bytes(&[b'A'; 80]);
+        buf.push_bytes(b"\r\nB"); // pending-wrap + CRLF must NOT insert a blank line before B
+        buf.push_bytes(b"\x1b[6;1H\xf0\x9f\xa6\x80rust");
+
+        let screen = buf.parser.screen();
+        let row0 = screen.rows(0, 80).next().unwrap_or_default();
+        let row1 = screen.rows(0, 80).nth(1).unwrap_or_default();
+        let row2 = screen.rows(0, 80).nth(2).unwrap_or_default();
+        let row3 = screen.rows(0, 80).nth(3).unwrap_or_default();
+        let row4 = screen.rows(0, 80).nth(4).unwrap_or_default();
+        let row5 = screen.rows(0, 80).nth(5).unwrap_or_default();
+
+        assert!(row0.starts_with("dép"), "expected dép at row 0: {row0:?}");
+        assert_eq!(
+            row0.chars().nth(19),
+            Some('i'),
+            "HPA `` ` `` col 20: {row0:?}"
+        );
+        assert!(row0.contains("iler NAI1"), "{row0:?}");
+        assert_eq!(
+            row0.chars().nth(34),
+            Some('C'),
+            "CUP `;35H` on row 1: {row0:?}"
+        );
+        assert_eq!(row1, "XXXXX!", "REP sequence: {row1:?}");
+        assert!(row2.starts_with("ROW3"), "{row2:?}");
+        assert_eq!(&row2[9..14], "COL10", "HPA `G` col 10 on row 3: {row2:?}");
+        assert_eq!(row3.len(), 80);
+        assert_eq!(
+            row4, "B",
+            "pending wrap + CRLF must land on row 5: {row4:?}"
+        );
+        assert_eq!(row5, "🦀rust", "wide emoji cell alignment: {row5:?}");
+    }
+
+    #[test]
+    fn vt100_formatted_snapshot_round_trips_scrollback_alt_screen_and_large_output() {
+        // 1. Scrollback + cursor + large >128 KiB stream round-trip.
+        let mut buf = PtyTabBuffer::with_size(1, 80, 24);
+        for i in 1..=2500 {
+            let line = format!(
+                "\x1b[36mLINE-{i:04}\x1b[0m payload-0123456789abcdef0123456789abcdef0123456789\r\n"
+            );
+            buf.push_bytes(line.as_bytes());
+        }
+        buf.push_bytes(b"\x1b[12;34H");
+        let snap = buf.formatted_snapshot_bytes();
+        let mut restored = vt100::Parser::new(
+            std::num::NonZeroU16::new(24).expect("non-zero"),
+            std::num::NonZeroU16::new(80).expect("non-zero"),
+            PTY_VT100_SCROLLBACK_LINES,
+        );
+        restored.process(&snap);
+
+        assert_eq!(restored.screen().contents(), buf.parser.screen().contents());
+        assert_eq!(
+            restored.screen().cursor_position(),
+            buf.parser.screen().cursor_position()
+        );
+        assert!(restored.screen().contents().contains("LINE-2500"));
+        assert_eq!(
+            restored.screen().scrollback_len(),
+            buf.parser.screen().scrollback_len(),
+            "restored parser must preserve full scrollback depth"
+        );
+        restored.screen_mut().set_scrollback(100);
+        let mut with_scrollback = String::new();
+        for row in restored.screen().rows(0, 80) {
+            with_scrollback.push_str(&row);
+            with_scrollback.push('\n');
+        }
+        assert!(
+            with_scrollback.contains("LINE-2400"),
+            "scrollback rows must survive formatted_snapshot_bytes() round-trip, got: {with_scrollback:?}"
+        );
+
+        // 2. Alternate screen preservation (`?1049h` is emitted explicitly by formatted_snapshot_bytes).
+        let mut alt = PtyTabBuffer::with_size(2, 80, 24);
+        alt.push_bytes(b"MAIN-SCREEN\r\n");
+        alt.push_bytes(b"\x1b[?1049h\x1b[5;10H\x1b[33mALT-ACTIVE\x1b[0m");
+        let alt_snap = alt.formatted_snapshot_bytes();
+        let mut alt_restored = vt100::Parser::new(
+            std::num::NonZeroU16::new(24).expect("non-zero"),
+            std::num::NonZeroU16::new(80).expect("non-zero"),
+            PTY_VT100_SCROLLBACK_LINES,
+        );
+        alt_restored.process(&alt_snap);
+        assert!(alt_restored.screen().alternate_screen());
+        assert!(alt_restored.screen().contents().contains("ALT-ACTIVE"));
+    }
+
+    #[test]
+    fn keyboard_protocol_state_tracks_kitty_and_modify_other_keys_across_alt_screen() {
+        let mut buf = PtyTabBuffer::with_size(1, 80, 24);
+        buf.push_bytes(b"\x1b[>1u\x1b[>4;2m");
+        assert_eq!(
+            buf.keyboard_protocol.main_kitty_stack.last().copied(),
+            Some(1)
+        );
+        assert_eq!(buf.keyboard_protocol.modify_other_keys, 2);
+
+        // Enter alt screen, push different Kitty flags, then leave alt screen -> restores main stack.
+        buf.push_bytes(b"\x1b[?1049h\x1b[>9u");
+        assert!(buf.keyboard_protocol.use_alt);
+        assert_eq!(
+            buf.keyboard_protocol.alt_kitty_stack.last().copied(),
+            Some(9)
+        );
+        buf.push_bytes(b"\x1b[?1049l");
+        assert!(!buf.keyboard_protocol.use_alt);
+        assert_eq!(
+            buf.keyboard_protocol.main_kitty_stack.last().copied(),
+            Some(1)
+        );
+        assert_eq!(buf.keyboard_protocol.modify_other_keys, 2);
+
+        let snap = String::from_utf8_lossy(&buf.formatted_snapshot_bytes()).into_owned();
+        assert!(
+            snap.contains("\x1b[>1u"),
+            "expected Kitty restore sequence: {snap:?}"
+        );
+        assert!(
+            snap.contains("\x1b[>4;2m"),
+            "expected modifyOtherKeys restore sequence: {snap:?}"
+        );
+
+        buf.push_bytes(b"\x1b[<u\x1b[>4;0m");
+        assert!(buf.keyboard_protocol.main_kitty_stack.is_empty());
+        assert_eq!(buf.keyboard_protocol.modify_other_keys, 0);
+    }
+
+    #[tokio::test]
+    async fn terminal_websocket_streams_snapshot_live_output_lag_recovery_resize_and_exit() {
+        use axum::Router;
+        use axum::routing::get;
+        use futures::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message as WsMsg;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store =
+            crate::store::SqliteStore::open(dir.path().join("ws_test.sqlite")).expect("store");
+        store.migrate().expect("migrate");
+        let helios = store.create_agent("Helios").expect("create helios");
+        let state =
+            crate::api_state::RuntimeApiState::with_sqlite_store(RuntimeEventBus::new(), store);
+        let mgr = state.terminal_manager();
+
+        let mut init_buf = PtyTabBuffer::with_size(10, 100, 30);
+        init_buf.push_bytes(b"~ $ ");
+        let buffer = Arc::new(Mutex::new(init_buf));
+        let (stream_tx, _) = tokio::sync::broadcast::channel(4);
+
+        {
+            let mut guard = lock_ok(&mgr.by_agent);
+            guard.insert(
+                helios.id.clone(),
+                AgentTerminalState {
+                    next_tab_num: 1,
+                    tabs: vec![PtyTabEntry {
+                        id: "main".to_string(),
+                        title: "main".to_string(),
+                        cwd: String::new(),
+                        cols: 100,
+                        rows: 30,
+                        buffer: Arc::clone(&buffer),
+                        redactor: Arc::new(RwLock::new(VaultRedactor::default())),
+                        stream_tx: stream_tx.clone(),
+                        generation: Arc::new(AtomicU64::new(1)),
+                        secrets_fingerprint: [0u8; 32],
+                        #[cfg(unix)]
+                        master_write_fd: Arc::new(Mutex::new(None)),
+                        #[cfg(unix)]
+                        shell_ready: Arc::new(AtomicBool::new(true)),
+                        #[cfg(unix)]
+                        prompt_ready: Arc::new(AtomicBool::new(true)),
+                        #[cfg(unix)]
+                        has_received_input: Arc::new(AtomicBool::new(false)),
+                        child_pid: None,
+                    }],
+                    exec_runs: VecDeque::new(),
+                },
+            );
+        }
+
+        let app = Router::new()
+            .route(
+                "/api/agents/:agent_id/terminal/tabs/:tab_id/ws",
+                get(get_api_terminal_tab_ws),
+            )
+            .with_state(state.clone());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let url = format!("ws://{addr}/api/agents/{}/terminal/tabs/main/ws", helios.id);
+        let (mut ws, _) = tokio_tungstenite::connect_async(&url)
+            .await
+            .expect("ws connect");
+
+        // 1. Initial meta text frame + [0x01] snapshot frame.
+        let meta_msg = ws.next().await.expect("meta msg").expect("ws ok");
+        let WsMsg::Text(meta_json) = meta_msg else {
+            panic!("expected meta text frame, got {meta_msg:?}");
+        };
+        let meta: serde_json::Value = serde_json::from_str(&meta_json).expect("json");
+        assert_eq!(meta["type"], "meta");
+        assert_eq!(meta["cols"], 100);
+        assert_eq!(meta["rows"], 30);
+        assert_eq!(meta["seq"], 10);
+
+        let snap_msg = ws.next().await.expect("snap msg").expect("ws ok");
+        let WsMsg::Binary(snap_frame) = snap_msg else {
+            panic!("expected snapshot binary frame, got {snap_msg:?}");
+        };
+        assert_eq!(snap_frame.first().copied(), Some(PTY_WS_FRAME_TAG_SNAPSHOT));
+        assert!(String::from_utf8_lossy(&snap_frame[1..]).contains("~ $"));
+
+        // 2. Live output -> [0x00] binary frame.
+        {
+            let mut b = lock_ok(&buffer);
+            b.seq = 11;
+            b.push_bytes(b"live-chunk");
+        }
+        stream_tx
+            .send(PtyStreamFrame::Output {
+                seq: 11,
+                bytes: Arc::from(b"live-chunk".as_slice()),
+            })
+            .expect("send live");
+        let live_msg = ws.next().await.expect("live msg").expect("ws ok");
+        let WsMsg::Binary(live_frame) = live_msg else {
+            panic!("expected live binary frame, got {live_msg:?}");
+        };
+        assert_eq!(live_frame.first().copied(), Some(PTY_WS_FRAME_TAG_OUTPUT));
+        assert_eq!(&live_frame[1..], b"live-chunk");
+
+        // 3. Broadcast lag (>4 messages sent rapidly before draining) -> [0x01] recovery snapshot.
+        for i in 12..=18_u64 {
+            let text = if i == 18 {
+                "\r\nLAGGED-RECOVERED".to_string()
+            } else {
+                format!(" burst-{i}")
+            };
+            {
+                let mut b = lock_ok(&buffer);
+                b.seq = i;
+                b.push_bytes(text.as_bytes());
+            }
+            let _ = stream_tx.send(PtyStreamFrame::Output {
+                seq: i,
+                bytes: Arc::from(text.into_bytes()),
+            });
+        }
+        let mut saw_lag_snapshot = false;
+        for _ in 0..8 {
+            if let Some(Ok(WsMsg::Binary(frame))) = ws.next().await
+                && frame.first().copied() == Some(PTY_WS_FRAME_TAG_SNAPSHOT)
+                && String::from_utf8_lossy(&frame[1..]).contains("LAGGED-RECOVERED")
+            {
+                saw_lag_snapshot = true;
+                break;
+            }
+        }
+        assert!(
+            saw_lag_snapshot,
+            "lagged WS consumer must automatically receive a fresh [0x01] snapshot frame"
+        );
+
+        // 4. Client resize message updates server tab cols/rows and vt100 Parser.
+        ws.send(WsMsg::Text(
+            json!({ "type": "resize", "cols": 120, "rows": 36 }).to_string(),
+        ))
+        .await
+        .expect("send resize");
+        let mut resized = false;
+        for _ in 0..40 {
+            let done = {
+                let guard = lock_ok(&mgr.by_agent);
+                if let Some(tab) = guard.get(&helios.id).and_then(|a| a.tabs.first())
+                    && tab.cols == 120
+                    && tab.rows == 36
+                {
+                    let (r, c) = lock_ok(&tab.buffer).parser.screen().size();
+                    c.get() == 120 && r.get() == 36
+                } else {
+                    false
+                }
+            };
+            if done {
+                resized = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            resized,
+            "WS resize frame must update server tab and vt100 parser dimensions"
+        );
+
+        // 5. Exited event notifies client with {"type":"exited"} JSON text frame.
+        let _ = stream_tx.send(PtyStreamFrame::Exited);
+        let exited_msg = ws.next().await.expect("exited msg").expect("ws ok");
+        let WsMsg::Text(exited_json) = exited_msg else {
+            panic!("expected exited text frame, got {exited_msg:?}");
+        };
+        let exited: serde_json::Value = serde_json::from_str(&exited_json).expect("json");
+        assert_eq!(exited["type"], "exited");
+
+        server_task.abort();
     }
 }

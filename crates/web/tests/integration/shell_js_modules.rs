@@ -686,7 +686,7 @@ fn prefers_reduced_motion_is_bypassed_across_script_modules() {
 
 #[test]
 fn the_sky_is_loaded_by_one_module_from_the_path_the_server_names() {
-    assert_eq!(owners("import("), ["62_orrery.js"]);
+    assert_eq!(owners("import("), ["62_orrery.js", "96_terminal.js"]);
     assert_eq!(owners("WebGLRenderer"), ["62_orrery.js"]);
     let orrery = module("62_orrery");
     assert!(orrery.contains("getAttribute(\"data-three-module\")"));
@@ -697,6 +697,12 @@ fn the_sky_is_loaded_by_one_module_from_the_path_the_server_names() {
     assert!(
         !orrery.contains("/vendor/"),
         "the module path is a server fact, not a script literal"
+    );
+    let terminal = module("96_terminal");
+    assert!(terminal.contains("getAttribute(\"data-xterm-module\")"));
+    assert!(
+        !terminal.contains("/vendor/"),
+        "xterm module paths are server facts, not script literals"
     );
     assert!(
         orrery.contains("webglcontextlost") && orrery.contains("failOrreryLoader"),

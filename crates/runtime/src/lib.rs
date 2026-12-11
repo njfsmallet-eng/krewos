@@ -385,6 +385,10 @@ macro_rules! runtime_api_routes_with_prefix {
                 post(terminal::post_api_terminal_tab_input),
             )
             .route(
+                concat!($prefix, "/agents/:agent_id/terminal/tabs/:tab_id/ws"),
+                get(terminal::get_api_terminal_tab_ws),
+            )
+            .route(
                 concat!($prefix, "/agents/:agent_id/terminal/exec/:exec_id/kill"),
                 post(terminal::post_api_terminal_exec_kill),
             )
@@ -598,12 +602,15 @@ pub fn app_router(leptos_options: LeptosOptions, api_state: RuntimeApiState) -> 
         )
     }
 
-    /// The vendored Three.js modules: the path carries the release, so they never go stale.
-    fn three_module(source: &'static str) -> impl IntoResponse {
+    /// The vendored Three.js and xterm.js assets: paths carry the release, so they never go stale.
+    fn immutable_vendor_asset(
+        content_type: &'static str,
+        source: &'static str,
+    ) -> impl IntoResponse {
         (
             StatusCode::OK,
             [
-                (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+                (header::CONTENT_TYPE, content_type),
                 (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
             ],
             source,
@@ -617,11 +624,54 @@ pub fn app_router(leptos_options: LeptosOptions, api_state: RuntimeApiState) -> 
         )
         .route(
             krewos_web::orrery::THREE_MODULE_PATH,
-            get(|| async { three_module(krewos_web::orrery::THREE_MODULE_JS) }),
+            get(|| async {
+                immutable_vendor_asset(
+                    "text/javascript; charset=utf-8",
+                    krewos_web::orrery::THREE_MODULE_JS,
+                )
+            }),
         )
         .route(
             krewos_web::orrery::THREE_CORE_PATH,
-            get(|| async { three_module(krewos_web::orrery::THREE_CORE_JS) }),
+            get(|| async {
+                immutable_vendor_asset(
+                    "text/javascript; charset=utf-8",
+                    krewos_web::orrery::THREE_CORE_JS,
+                )
+            }),
+        )
+        .route(
+            krewos_web::terminal::XTERM_MODULE_PATH,
+            get(|| async {
+                immutable_vendor_asset(
+                    "text/javascript; charset=utf-8",
+                    krewos_web::terminal::XTERM_MODULE_JS,
+                )
+            }),
+        )
+        .route(
+            krewos_web::terminal::XTERM_FIT_PATH,
+            get(|| async {
+                immutable_vendor_asset(
+                    "text/javascript; charset=utf-8",
+                    krewos_web::terminal::XTERM_FIT_JS,
+                )
+            }),
+        )
+        .route(
+            krewos_web::terminal::XTERM_UNICODE11_PATH,
+            get(|| async {
+                immutable_vendor_asset(
+                    "text/javascript; charset=utf-8",
+                    krewos_web::terminal::XTERM_UNICODE11_JS,
+                )
+            }),
+        )
+        .route(
+            krewos_web::terminal::XTERM_CSS_PATH,
+            get(|| async {
+                immutable_vendor_asset("text/css; charset=utf-8", krewos_web::terminal::XTERM_CSS)
+            }),
         )
         .route(krewos_web::meridian::TEXT_FONT_PATH, get(text_font))
         .route(krewos_web::meridian::MONO_FONT_PATH, get(mono_font))

@@ -279,3 +279,5 @@ mod workspace_agents_md_turn;
 mod workspace_explorer;
 #[path = "integration/workspace_tools_turn.rs"]
 mod workspace_tools_turn;
+#[path = "integration/xterm_vendor_route.rs"]
+mod xterm_vendor_route;

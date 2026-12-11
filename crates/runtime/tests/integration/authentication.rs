@@ -330,6 +330,9 @@ async fn login_page_and_failed_submissions_render_styled_cosmos_html_and_allow_f
     use krewos_web::meridian::{FAVICON_PATH, MONO_FONT_PATH, TEXT_FONT_PATH};
     use krewos_web::orrery::{THREE_CORE_PATH, THREE_MODULE_PATH};
     use krewos_web::shell_progressive::SHELL_PROGRESSIVE_SCRIPT_PATH;
+    use krewos_web::terminal::{
+        XTERM_CSS_PATH, XTERM_FIT_PATH, XTERM_MODULE_PATH, XTERM_UNICODE11_PATH,
+    };
 
     let (_dir, auth, _clock) = fixture();
     let router = secure_router(
@@ -339,17 +342,25 @@ async fn login_page_and_failed_submissions_render_styled_cosmos_html_and_allow_f
             .route(MONO_FONT_PATH, get(|| async { "ttf" }))
             .route(THREE_MODULE_PATH, get(|| async { "js" }))
             .route(THREE_CORE_PATH, get(|| async { "js" }))
+            .route(XTERM_MODULE_PATH, get(|| async { "js" }))
+            .route(XTERM_FIT_PATH, get(|| async { "js" }))
+            .route(XTERM_UNICODE11_PATH, get(|| async { "js" }))
+            .route(XTERM_CSS_PATH, get(|| async { "css" }))
             .route(SHELL_PROGRESSIVE_SCRIPT_PATH, get(|| async { "js" })),
         auth,
     );
 
-    // Public assets needed by `/login` (including 3D engine preload) must load without a session cookie.
+    // Public assets needed by `/login` (including 3D engine & xterm assets) must load without a session cookie.
     for asset in [
         FAVICON_PATH,
         TEXT_FONT_PATH,
         MONO_FONT_PATH,
         THREE_MODULE_PATH,
         THREE_CORE_PATH,
+        XTERM_MODULE_PATH,
+        XTERM_FIT_PATH,
+        XTERM_UNICODE11_PATH,
+        XTERM_CSS_PATH,
         SHELL_PROGRESSIVE_SCRIPT_PATH,
     ] {
         let response = router
@@ -616,4 +627,61 @@ async fn ca_crt_is_public_while_browser_routes_require_session_authentication() 
         .expect("body");
     let body_text = String::from_utf8(body_bytes.to_vec()).expect("utf8");
     assert!(body_text.contains("createImageBitmap") && body_text.contains("/browser/stream"));
+}
+
+#[tokio::test]
+async fn terminal_websocket_upgrade_requires_session_cookie_and_exact_origin() {
+    let (_dir, auth, _clock) = fixture();
+    let token = auth.login("owner", "fixture-password").expect("login");
+    let ws_path = "/api/agents/ash/terminal/tabs/main/ws";
+    let router = secure_router(Router::new().route(ws_path, get(|| async { "ok" })), auth);
+
+    // 1. Missing session cookie on WebSocket upgrade -> 401 Unauthorized
+    let no_cookie = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(ws_path)
+                .header("connection", "upgrade")
+                .header("upgrade", "websocket")
+                .header("origin", "http://127.0.0.1:3000")
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("response");
+    assert_eq!(no_cookie.status(), StatusCode::UNAUTHORIZED);
+
+    // 2. Valid cookie with wrong Origin on WebSocket upgrade -> 403 Forbidden
+    let bad_origin = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(ws_path)
+                .header("connection", "upgrade")
+                .header("upgrade", "websocket")
+                .header("origin", "https://evil.example")
+                .header("cookie", format!("krewos_session={}", token.expose()))
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("response");
+    assert_eq!(bad_origin.status(), StatusCode::FORBIDDEN);
+
+    // 3. Valid cookie with matching Origin passes auth middleware
+    let valid = router
+        .oneshot(
+            Request::builder()
+                .uri(ws_path)
+                .header("connection", "upgrade")
+                .header("upgrade", "websocket")
+                .header("origin", "http://127.0.0.1:3000")
+                .header("cookie", format!("krewos_session={}", token.expose()))
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("response");
+    assert_eq!(valid.status(), StatusCode::OK);
 }
