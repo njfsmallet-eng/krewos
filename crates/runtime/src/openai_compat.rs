@@ -191,7 +191,7 @@ fn upstream_failure_from_reqwest(err: reqwest::Error) -> OpenAiCompatError {
     };
     OpenAiCompatError::UpstreamFailed {
         kind,
-        detail: err.to_string(),
+        detail: err.without_url().to_string(),
     }
 }
 
@@ -1213,19 +1213,34 @@ fn responses_input_wire(messages: &[ChatCompletionMessage]) -> Value {
     Value::Array(items)
 }
 
+static SHARED_LLM_CLIENT: std::sync::OnceLock<Client> = std::sync::OnceLock::new();
+
+fn shared_blocking_llm_client() -> Result<&'static Client, OpenAiCompatError> {
+    if let Some(client) = SHARED_LLM_CLIENT.get() {
+        return Ok(client);
+    }
+    let built = Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(LLM_CONNECT_TIMEOUT)
+        .timeout(LLM_IDLE_TIMEOUT)
+        .pool_idle_timeout(Duration::from_secs(90))
+        .build()
+        .map_err(upstream_failure_from_reqwest)?;
+    let _ = SHARED_LLM_CLIENT.set(built);
+    SHARED_LLM_CLIENT
+        .get()
+        .ok_or_else(|| OpenAiCompatError::other("blocking client init race"))
+}
+
 /// OpenAI-compatible chat-completions client (BYOK bearer per request).
 #[derive(Debug, Clone)]
 pub struct OpenAiCompatProvider {
     config: OpenAiCompatConfig,
-    client: std::sync::Arc<std::sync::OnceLock<Client>>,
 }
 
 impl OpenAiCompatProvider {
     pub fn new(config: OpenAiCompatConfig) -> Self {
-        Self {
-            config,
-            client: std::sync::Arc::new(std::sync::OnceLock::new()),
-        }
+        Self { config }
     }
 
     pub fn config(&self) -> &OpenAiCompatConfig {
@@ -1233,18 +1248,7 @@ impl OpenAiCompatProvider {
     }
 
     fn blocking_client(&self) -> Result<&Client, OpenAiCompatError> {
-        if let Some(client) = self.client.get() {
-            return Ok(client);
-        }
-        let built = Client::builder()
-            .connect_timeout(LLM_CONNECT_TIMEOUT)
-            .timeout(LLM_IDLE_TIMEOUT)
-            .build()
-            .map_err(upstream_failure_from_reqwest)?;
-        let _ = self.client.set(built);
-        self.client
-            .get()
-            .ok_or_else(|| OpenAiCompatError::other("blocking client init race"))
+        shared_blocking_llm_client()
     }
 
     /// Complete one turn from a precompiled chat transcript; returns text chunks for [`message.delta`].
@@ -1903,6 +1907,12 @@ const SSE_LINE_MAX_BYTES: usize = 4 * 1024 * 1024;
 /// Largest non-SSE completion body buffered for the JSON fallback.
 const NON_SSE_BODY_MAX_BYTES: usize = 8 * 1024 * 1024;
 
+/// Maximum cumulative text + tool-call bytes retained by one SSE stream pass.
+const MAX_SSE_ACCUMULATED_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum distinct tool calls accumulated during a single SSE stream pass.
+const MAX_SSE_TOOL_CALLS: usize = 128;
+
 /// Bytes of a non-2xx body kept for the failure detail (truncated again before logging).
 const ERROR_BODY_MAX_BYTES: usize = 16 * 1024;
 
@@ -2077,17 +2087,18 @@ fn request_headers(api_key: &str, wire_api: WireApi) -> Result<HeaderMap, OpenAi
     match wire_api {
         WireApi::ChatCompletions | WireApi::Responses => {
             let auth = format!("Bearer {api_key}");
-            headers.insert(
-                AUTHORIZATION,
-                HeaderValue::from_str(&auth)
-                    .map_err(|_| OpenAiCompatError::other("invalid authorization header"))?,
-            );
+            let mut val = HeaderValue::from_str(&auth)
+                .map_err(|_| OpenAiCompatError::other("invalid authorization header"))?;
+            val.set_sensitive(true);
+            headers.insert(AUTHORIZATION, val);
         }
         WireApi::Gemini => {
+            let mut val = HeaderValue::from_str(api_key)
+                .map_err(|_| OpenAiCompatError::other("invalid x-goog-api-key header"))?;
+            val.set_sensitive(true);
             headers.insert(
                 reqwest::header::HeaderName::from_static("x-goog-api-key"),
-                HeaderValue::from_str(api_key)
-                    .map_err(|_| OpenAiCompatError::other("invalid x-goog-api-key header"))?,
+                val,
             );
         }
     }
@@ -2190,6 +2201,7 @@ struct SseTurnAccumulator {
     pending_thought_signature: Option<String>,
     finish_truncation: Option<String>,
     usage: LlmTokenUsage,
+    accumulated_bytes: usize,
 }
 
 impl SseTurnAccumulator {
@@ -2198,6 +2210,23 @@ impl SseTurnAccumulator {
             wire_api,
             ..Self::default()
         }
+    }
+
+    fn record_accumulated_bytes(&mut self, added: usize) -> Result<(), OpenAiCompatError> {
+        self.accumulated_bytes = self.accumulated_bytes.saturating_add(added);
+        if self.accumulated_bytes > MAX_SSE_ACCUMULATED_BYTES {
+            return Err(upstream_body_failure("upstream_stream_too_large"));
+        }
+        Ok(())
+    }
+
+    fn ensure_tool_call_slot(&self, index: u64) -> Result<(), OpenAiCompatError> {
+        if !self.tool_builders.contains_key(&index)
+            && self.tool_builders.len() >= MAX_SSE_TOOL_CALLS
+        {
+            return Err(upstream_body_failure("upstream_too_many_tool_calls"));
+        }
+        Ok(())
     }
 
     fn feed_line(
@@ -2250,6 +2279,7 @@ impl SseTurnAccumulator {
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
         {
+            self.record_accumulated_bytes(content.len())?;
             on_content(content);
             self.chunks.push(content.to_string());
         }
@@ -2259,6 +2289,13 @@ impl SseTurnAccumulator {
         {
             for entry in tool_calls {
                 let index = entry.get("index").and_then(|v| v.as_u64()).unwrap_or(0);
+                self.ensure_tool_call_slot(index)?;
+                if let Some(args) = entry
+                    .pointer("/function/arguments")
+                    .and_then(|v| v.as_str())
+                {
+                    self.record_accumulated_bytes(args.len())?;
+                }
                 let builder = self.tool_builders.entry(index).or_default();
                 if let Some(id) = entry.get("id").and_then(|v| v.as_str()) {
                     builder.call_id = Some(id.to_string());
@@ -2321,6 +2358,7 @@ impl SseTurnAccumulator {
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
                 {
+                    self.record_accumulated_bytes(delta.len())?;
                     on_content(delta);
                     self.chunks.push(delta.to_string());
                 }
@@ -2328,10 +2366,16 @@ impl SseTurnAccumulator {
             "response.output_item.added" | "response.output_item.done" => {
                 let item = value.get("item").unwrap_or(&Value::Null);
                 if item.get("type").and_then(Value::as_str) == Some("function_call") {
-                    let builder = self
-                        .tool_builders
-                        .entry(output_index.unwrap_or(0))
-                        .or_default();
+                    let key = output_index.unwrap_or(0);
+                    self.ensure_tool_call_slot(key)?;
+                    if let Some(args) = item
+                        .get("arguments")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        self.record_accumulated_bytes(args.len())?;
+                    }
+                    let builder = self.tool_builders.entry(key).or_default();
                     if let Some(id) = item.get("call_id").and_then(Value::as_str) {
                         builder.call_id = Some(id.to_string());
                     }
@@ -2350,8 +2394,11 @@ impl SseTurnAccumulator {
             }
             "response.function_call_arguments.delta" => {
                 if let Some(delta) = value.get("delta").and_then(Value::as_str) {
+                    let key = output_index.unwrap_or(0);
+                    self.ensure_tool_call_slot(key)?;
+                    self.record_accumulated_bytes(delta.len())?;
                     self.tool_builders
-                        .entry(output_index.unwrap_or(0))
+                        .entry(key)
                         .or_default()
                         .arguments
                         .push_str(delta);
@@ -2423,6 +2470,7 @@ impl SseTurnAccumulator {
                         .next_back()
                         .map(|idx| idx + 1)
                         .unwrap_or(0);
+                    self.ensure_tool_call_slot(next_index)?;
                     let call_id = fc
                         .get("id")
                         .and_then(Value::as_str)
@@ -2440,6 +2488,7 @@ impl SseTurnAccumulator {
                         }
                         _ => "{}".into(),
                     };
+                    self.record_accumulated_bytes(arguments.len())?;
                     let thought_signature =
                         part_sig.or_else(|| self.pending_thought_signature.take());
                     self.tool_builders.insert(
@@ -2473,6 +2522,7 @@ impl SseTurnAccumulator {
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
                 {
+                    self.record_accumulated_bytes(text.len())?;
                     on_content(text);
                     self.chunks.push(text.to_string());
                 }
@@ -2799,10 +2849,6 @@ pub const PROVIDER_UNAUTHORIZED_DETAIL: &str = "provider_unauthorized";
 
 /// Wire detail for upstream provider failures other than 401 (5xx, transport, bad stream).
 pub const PROVIDER_UPSTREAM_FAILED_DETAIL: &str = "provider_upstream_failed";
-
-pub fn status() -> &'static str {
-    "openai-compat-ready"
-}
 
 #[cfg(test)]
 mod tests {

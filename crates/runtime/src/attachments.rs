@@ -36,6 +36,9 @@ pub const MAX_ATTACHMENTS_PER_TURN: usize = IMAGE_ATTACHMENT_MAX_COUNT;
 /// Orphans (never attached) older than this are purged (at startup, then every sweep).
 pub const ORPHAN_ATTACHMENT_MAX_AGE_SECS: u64 = 24 * 60 * 60;
 
+/// Cap concurrent image decode/re-encode tasks so parallel uploads cannot exhaust blocking workers.
+static IMAGE_DECODE_SEMAPHORE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+
 /// Image formats accepted for upload, detected from their leading bytes.
 pub fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
     const PNG: &[u8] = &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
@@ -226,6 +229,12 @@ pub async fn post_attachment(
             return crate::api_http_errors::internal_api_error("attachment id generation failed");
         }
     };
+    let _decode_permit = match IMAGE_DECODE_SEMAPHORE.acquire().await {
+        Ok(permit) => permit,
+        Err(_) => {
+            return crate::api_http_errors::internal_api_error("image decode limiter closed");
+        }
+    };
     let write = {
         let dir = dir.clone();
         let id = id.clone();
@@ -322,6 +331,10 @@ pub async fn get_attachment(
     headers.insert(
         header::CONTENT_DISPOSITION,
         HeaderValue::from_static("inline"),
+    );
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("default-src 'none'; sandbox"),
     );
     response
 }

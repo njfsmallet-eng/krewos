@@ -286,14 +286,6 @@ impl GroupTurnQueueHub {
     /// Enqueue an internal system continuation turn (approval resolution or vault secret
     /// fulfillment) on a group circle WITHOUT incrementing `enqueue_generation` so active peer
     /// wakes are not falsely preempted with `canal_stop = user_preempted`.
-    pub fn enqueue_continuation(
-        self: &Arc<Self>,
-        state: Arc<RuntimeApiState>,
-        prepared: GroupTurnPrepared,
-    ) -> u32 {
-        self.enqueue_continuation_on(state, prepared, &tokio::runtime::Handle::current())
-    }
-
     pub(crate) fn enqueue_continuation_on(
         self: &Arc<Self>,
         state: Arc<RuntimeApiState>,

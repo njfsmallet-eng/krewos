@@ -29,6 +29,7 @@ pub struct StdioCommand {
 /// Explicit exports and environment references cannot expose control-plane secrets.
 pub fn runtime_secret_variable(name: &str) -> bool {
     name == "KREWOS_BROWSER_MCP_TOKEN"
+        || name == "KREWOS_BREW_PROXY_TOKEN"
         || name == crate::vault::KREWOS_VAULT_KEY_ENV
         || [
             "KREWOS_AUTH_",
@@ -39,6 +40,29 @@ pub fn runtime_secret_variable(name: &str) -> bool {
         ]
         .iter()
         .any(|prefix| name.starts_with(prefix))
+        || matches!(
+            name,
+            "OPENAI_API_KEY" | "ANTHROPIC_API_KEY" | "GEMINI_API_KEY"
+        )
+}
+
+fn sanitize_proxy_env_value(name: &str, raw: String) -> String {
+    let is_proxy = matches!(
+        name.to_ascii_lowercase().as_str(),
+        "http_proxy" | "https_proxy" | "all_proxy"
+    );
+    if !is_proxy {
+        return raw;
+    }
+    let Ok(mut parsed) = reqwest::Url::parse(raw.trim()) else {
+        return raw;
+    };
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        let _ = parsed.set_username("");
+        let _ = parsed.set_password(None);
+        return parsed.to_string();
+    }
+    raw
 }
 
 impl StdioSandbox {
@@ -100,7 +124,7 @@ impl StdioSandbox {
             "BUN_INSTALL_CACHE_DIR",
         ] {
             if let Some(value) = lookup(name) {
-                env.insert(name.to_owned(), value);
+                env.insert(name.to_owned(), sanitize_proxy_env_value(name, value));
             }
         }
         env.entry("PATH".into())

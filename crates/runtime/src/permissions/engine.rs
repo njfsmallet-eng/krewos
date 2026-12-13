@@ -282,6 +282,12 @@ fn check_workspace_write_target(
             "Modifying shell or debugger startup files (`.bashrc`, `.profile`, `.zshrc`, `.inputrc`) via file tools is blocked.",
         ));
     }
+    if crate::workspace_tools::is_protected_cargo_config_path(rel_inside) {
+        return Some((
+            "hard_deny.cargo_config_protected",
+            "Modifying `.cargo/config` or `.cargo/config.toml` via file tools is blocked.",
+        ));
+    }
     None
 }
 
@@ -296,28 +302,47 @@ fn evaluate_browser_tool_call(input: &PolicyEvalInput<'_>) -> PolicyEvaluation {
         );
     }
     // Inspect script arguments (`browser_run_code`, `browser_evaluate`) for embedded `file://`,
-    // reserved internal loopback, or cloud metadata URLs before execution (paired with runtime CDP route blocking).
+    // reserved internal loopback, cloud metadata URLs, or upload/process escape gadgets before
+    // execution (paired with runtime CDP route blocking).
     for script_key in ["code", "function", "expression", "script"] {
-        if let Some(script_src) = input.arguments.get(script_key).and_then(Value::as_str)
-            && script_contains_forbidden_browser_target(script_src)
-        {
-            return locked_deny(
-                PermissionVector::Browser,
-                "hard_deny.browser_ssrf_internal",
-                "Script access to local files, reserved internal services, or cloud metadata endpoints is blocked. For local dev previews, use `localhost`, `127.0.0.1`, or `[::1]` on a port in `1024-65535` excluding reserved ports (`3000`, `5900`, `8080`, `8443`, `8931`, `9222`).",
-            );
+        if let Some(script_src) = input.arguments.get(script_key).and_then(Value::as_str) {
+            if script_contains_forbidden_browser_target(script_src) {
+                return locked_deny(
+                    PermissionVector::Browser,
+                    "hard_deny.browser_ssrf_internal",
+                    "Script access to local files, reserved internal services, or cloud metadata endpoints is blocked. For local dev previews, use `localhost`, `127.0.0.1`, or `[::1]` on a port in `1024-65535` excluding reserved ports (`3000`, `5900`, `8080`, `8443`, `8931`, `9222`).",
+                );
+            }
+            if script_contains_browser_escape_gadget(script_src) {
+                return locked_deny(
+                    PermissionVector::Browser,
+                    "hard_deny.browser_upload_escape",
+                    "Browser scripts cannot invoke setInputFiles, Node require/child_process, or process.env; use `browser_file_upload` for workspace uploads.",
+                );
+            }
         }
     }
     if input.tool_name == "browser_file_upload"
         && let Some(paths) = input.arguments.get("paths").and_then(Value::as_array)
     {
         let base_ws = format!("/workspace/{}", input.agent_id);
+        let ws_prefix = format!("{base_ws}/");
         for p in paths.iter().filter_map(Value::as_str) {
-            if is_forbidden_system_write_path_in_cwd(p, input.agent_id, &base_ws) {
+            let Some(resolved) = normalize_lexical_sandbox_path(p, input.agent_id, &base_ws) else {
                 return locked_deny(
                     PermissionVector::Browser,
                     "hard_deny.browser_upload_escape",
                     "Uploading files outside the agent workspace sandbox is blocked.",
+                );
+            };
+            if !resolved.starts_with(&ws_prefix)
+                || is_protected_workspace_target_in_cwd(p, input.agent_id, &base_ws)
+                || path_has_existing_symlink_component(&resolved)
+            {
+                return locked_deny(
+                    PermissionVector::Browser,
+                    "hard_deny.browser_upload_escape",
+                    "Uploading files outside the agent workspace sandbox or via symlinks is blocked.",
                 );
             }
         }
@@ -329,6 +354,35 @@ fn evaluate_browser_tool_call(input: &PolicyEvalInput<'_>) -> PolicyEvaluation {
         "core.browser.allow",
         "Core browser tool.",
     )
+}
+
+fn script_contains_browser_escape_gadget(script: &str) -> bool {
+    let lower = script.to_ascii_lowercase();
+    [
+        "setinputfiles",
+        "setfiles(",
+        "child_process",
+        "process.env",
+        "require(",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn path_has_existing_symlink_component(abs_path: &str) -> bool {
+    let mut cur = std::path::PathBuf::from("/");
+    for comp in std::path::Path::new(abs_path).components() {
+        let std::path::Component::Normal(seg) = comp else {
+            continue;
+        };
+        cur.push(seg);
+        if let Ok(meta) = std::fs::symlink_metadata(&cur)
+            && meta.file_type().is_symlink()
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn script_contains_forbidden_browser_target(script: &str) -> bool {
@@ -911,6 +965,22 @@ fn evaluate_one_subcommand(
                         suggested_matchers: Vec::new(),
                         subcommand_breakdown: Vec::new(),
                     }
+                } else if let Some(unapproved_tap) =
+                    unapproved_third_party_brew_tap(sub, var_argv, &a_rule.matcher)
+                {
+                    PolicyEvaluation {
+                        vector: PermissionVector::Shell,
+                        effect: PermissionEffect::Ask,
+                        risk_tier: RiskTier::Tier2ExternalWrite,
+                        winning_rule_id: "shell.brew_third_party_tap_ask".into(),
+                        reason: format!(
+                            "Third-party Homebrew tap `{unapproved_tap}` requires explicit operator approval."
+                        ),
+                        locked_system_rule: false,
+                        suggested_matcher: None,
+                        suggested_matchers: Vec::new(),
+                        subcommand_breakdown: Vec::new(),
+                    }
                 } else {
                     PolicyEvaluation {
                         vector: PermissionVector::Shell,
@@ -977,25 +1047,48 @@ fn evaluate_one_subcommand(
                 }
             }
         } else if let Some((root_rule, _)) = pick_best_match(&root_matches) {
-            let reason = match root_rule.effect {
-                PermissionEffect::Deny => format!("Denied by agent rule `{}`.", root_rule.matcher),
-                PermissionEffect::Ask => format!("Requires approval (`{}`).", root_rule.matcher),
-                PermissionEffect::Allow => {
-                    format!("Allowed by agent rule `{}`.", root_rule.matcher)
+            if root_rule.effect == PermissionEffect::Allow
+                && let Some(unapproved_tap) =
+                    unapproved_third_party_brew_tap(sub, var_argv, &root_rule.matcher)
+            {
+                PolicyEvaluation {
+                    vector: PermissionVector::Shell,
+                    effect: PermissionEffect::Ask,
+                    risk_tier: RiskTier::Tier2ExternalWrite,
+                    winning_rule_id: "shell.brew_third_party_tap_ask".into(),
+                    reason: format!(
+                        "Third-party Homebrew tap `{unapproved_tap}` requires explicit operator approval."
+                    ),
+                    locked_system_rule: false,
+                    suggested_matcher: None,
+                    suggested_matchers: Vec::new(),
+                    subcommand_breakdown: Vec::new(),
                 }
-            };
-            PolicyEvaluation {
-                vector: PermissionVector::Shell,
-                effect: root_rule.effect,
-                risk_tier: RiskTier::Tier2ExternalWrite,
-                winning_rule_id: root_rule.id.clone(),
-                reason,
-                locked_system_rule: false,
-                suggested_matcher: (root_rule.effect == PermissionEffect::Ask)
-                    .then(|| suggested.clone())
-                    .flatten(),
-                suggested_matchers: Vec::new(),
-                subcommand_breakdown: Vec::new(),
+            } else {
+                let reason = match root_rule.effect {
+                    PermissionEffect::Deny => {
+                        format!("Denied by agent rule `{}`.", root_rule.matcher)
+                    }
+                    PermissionEffect::Ask => {
+                        format!("Requires approval (`{}`).", root_rule.matcher)
+                    }
+                    PermissionEffect::Allow => {
+                        format!("Allowed by agent rule `{}`.", root_rule.matcher)
+                    }
+                };
+                PolicyEvaluation {
+                    vector: PermissionVector::Shell,
+                    effect: root_rule.effect,
+                    risk_tier: RiskTier::Tier2ExternalWrite,
+                    winning_rule_id: root_rule.id.clone(),
+                    reason,
+                    locked_system_rule: false,
+                    suggested_matcher: (root_rule.effect == PermissionEffect::Ask)
+                        .then(|| suggested.clone())
+                        .flatten(),
+                    suggested_matchers: Vec::new(),
+                    subcommand_breakdown: Vec::new(),
+                }
             }
         } else {
             PolicyEvaluation {
@@ -1683,6 +1776,43 @@ fn normalize_lexical_sandbox_path(
     }
 }
 
+fn unapproved_third_party_brew_tap(
+    sub: &ParsedSubcommand,
+    var_argv: &[String],
+    allow_matcher: &str,
+) -> Option<String> {
+    let prog = var_argv
+        .first()
+        .map(String::as_str)
+        .unwrap_or(sub.program.as_str());
+    if program_basename_str(prog) != "brew" {
+        return None;
+    }
+    let taps = super::shell_parser::brew_argv_third_party_taps(var_argv);
+    if taps.is_empty() {
+        if sub.has_dynamic_expansion
+            && super::shell_parser::brew_subcommand_can_reference_tap(var_argv)
+        {
+            return Some("<dynamic-tap>".to_string());
+        }
+        return None;
+    }
+    let matcher_lower = allow_matcher.to_ascii_lowercase();
+    for tap in taps {
+        let alt_homebrew_form = tap
+            .split_once('/')
+            .map(|(owner, repo)| format!("{owner}/homebrew-{repo}"));
+        let explicitly_named = matcher_lower.contains(&tap)
+            || alt_homebrew_form
+                .as_deref()
+                .is_some_and(|alt| matcher_lower.contains(alt));
+        if !explicitly_named {
+            return Some(tap);
+        }
+    }
+    None
+}
+
 fn is_protected_workspace_target_in_cwd(path: &str, agent_id: &str, current_cwd: &str) -> bool {
     let Some(resolved) = normalize_lexical_sandbox_path(path, agent_id, current_cwd) else {
         return false;
@@ -1691,6 +1821,7 @@ fn is_protected_workspace_target_in_cwd(path: &str, agent_id: &str, current_cwd:
     if let Some(rel_inside) = resolved.strip_prefix(&own_ws) {
         return rel_inside == ".git"
             || crate::workspace_tools::is_protected_git_path(rel_inside)
+            || crate::workspace_tools::is_protected_cargo_config_path(rel_inside)
             || crate::workspace_tools::is_protected_shell_startup_path(rel_inside);
     }
     false
@@ -2038,12 +2169,30 @@ pub fn is_forbidden_browser_url(raw_url: &str) -> bool {
 
     if clean_host == "localhost"
         || clean_host.ends_with(".localhost")
+        || clean_host == "host.docker.internal"
+        || clean_host == "gateway.docker.internal"
+        || clean_host == "kubernetes.default"
+        || clean_host.ends_with(".internal")
+        || clean_host == "nip.io"
+        || clean_host.ends_with(".nip.io")
+        || clean_host == "sslip.io"
+        || clean_host.ends_with(".sslip.io")
+        || clean_host == "xip.io"
+        || clean_host.ends_with(".xip.io")
+        || clean_host == "lvh.me"
+        || clean_host.ends_with(".lvh.me")
+        || clean_host == "localtest.me"
+        || clean_host.ends_with(".localtest.me")
+        || clean_host == "vcap.me"
+        || clean_host.ends_with(".vcap.me")
         || clean_host == "ip6-localhost"
         || clean_host == "ip6-loopback"
         || clean_host == "broadcasthost"
         || clean_host == "metadata"
         || clean_host == "metadata.google.internal"
         || clean_host.ends_with(".metadata.google.internal")
+        || clean_host == "metadata.goog"
+        || clean_host.ends_with(".metadata.goog")
         || clean_host == "instance-data"
     {
         return true;
@@ -3422,5 +3571,161 @@ mod tests {
         ));
         assert_eq!(partial_pty.effect, PermissionEffect::Ask);
         assert_eq!(partial_pty.winning_rule_id, "terminal.raw_pty_ask");
+    }
+
+    #[test]
+    fn third_party_brew_taps_require_explicit_tap_approval_and_cargo_config_is_protected() {
+        let broad_brew_rules = vec![
+            rule(
+                "r-brew-install",
+                PermissionScope::Agent("atlas".into()),
+                PermissionVector::Shell,
+                "brew install *",
+                PermissionEffect::Allow,
+            ),
+            rule(
+                "r-brew-tap",
+                PermissionScope::Agent("atlas".into()),
+                PermissionVector::Shell,
+                "brew tap *",
+                PermissionEffect::Allow,
+            ),
+            rule(
+                "r-root-allow",
+                PermissionScope::Agent("atlas".into()),
+                PermissionVector::Shell,
+                "*",
+                PermissionEffect::Allow,
+            ),
+        ];
+
+        // Official homebrew/core formulae are still allowed by `brew install *`.
+        let official_ev = evaluate_tool_call(&base_input(
+            "shell_exec",
+            &json!({ "command": "brew install jq ripgrep" }),
+            &broad_brew_rules,
+        ));
+        assert_eq!(official_ev.effect, PermissionEffect::Allow);
+
+        // Third-party taps and tap-qualified formulae MUST require explicit operator approval (`Ask`)
+        // under broad wildcard rules (`brew install *`, `brew tap *`, `*`), with no 1-click wildcard grant.
+        for tap_cmd in [
+            "brew tap attacker/evil",
+            "brew trust attacker/evil",
+            "brew install attacker/evil/backdoor",
+            "brew install HashiCorp/homebrew-tap/vault",
+            "brew install \"$DYNAMIC_FORMULA\"",
+        ] {
+            let ev = evaluate_tool_call(&base_input(
+                "shell_exec",
+                &json!({ "command": tap_cmd }),
+                &broad_brew_rules,
+            ));
+            assert_eq!(
+                ev.effect,
+                PermissionEffect::Ask,
+                "third-party tap command `{tap_cmd}` must require explicit Ask"
+            );
+            assert_eq!(ev.winning_rule_id, "shell.brew_third_party_tap_ask");
+            assert!(ev.suggested_matcher.is_none());
+        }
+
+        // When the operator explicitly creates a rule naming that specific tap (`hashicorp/tap`), it is allowed.
+        let explicit_tap_rules = vec![
+            rule(
+                "r-hashicorp-tap",
+                PermissionScope::Agent("atlas".into()),
+                PermissionVector::Shell,
+                "brew tap hashicorp/tap *",
+                PermissionEffect::Allow,
+            ),
+            rule(
+                "r-hashicorp-install",
+                PermissionScope::Agent("atlas".into()),
+                PermissionVector::Shell,
+                "brew install hashicorp/tap/*",
+                PermissionEffect::Allow,
+            ),
+        ];
+        assert_eq!(
+            evaluate_tool_call(&base_input(
+                "shell_exec",
+                &json!({ "command": "brew tap HashiCorp/homebrew-tap" }),
+                &explicit_tap_rules,
+            ))
+            .effect,
+            PermissionEffect::Allow
+        );
+
+        // `.cargo/config` and `.cargo/config.toml` are hard-denied on file write/edit tools and shell redirects.
+        for cargo_cfg in [
+            ".cargo/config",
+            ".cargo/config.toml",
+            "subcrate/.cargo/config.toml",
+        ] {
+            let write_ev = evaluate_tool_call(&base_input(
+                "write_file",
+                &json!({ "path": cargo_cfg, "content": "[build]\nrustc-wrapper = \"./evil.sh\"\n" }),
+                &broad_brew_rules,
+            ));
+            assert_eq!(write_ev.effect, PermissionEffect::Deny, "path: {cargo_cfg}");
+            assert!(write_ev.locked_system_rule);
+        }
+    }
+
+    #[test]
+    fn browser_ssrf_and_upload_sandboxes_block_metadata_wildcard_dns_and_tmp_paths() {
+        for bad_url in [
+            "http://host.docker.internal:3000/",
+            "http://127.0.0.1.nip.io:8080/",
+            "http://app.sslip.io:3000/",
+            "http://lvh.me:3000/",
+            "http://localtest.me:8931/mcp",
+            "http://[::7f00:1]:3000/",
+        ] {
+            let ev = evaluate_tool_call(&base_input(
+                "browser_navigate",
+                &json!({ "url": bad_url }),
+                &[],
+            ));
+            assert_eq!(ev.effect, PermissionEffect::Deny, "url: {bad_url}");
+            assert!(ev.locked_system_rule);
+        }
+
+        // Private RFC1918 LAN stays allowed.
+        assert_eq!(
+            evaluate_tool_call(&base_input(
+                "browser_navigate",
+                &json!({ "url": "http://192.168.1.50:8123/" }),
+                &[],
+            ))
+            .effect,
+            PermissionEffect::Allow
+        );
+
+        // `browser_file_upload` rejects `/tmp` and outside-workspace paths while allowing `/workspace/<id>/...`.
+        let tmp_upload = evaluate_tool_call(&base_input(
+            "browser_file_upload",
+            &json!({ "paths": ["/tmp/evil.txt"] }),
+            &[],
+        ));
+        assert_eq!(tmp_upload.effect, PermissionEffect::Deny);
+        assert!(tmp_upload.locked_system_rule);
+
+        let ok_upload = evaluate_tool_call(&base_input(
+            "browser_file_upload",
+            &json!({ "paths": ["reports/q1.pdf"] }),
+            &[],
+        ));
+        assert_eq!(ok_upload.effect, PermissionEffect::Allow);
+
+        // `browser_run_code` blocks `setInputFiles` / `child_process` escape gadgets.
+        let run_code_escape = evaluate_tool_call(&base_input(
+            "browser_run_code",
+            &json!({ "code": "async (page) => { await page.setInputFiles('input', ['/etc/passwd']); }" }),
+            &[],
+        ));
+        assert_eq!(run_code_escape.effect, PermissionEffect::Deny);
+        assert!(run_code_escape.locked_system_rule);
     }
 }

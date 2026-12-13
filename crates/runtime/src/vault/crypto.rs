@@ -2,12 +2,13 @@
 
 use std::fmt;
 use std::sync::OnceLock;
-use std::sync::atomic::{Ordering, compiler_fence};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 use thiserror::Error;
+use zeroize::Zeroize;
 
 use super::VaultScope;
 
@@ -53,6 +54,9 @@ fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
     let mut outer = Sha256::new();
     outer.update(opad);
     outer.update(inner_hash);
+    k_block.zeroize();
+    ipad.zeroize();
+    opad.zeroize();
     outer.finalize().into()
 }
 
@@ -63,11 +67,13 @@ pub fn hkdf_sha256_32(salt: &[u8], ikm: &[u8], info: &[u8]) -> [u8; 32] {
     } else {
         salt
     };
-    let prk = hmac_sha256(effective_salt, ikm);
+    let mut prk = hmac_sha256(effective_salt, ikm);
     let mut t_input = Vec::with_capacity(info.len() + 1);
     t_input.extend_from_slice(info);
     t_input.push(0x01);
-    hmac_sha256(&prk, &t_input)
+    let derived = hmac_sha256(&prk, &t_input);
+    prk.zeroize();
+    derived
 }
 
 #[inline]
@@ -317,11 +323,13 @@ pub fn aead_chacha20_poly1305_seal(
     aad: &[u8],
     plaintext: &[u8],
 ) -> (Vec<u8>, [u8; 16]) {
-    let otk_block = chacha20_block(key, 0, nonce);
+    let mut otk_block = chacha20_block(key, 0, nonce);
     let mut otk = [0u8; 32];
     otk.copy_from_slice(&otk_block[..32]);
     let ciphertext = chacha20_xor(key, 1, nonce, plaintext);
     let tag = poly1305_aead_tag(aad, &ciphertext, &otk);
+    otk_block.zeroize();
+    otk.zeroize();
     (ciphertext, tag)
 }
 
@@ -333,15 +341,13 @@ pub fn aead_chacha20_poly1305_open(
     ciphertext: &[u8],
     tag: &[u8; 16],
 ) -> Result<Vec<u8>, VaultError> {
-    let otk_block = chacha20_block(key, 0, nonce);
+    let mut otk_block = chacha20_block(key, 0, nonce);
     let mut otk = [0u8; 32];
     otk.copy_from_slice(&otk_block[..32]);
     let expected_tag = poly1305_aead_tag(aad, ciphertext, &otk);
-    let mut diff = 0u8;
-    for (a, b) in expected_tag.iter().zip(tag.iter()) {
-        diff |= a ^ b;
-    }
-    if diff != 0 {
+    otk_block.zeroize();
+    otk.zeroize();
+    if !bool::from(expected_tag.ct_eq(tag)) {
         return Err(VaultError::Crypto("authentication tag mismatch".into()));
     }
     Ok(chacha20_xor(key, 1, nonce, ciphertext))
@@ -361,13 +367,7 @@ impl fmt::Debug for VaultKey {
 
 impl Drop for VaultKey {
     fn drop(&mut self) {
-        for byte in &mut self.bytes {
-            // SAFETY: `byte` is a valid, aligned, exclusive mutable reference into `self.bytes`.
-            unsafe {
-                std::ptr::write_volatile(byte, 0);
-            }
-        }
-        compiler_fence(Ordering::SeqCst);
+        self.bytes.zeroize();
     }
 }
 

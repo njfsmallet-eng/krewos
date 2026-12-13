@@ -273,28 +273,6 @@ impl TurnTrace {
     }
 
     #[allow(clippy::too_many_arguments)]
-    /// One agent or MCP tool invocation inside a turn (`KREWOS_DEBUG` / `RUST_LOG=debug`).
-    pub fn log_tool_call(
-        &self,
-        agent_id: &str,
-        call_id: &str,
-        tool_name: &str,
-        status: &'static str,
-        refuse_reason: &'static str,
-        ok: Option<bool>,
-    ) {
-        log_tool_call_with_turn_id(
-            self.turn_id.as_str(),
-            agent_id,
-            call_id,
-            tool_name,
-            status,
-            refuse_reason,
-            ok,
-        );
-    }
-
-    #[allow(clippy::too_many_arguments)]
     pub fn log_llm(
         &self,
         agent_id: &str,
@@ -380,9 +358,7 @@ pub fn http_outcome_from_one_turn(outcome: &OneTurnOutcome) -> HttpTurnOutcome {
             ..
         } => HttpTurnOutcome::RefusedProviderUnauthorized,
         OneTurnOutcome::FailedUpstream { .. } => HttpTurnOutcome::FailedUpstream,
-        OneTurnOutcome::RefusedSkillNotFound | OneTurnOutcome::RefusedAgentNotFound => {
-            HttpTurnOutcome::RefusedSkillNotFound
-        }
+        OneTurnOutcome::RefusedSkillNotFound => HttpTurnOutcome::RefusedSkillNotFound,
     }
 }
 
@@ -396,7 +372,6 @@ pub fn one_turn_outcome_code(outcome: &OneTurnOutcome) -> &'static str {
         } => "refused_provider_unauthorized",
         OneTurnOutcome::FailedUpstream { .. } => "failed_upstream",
         OneTurnOutcome::RefusedSkillNotFound => "refused_skill_not_found",
-        OneTurnOutcome::RefusedAgentNotFound => "refused_agent_not_found",
     }
 }
 
@@ -408,9 +383,7 @@ pub fn llm_trace_outcome(outcome: &OneTurnOutcome, silent: bool) -> LlmTraceOutc
             ..
         } => LlmTraceOutcome::RefusedProvider,
         OneTurnOutcome::FailedUpstream { .. } => LlmTraceOutcome::FailedUpstream,
-        OneTurnOutcome::RefusedSkillNotFound | OneTurnOutcome::RefusedAgentNotFound => {
-            LlmTraceOutcome::RefusedProvider
-        }
+        OneTurnOutcome::RefusedSkillNotFound => LlmTraceOutcome::RefusedProvider,
         OneTurnOutcome::Completed { .. } => {
             if silent {
                 LlmTraceOutcome::Silent

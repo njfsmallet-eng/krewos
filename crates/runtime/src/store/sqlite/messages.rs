@@ -908,17 +908,6 @@ impl SqliteStore {
             .map(|_| ())
     }
 
-    /// Find or create canonical DM and persist only the user message (silent assistant turn).
-    pub fn create_thread_and_append_user_message(
-        &self,
-        agent_id: &str,
-        user_body: &str,
-    ) -> Result<(Thread, Message), StoreError> {
-        let thread = self.find_or_create_agent_owned_thread(agent_id)?;
-        let user = self.append_user_turn_message_for_agent(agent_id, &thread.id, user_body)?;
-        Ok((thread, user))
-    }
-
     /// Persist user + assistant messages for one turn in a single transaction (no partial rows on error).
     pub fn append_turn_messages(
         &self,

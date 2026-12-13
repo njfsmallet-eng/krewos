@@ -149,6 +149,7 @@ pub async fn delete_agent(
         .await
     {
         Ok(sandbox_uid) => {
+            state.cancel_dm_turns(None, Some(&agent_id));
             // Slugs are reused: a later agent with the same name must not inherit this memory
             // or sandbox workspace directory.
             let remove_id = agent_id.clone();

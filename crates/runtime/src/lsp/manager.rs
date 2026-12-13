@@ -253,9 +253,32 @@ impl LspClient {
 
         #[cfg(unix)]
         {
+            use nix::libc;
             cmd.process_group(0);
             if let SandboxIdentity::SwitchTo { uid, gid } = identity {
                 cmd.gid(gid.get()).uid(uid.get());
+            }
+            // SAFETY: `umask` and `setrlimit` are async-signal-safe POSIX syscalls invoked in the
+            // forked child before `exec` without heap allocation or locks.
+            unsafe {
+                cmd.pre_exec(|| {
+                    libc::umask(0o007);
+                    let nofile = libc::rlimit {
+                        rlim_cur: libc::rlim_t::from(crate::shell_exec::SHELL_EXEC_NOFILE_MAX),
+                        rlim_max: libc::rlim_t::from(crate::shell_exec::SHELL_EXEC_NOFILE_MAX),
+                    };
+                    let _ = libc::setrlimit(libc::RLIMIT_NOFILE, &nofile);
+                    let nproc = libc::rlimit {
+                        rlim_cur: libc::rlim_t::from(
+                            crate::shell_exec::SHELL_EXEC_NPROC_MAX_DEFAULT,
+                        ),
+                        rlim_max: libc::rlim_t::from(
+                            crate::shell_exec::SHELL_EXEC_NPROC_MAX_DEFAULT,
+                        ),
+                    };
+                    let _ = libc::setrlimit(libc::RLIMIT_NPROC, &nproc);
+                    Ok(())
+                });
             }
         }
 
@@ -493,7 +516,25 @@ impl LspClient {
                 }
             }
         });
-        if lang == LspLanguage::TypeScript
+        if lang == LspLanguage::Rust
+            && let Some(obj) = init_params.as_object_mut()
+        {
+            // Disable automatic `build.rs` and procedural macro execution during zero-conf LSP
+            // diagnostics so inspecting untrusted workspace Rust code never executes arbitrary code.
+            obj.insert(
+                "initializationOptions".to_string(),
+                json!({
+                    "cargo": {
+                        "buildScripts": {
+                            "enable": false
+                        }
+                    },
+                    "procMacro": {
+                        "enable": false
+                    }
+                }),
+            );
+        } else if lang == LspLanguage::TypeScript
             && let Some(obj) = init_params.as_object_mut()
         {
             let mut tsserver_opts = serde_json::Map::new();
@@ -508,15 +549,18 @@ impl LspClient {
             );
             if let Some(tsserver_js) = crate::lsp::provision::resolve_tsserver_fallback_path(binary)
             {
-                tsserver_opts.insert(
-                    "fallbackPath".to_string(),
-                    Value::String(tsserver_js.to_string_lossy().into_owned()),
-                );
+                let ts_path = tsserver_js.to_string_lossy().into_owned();
+                tsserver_opts.insert("path".to_string(), Value::String(ts_path.clone()));
+                tsserver_opts.insert("fallbackPath".to_string(), Value::String(ts_path));
             }
             obj.insert(
                 "initializationOptions".to_string(),
                 json!({
-                    "tsserver": Value::Object(tsserver_opts)
+                    "tsserver": Value::Object(tsserver_opts),
+                    "disableAutomaticTypingAcquisition": true,
+                    "preferences": {
+                        "disableAutomaticTypingAcquisition": true
+                    }
                 }),
             );
         }

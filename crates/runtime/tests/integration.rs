@@ -157,8 +157,6 @@ mod llm_live_byok_turn;
 mod llm_retry_hardening;
 #[path = "integration/lsp_bridge.rs"]
 mod lsp_bridge;
-#[path = "integration/mcp_grants_gateway.rs"]
-mod mcp_grants_gateway;
 #[path = "integration/mcp_proxy_env.rs"]
 mod mcp_proxy_env;
 #[path = "integration/mcp_sandbox.rs"]

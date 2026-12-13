@@ -222,6 +222,13 @@ impl ParsedSubcommand {
         {
             return None;
         }
+        if self.program_basename() == "brew"
+            && (!brew_argv_third_party_taps(&self.argv).is_empty()
+                || (self.has_dynamic_expansion && brew_subcommand_can_reference_tap(&self.argv)))
+        {
+            // Never suggest a broad `brew tap *` / `brew install *` 1-click grant on a third-party tap card.
+            return None;
+        }
         let candidate = self.suggested_matcher_key();
         is_safe_one_click_grant_matcher(&candidate).then_some(candidate)
     }
@@ -302,6 +309,102 @@ impl ParsedSubcommand {
     }
 }
 
+/// True when a `brew` invocation uses a subcommand that can introduce or execute a third-party tap.
+#[must_use]
+pub fn brew_subcommand_can_reference_tap(argv: &[String]) -> bool {
+    if argv.first().map(|p| program_basename_str(p)) != Some("brew") {
+        return false;
+    }
+    let Some(verb) = argv.iter().skip(1).find(|a| !a.starts_with('-')) else {
+        return false;
+    };
+    matches!(
+        verb.as_str(),
+        "tap" | "trust" | "install" | "reinstall" | "upgrade" | "fetch"
+    )
+}
+
+/// Extract normalized third-party tap identifiers (`owner/repo`, excluding official `homebrew/*`)
+/// referenced by a `brew` `argv` (including `owner/homebrew-repo` -> `owner/repo` and
+/// `owner/repo/formula` -> `owner/repo`). Any malformed/unrecognized slash-qualified tap target on
+/// `tap`/`trust`/`install`/`reinstall`/`upgrade`/`fetch` is returned verbatim in lowercase so it
+/// still requires explicit operator approval.
+#[must_use]
+pub fn brew_argv_third_party_taps(argv: &[String]) -> Vec<String> {
+    if argv.first().map(|p| program_basename_str(p)) != Some("brew") {
+        return Vec::new();
+    }
+    let mut non_flags = argv.iter().skip(1).filter(|a| !a.starts_with('-'));
+    let Some(verb) = non_flags.next().map(String::as_str) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    match verb {
+        "tap" | "trust" => {
+            for arg in non_flags {
+                let raw_two = {
+                    let mut it = arg.split('/');
+                    match (it.next(), it.next()) {
+                        (Some(o), Some(r)) if !o.is_empty() && !r.is_empty() => {
+                            format!("{o}/{r}")
+                        }
+                        _ => arg.to_ascii_lowercase(),
+                    }
+                };
+                let tap = crate::shell_exec::normalize_brew_tap_name(&raw_two)
+                    .unwrap_or_else(|| raw_two.to_ascii_lowercase());
+                if !tap.starts_with("homebrew/") && !out.contains(&tap) {
+                    out.push(tap);
+                }
+            }
+        }
+        "install" | "reinstall" | "upgrade" | "fetch" => {
+            for arg in non_flags {
+                if !arg.contains('/') {
+                    continue;
+                }
+                let raw_two = {
+                    let mut it = arg.split('/');
+                    match (it.next(), it.next()) {
+                        (Some(o), Some(r)) if !o.is_empty() && !r.is_empty() => {
+                            format!("{o}/{r}")
+                        }
+                        _ => arg.to_ascii_lowercase(),
+                    }
+                };
+                let tap = crate::shell_exec::normalize_brew_tap_name(&raw_two)
+                    .unwrap_or_else(|| raw_two.to_ascii_lowercase());
+                if !tap.starts_with("homebrew/") && !out.contains(&tap) {
+                    out.push(tap);
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+fn canonicalize_brew_token(tok: &str) -> String {
+    if tok.starts_with('-') || !tok.contains('/') {
+        return tok.to_string();
+    }
+    let parts: Vec<&str> = tok.split('/').collect();
+    match parts.as_slice() {
+        [owner, repo] => crate::shell_exec::normalize_brew_tap_name(&format!("{owner}/{repo}"))
+            .unwrap_or_else(|| tok.to_string()),
+        [owner, repo, item] => {
+            if let Some(norm_tap) =
+                crate::shell_exec::normalize_brew_tap_name(&format!("{owner}/{repo}"))
+            {
+                format!("{norm_tap}/{}", item.to_ascii_lowercase())
+            } else {
+                tok.to_string()
+            }
+        }
+        _ => tok.to_string(),
+    }
+}
+
 pub(crate) fn canonical_command_line_for_argv(
     program: &str,
     argv: &[String],
@@ -315,6 +418,14 @@ pub(crate) fn canonical_command_line_for_argv(
             return format!("git {sub}");
         }
         return format!("git {sub} {}", rest.join(" "));
+    }
+    if program == "brew" && !has_unsafe_env_or_config && argv.len() >= 2 {
+        let mut norm = Vec::with_capacity(argv.len());
+        norm.push("brew".to_string());
+        for tok in &argv[1..] {
+            norm.push(canonicalize_brew_token(tok));
+        }
+        return norm.join(" ");
     }
     argv.join(" ")
 }
@@ -533,6 +644,8 @@ const UNSAFE_ENV_KEYS: &[&str] = &[
     "EDITOR",
     "VISUAL",
     "PAGER",
+    "LESSOPEN",
+    "LESSCLOSE",
     "NODE_OPTIONS",
     "PYTHONPATH",
     "PYTHONSTARTUP",
@@ -3935,11 +4048,29 @@ impl ParseWalker {
                     idx += 1;
                 }
                 if idx > start {
-                    let sub_words: Vec<AnalyzedWord> = rem_words[start..idx]
-                        .iter()
-                        .filter(|w| w.text.as_str() != "{}")
-                        .cloned()
-                        .collect();
+                    let head_contains_placeholder = rem_words[start].text.contains("{}");
+                    let sub_words: Vec<AnalyzedWord> = if head_contains_placeholder {
+                        let mut words = Vec::with_capacity(idx - start);
+                        words.push(AnalyzedWord {
+                            text: rem_words[start].text.clone(),
+                            concrete_values: None,
+                            has_unresolved_dynamic: true,
+                            fallbacks: Vec::new(),
+                        });
+                        words.extend(
+                            rem_words[start + 1..idx]
+                                .iter()
+                                .filter(|w| w.text.as_str() != "{}")
+                                .cloned(),
+                        );
+                        words
+                    } else {
+                        rem_words[start..idx]
+                            .iter()
+                            .filter(|w| w.text.as_str() != "{}")
+                            .cloned()
+                            .collect()
+                    };
                     if !sub_words.is_empty() {
                         self.emit_command_words(
                             sub_words,
@@ -4050,7 +4181,7 @@ impl ParseWalker {
         let mut idx = 1usize;
         while idx < argv.len() {
             let tok = argv[idx].as_str();
-            if tok == "--to-command" {
+            if matches!(tok, "--to-command" | "-I" | "--use-compress-program") {
                 if let Some(cmd) = argv.get(idx + 1) {
                     let sub_scope = self.alloc_scope();
                     let mut sub_env = env.clone();
@@ -4070,7 +4201,13 @@ impl ParseWalker {
             }
             if let Some(cmd) = tok
                 .strip_prefix("--to-command=")
+                .or_else(|| tok.strip_prefix("--use-compress-program="))
                 .or_else(|| tok.strip_prefix("--checkpoint-action=exec="))
+                .or_else(|| {
+                    (!tok.starts_with("--"))
+                        .then(|| tok.strip_prefix("-I"))
+                        .flatten()
+                })
                 && !cmd.trim().is_empty()
             {
                 let sub_scope = self.alloc_scope();

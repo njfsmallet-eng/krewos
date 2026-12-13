@@ -1181,6 +1181,7 @@ impl SqliteStore {
     }
 
     /// Count currently `pending` approval tickets across the whole crew.
+    #[cfg(test)]
     pub fn count_pending_tool_approvals(&self) -> Result<usize, StoreError> {
         if !self.table_exists("tool_approval_requests")? {
             return Ok(0);
@@ -1785,16 +1786,6 @@ impl SqliteStore {
         )?;
         txn.commit().map_err(map_sqlite_write_error)?;
         Ok((updated, outbox))
-    }
-
-    /// Mark a workspace edit journal entry as reverted.
-    pub fn mark_workspace_edit_reverted(
-        &self,
-        entry_id: &str,
-        now_ms: i64,
-    ) -> Result<WorkspaceEditJournalRow, StoreError> {
-        self.mark_workspace_edit_reverted_with_outbox(entry_id, now_ms)
-            .map(|(row, _)| row)
     }
 }
 

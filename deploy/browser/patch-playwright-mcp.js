@@ -43,10 +43,15 @@ const httpAuthTarget = "  httpServer.on(\"request\", async (req, res) => {";
 const httpAuthReplacement = [
   "  httpServer.on(\"request\", async (req, res) => {",
   "    const expectedToken = process.env.KREWOS_BROWSER_MCP_TOKEN;",
-  "    if (expectedToken && req.headers[\"x-krewos-mcp-token\"] !== expectedToken) {",
-  "      res.statusCode = 401;",
-  "      res.end(\"Unauthorized\");",
-  "      return;",
+  "    if (expectedToken) {",
+  "      const provided = typeof req.headers[\"x-krewos-mcp-token\"] === \"string\" ? req.headers[\"x-krewos-mcp-token\"] : \"\";",
+  "      const expBuf = Buffer.from(expectedToken, \"utf8\");",
+  "      const gotBuf = Buffer.from(provided, \"utf8\");",
+  "      if (expBuf.length !== gotBuf.length || !require(\"crypto\").timingSafeEqual(expBuf, gotBuf)) {",
+  "        res.statusCode = 401;",
+  "        res.end(\"Unauthorized\");",
+  "        return;",
+  "      }",
   "    }",
 ].join("\n");
 

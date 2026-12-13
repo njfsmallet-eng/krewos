@@ -382,11 +382,6 @@ impl PresenceRegistry {
         })
     }
 
-    /// Seed [`Presence::AwaitingApproval`] on startup for persisted pending tool approvals.
-    pub fn seed_awaiting_approval(&self, agent_id: &str, thread_id: Option<&str>) {
-        self.seed_awaiting_approval_with_id(agent_id, thread_id, None);
-    }
-
     /// Seed [`Presence::AwaitingApproval`] on startup with its durable `approval_id`.
     pub fn seed_awaiting_approval_with_id(
         &self,

@@ -5,7 +5,7 @@ use std::time::Duration;
 use futures::StreamExt;
 use krewos_events::RuntimeEvent;
 use krewos_runtime::{
-    Gateway, IsolationConfig, RuntimeEventBus, ToolCallRequest, ToolDecision, ToolLoopMax,
+    Gateway, RuntimeEventBus, ToolCallRequest, ToolDecision, ToolLoopMax,
     agent_loop::{
         ByokCredentials, OneTurnLlmBackend, OneTurnOutcome, OneTurnRequest, OneTurnToolGateway,
         StubByokProvider,
@@ -45,11 +45,7 @@ fn fixture_sse_call(call_id: &str) -> ToolCallRequest {
 fn shared_scripted_tool_gateway(max_chars: usize) -> OneTurnToolGateway {
     OneTurnToolGateway {
         decision: Some(allowed_decision()),
-        isolation: Some(IsolationConfig::child_panics()),
-        mcp_target: None,
-        mcp_grants: None,
         mcp_transport: Some(connect_scripted_mcp_transport_for_tests(max_chars)),
-        transport_invoke_probe: None,
         dm_persist_store: None,
         group_canal_thread_id: None,
         stdio_wake_token: None,

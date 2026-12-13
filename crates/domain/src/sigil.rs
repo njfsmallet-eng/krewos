@@ -45,8 +45,6 @@ pub enum CelestialBody {
 
 impl CelestialBody {
     pub const ALL: [Self; 4] = [Self::Star, Self::Ringed, Self::Banded, Self::Cratered];
-    /// Every kind an orbiter may be.
-    pub const PLANETS: [Self; 3] = [Self::Ringed, Self::Banded, Self::Cratered];
 
     /// `data-body` value, so CSS can light each kind its own way.
     #[must_use]

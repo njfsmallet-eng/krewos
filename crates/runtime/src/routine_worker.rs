@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::Notify;
+use tokio::sync::{Notify, Semaphore};
 use tokio::task::JoinHandle;
 
 use crate::api_state::RuntimeApiState;
@@ -14,6 +14,9 @@ use crate::routines::{
 use crate::store::StoreError;
 use crate::turns::{RoutineTurnOutcome, execute_routine_turn};
 
+/// Maximum concurrent routine executions across scheduled and on-demand (`Manual` / `Agent`) triggers.
+pub const MAX_CONCURRENT_ROUTINES: usize = 4;
+
 /// Maximum sleep interval when no routine is due (woken early on create/update/toggle).
 const IDLE_RECHECK: Duration = Duration::from_secs(60);
 
@@ -21,15 +24,25 @@ const IDLE_RECHECK: Duration = Duration::from_secs(60);
 const OVERDUE_WORKER_SLEEP: Duration = Duration::from_secs(1);
 
 /// Routine scheduling coordination owned by [`RuntimeApiState`].
-#[derive(Default)]
 pub struct RoutineRuntime {
     wake: Notify,
     run_finished: Notify,
+    concurrency: Arc<Semaphore>,
+}
+
+impl Default for RoutineRuntime {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl RoutineRuntime {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            wake: Notify::new(),
+            run_finished: Notify::new(),
+            concurrency: Arc::new(Semaphore::new(MAX_CONCURRENT_ROUTINES)),
+        }
     }
 
     pub(crate) fn notify_wake(&self) {
@@ -122,6 +135,11 @@ pub async fn run_due_routines_pass(state: &RuntimeApiState) -> (Option<i64>, boo
         if state.is_shutting_down() {
             break;
         }
+        let Ok(_routine_permit) =
+            Arc::clone(&state.routine_runtime().concurrency).try_acquire_owned()
+        else {
+            break;
+        };
         if target_is_busy(state, &routine).await {
             continue;
         }
@@ -239,6 +257,12 @@ pub async fn trigger_routine_now(
     if state.is_shutting_down() || !state.has_sqlite_store() {
         return Err(StoreError::Unavailable);
     }
+    let Ok(routine_permit) = Arc::clone(&state.routine_runtime().concurrency).try_acquire_owned()
+    else {
+        return Err(StoreError::BadRequest {
+            detail: "routine_concurrency_limit".into(),
+        });
+    };
     let now_ms = unix_millis(state.clock().now());
     let claim_id = routine_id.clone();
     let claimed = state
@@ -295,6 +319,7 @@ pub async fn trigger_routine_now(
     let task_id = in_flight.task_id();
     let join = tokio::spawn(async move {
         let _guard = in_flight;
+        let _permit = routine_permit;
         let outcome = execute_routine_turn(&state_for_task, &routine_for_task).await;
         finish_claimed_routine_run(
             &state_for_task,

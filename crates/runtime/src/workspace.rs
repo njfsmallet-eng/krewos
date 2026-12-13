@@ -58,20 +58,6 @@ const BASH_PROGRAM: &str = "/bin/bash";
 const WORKSPACE_OP_ARGV0: &str = "krewos_workspace_op";
 const WORKSPACE_OP_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
-const SCRIPT_ENSURE_AND_LIST: &str = concat!(
-    "umask 0007; ",
-    "mkdir -p -m 2770 -- \"$1\" && ",
-    "[ ! -L \"$1\" ] && [ -d \"$1\" ] && ",
-    "chmod 2770 -- \"$1\" 2>/dev/null || true; ",
-    "if [ -e \"$2\" ] && [ ! -L \"$2\" ] && [ -d \"$2\" ]; then ",
-    "chmod u+rwX,g+rwX,o-rwx -- \"$2\" 2>/dev/null || true; ",
-    "find \"$2\" -maxdepth 1 -mindepth 1 -not -type l ",
-    "\\( -perm /0007 -o \\( -type d -perm /0077 ! -perm -0550 \\) ",
-    "-o \\( -type f -perm /0077 ! -perm -0440 \\) \\) ",
-    "-exec chmod u+rX,g+rX,o-rwx -- {} + 2>/dev/null || true; ",
-    "fi"
-);
-
 #[cfg(unix)]
 const SCRIPT_LIST_DIR: &str = concat!(
     "set -f; ",
@@ -93,18 +79,9 @@ const SCRIPT_LIST_DIR: &str = concat!(
 #[cfg(unix)]
 const WORKSPACE_SANDBOX_LIST_MAX_BYTES: usize = 4 * 1024 * 1024;
 
-const SCRIPT_PREPARE_FILE_READ: &str = concat!(
-    "[ ! -L \"$1\" ] && [ -d \"$1\" ] && ",
-    "if [ -e \"$2\" ] && [ ! -L \"$2\" ] && [ -f \"$2\" ]; then ",
-    "chmod u+r,g+r,o-rwx -- \"$2\" 2>/dev/null || true; ",
-    "fi"
-);
-
 const SCRIPT_MKDIR: &str = concat!(
     "umask 0007; ",
-    "mkdir -p -m 2770 -- \"$1\" && ",
     "[ ! -L \"$1\" ] && [ -d \"$1\" ] && ",
-    "chmod 2770 -- \"$1\" 2>/dev/null || true; ",
     "[ ! -L \"$2\" ] && [ -d \"$2\" ] && ",
     "[ ! -L \"$3\" ] && [ ! -e \"$3\" ] && ",
     "mkdir -m 2770 -- \"$3\" && chmod 2770 -- \"$3\""
@@ -112,9 +89,7 @@ const SCRIPT_MKDIR: &str = concat!(
 
 const SCRIPT_UPLOAD_FILE: &str = concat!(
     "umask 0007; ",
-    "mkdir -p -m 2770 -- \"$1\" && ",
     "[ ! -L \"$1\" ] && [ -d \"$1\" ] && ",
-    "chmod 2770 -- \"$1\" 2>/dev/null || true; ",
     "[ ! -L \"$2\" ] && [ -d \"$2\" ] && ",
     "[ ! -L \"$3\" ] && [ ! -d \"$3\" ] && ",
     "rand=$(od -An -N16 -tx1 /dev/urandom 2>/dev/null | tr -d ' \\n') && ",
@@ -157,7 +132,7 @@ const SCRIPT_DELETE_ENTRY: &str = concat!(
     "if [ -L \"$3\" ] || [ -f \"$3\" ]; then ",
     "rm -f -- \"$3\"; ",
     "elif [ -d \"$3\" ]; then ",
-    "chmod -R u+rwX -- \"$3\" 2>/dev/null || true; ",
+    "find \"$3\" -depth ! -type l -exec chmod u+rwX -- {} + 2>/dev/null || true; ",
     "rm -rf -- \"$3\"; ",
     "else exit 2; fi"
 );
@@ -165,14 +140,6 @@ const SCRIPT_DELETE_ENTRY: &str = concat!(
 /// Sandboxed filesystem operation executed when [`SandboxIdentity::SwitchTo`] is configured.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkspaceSandboxOp<'a> {
-    EnsureAndList {
-        agent_root: &'a Path,
-        target_dir: &'a Path,
-    },
-    PrepareFileRead {
-        agent_root: &'a Path,
-        target_file: &'a Path,
-    },
     Mkdir {
         agent_root: &'a Path,
         parent_dir: &'a Path,
@@ -207,22 +174,6 @@ impl WorkspaceSandboxSpec {
     /// and is never interpolated into the shell script text.
     pub fn build(identity: SandboxIdentity, op: WorkspaceSandboxOp<'_>) -> Self {
         let (script, agent_root, paths): (&str, &Path, Vec<&Path>) = match op {
-            WorkspaceSandboxOp::EnsureAndList {
-                agent_root,
-                target_dir,
-            } => (
-                SCRIPT_ENSURE_AND_LIST,
-                agent_root,
-                vec![agent_root, target_dir],
-            ),
-            WorkspaceSandboxOp::PrepareFileRead {
-                agent_root,
-                target_file,
-            } => (
-                SCRIPT_PREPARE_FILE_READ,
-                agent_root,
-                vec![agent_root, target_file],
-            ),
             WorkspaceSandboxOp::Mkdir {
                 agent_root,
                 parent_dir,
@@ -307,7 +258,9 @@ pub(crate) async fn run_workspace_sandbox_spec(
         command.process_group(0);
         if let SandboxIdentity::SwitchTo { uid, gid } = spec.identity {
             crate::shell_exec::ensure_runtime_in_workspace_group(gid);
-            command.gid(gid.get()).uid(uid.get());
+            // Run child helper strictly under `<uid>:<uid>` (never `<gid>` `10002`); top-level
+            // `agent_root` is pre-provisioned with `2770` so children inherit group `10002` safely.
+            command.gid(uid.get()).uid(uid.get());
         }
     }
 
@@ -1450,30 +1403,14 @@ pub(crate) async fn read_workspace_file_bounded(
 ) -> Result<WorkspaceReadResult, WorkspaceOpError> {
     match identity {
         #[cfg(unix)]
-        SandboxIdentity::SwitchTo { uid, gid } => {
-            if gid.get() != uid.get() {
-                let root_for_fast = agent_root.clone();
-                let rel_for_fast = rel.clone();
-                let fast_attempt = tokio::task::spawn_blocking(move || {
-                    crate::shell_exec::ensure_workspace_target_dir_sync(&root_for_fast, identity)
-                        .map_err(|err| {
-                        FsAccessAttemptError::Op(WorkspaceOpError::Io(err.to_string()))
-                    })?;
-                    read_workspace_file_in_process(
-                        &root_for_fast,
-                        &rel_for_fast,
-                        max_bytes,
-                        enforce_max_size,
-                    )
-                })
-                .await
-                .map_err(|err| WorkspaceOpError::Io(err.to_string()))?;
-                match fast_attempt {
-                    Ok(result) => return Ok(result),
-                    Err(FsAccessAttemptError::PermissionDenied) => {}
-                    Err(FsAccessAttemptError::Op(err)) => return Err(err),
-                }
-            }
+        SandboxIdentity::SwitchTo { uid, .. } => {
+            let root_for_provision = agent_root.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::shell_exec::ensure_workspace_target_dir_sync(&root_for_provision, identity)
+            })
+            .await
+            .map_err(|err| WorkspaceOpError::Io(err.to_string()))?
+            .map_err(|err| WorkspaceOpError::Io(err.to_string()))?;
             run_workspace_sandbox_read_file(&agent_root, &rel, max_bytes, enforce_max_size, uid)
                 .await
         }
@@ -2358,34 +2295,6 @@ mod tests {
             .expect("preview should truncate cleanly");
         assert_eq!(preview_ok.bytes.len(), 128);
         assert_eq!(preview_ok.total_size, 512);
-    }
-
-    #[test]
-    fn ensure_and_list_script_is_shallow_and_skips_compliant_entries() {
-        let uid = crate::shell_exec::SandboxUid::new(20001).expect("uid");
-        let gid = crate::shell_exec::SandboxGid::new(10002).expect("gid");
-        let identity = SandboxIdentity::SwitchTo { uid, gid };
-        let root = Path::new("/workspace/ash");
-        let spec = WorkspaceSandboxSpec::build(
-            identity,
-            WorkspaceSandboxOp::EnsureAndList {
-                agent_root: root,
-                target_dir: root,
-            },
-        );
-        let script = &spec.args[1];
-        assert!(
-            !script.contains("-maxdepth 32"),
-            "EnsureAndList must not recursively walk 32 levels on every listing: {script}"
-        );
-        assert!(
-            script.contains("-maxdepth 1"),
-            "EnsureAndList must stay shallow (-maxdepth 1): {script}"
-        );
-        assert!(
-            !script.contains("-perm /0077 -exec"),
-            "EnsureAndList must not match already-compliant group-readable entries with bare `-perm /0077 -exec`: {script}"
-        );
     }
 
     #[test]

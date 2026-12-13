@@ -1291,7 +1291,6 @@ async fn execute_approved_tool_call(
                     decision,
                     None,
                     None,
-                    None,
                     &mut live,
                 )
                 .await;

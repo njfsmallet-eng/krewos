@@ -1717,6 +1717,7 @@ dependencies = [
 name = "krewos-runtime"
 version = "0.2.14"
 dependencies = [
+ "aho-corasick",
  "argon2",
  "axum",
  "base64 0.22.1",
@@ -1748,17 +1749,18 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "subtle",
  "tempfile",
  "thiserror 2.0.20",
  "tokio",
  "tokio-tungstenite",
  "tower",
- "tower-http",
  "tracing",
  "tracing-subscriber",
  "unicode-normalization",
  "vt100",
  "x11rb",
+ "zeroize",
 ]
 
 [[package]]
@@ -1771,7 +1773,6 @@ dependencies = [
  "leptos_meta",
  "leptos_router",
  "pulldown-cmark",
- "reactive_graph",
  "serde",
  "serde_json",
 ]
@@ -3871,7 +3872,6 @@ dependencies = [
  "pin-project-lite",
  "sync_wrapper",
  "tokio",
- "tokio-util",
  "tower-layer",
  "tower-service",
  "tracing",
@@ -3901,7 +3901,6 @@ dependencies = [
  "tower",
  "tower-layer",
  "tower-service",
- "tracing",
  "url",
 ]
 

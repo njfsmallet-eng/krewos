@@ -505,20 +505,6 @@ impl RoutineEventStatus {
             RoutineEventStatus::Deleted => "deleted",
         }
     }
-
-    /// Parse a wire status string into [`RoutineEventStatus`].
-    #[must_use]
-    pub fn from_wire_str(raw: &str) -> Option<Self> {
-        match raw.trim() {
-            "active" => Some(Self::Active),
-            "paused" => Some(Self::Paused),
-            "parked" => Some(Self::Parked),
-            "completed" => Some(Self::Completed),
-            "running" => Some(Self::Running),
-            "deleted" => Some(Self::Deleted),
-            _ => None,
-        }
-    }
 }
 
 /// Routine state change notification on the event stream (`type`: `routine.updated`).
@@ -565,21 +551,6 @@ impl VaultEventStatus {
             VaultEventStatus::Submitted => "submitted",
             VaultEventStatus::Declined => "declined",
             VaultEventStatus::Cancelled => "cancelled",
-        }
-    }
-
-    /// Parse a wire status string into [`VaultEventStatus`].
-    #[must_use]
-    pub fn from_wire_str(raw: &str) -> Option<Self> {
-        match raw.trim() {
-            "stored" => Some(Self::Stored),
-            "deleted" => Some(Self::Deleted),
-            "requested" => Some(Self::Requested),
-            "pending" => Some(Self::Pending),
-            "submitted" => Some(Self::Submitted),
-            "declined" => Some(Self::Declined),
-            "cancelled" => Some(Self::Cancelled),
-            _ => None,
         }
     }
 }
@@ -665,10 +636,16 @@ pub struct TerminalUpdated {
 
 impl fmt::Debug for TerminalUpdated {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        struct RedactedChunkLen(usize);
+        impl fmt::Debug for RedactedChunkLen {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "\"<redacted {} chars>\"", self.0)
+            }
+        }
         let redacted_chunk = self
             .chunk_b64
             .as_ref()
-            .map(|b64| format!("<redacted {} chars>", b64.len()));
+            .map(|b64| RedactedChunkLen(b64.len()));
         f.debug_struct("TerminalUpdated")
             .field("agent_id", &self.agent_id)
             .field("status", &self.status)
@@ -801,13 +778,15 @@ fn set_scope(
     agent_id: &str,
     thread_id: Option<&str>,
 ) {
-    normalize_opt_slot(slot_agent);
-    normalize_opt_slot(slot_thread);
     if let Some(agent_id) = non_empty(Some(agent_id)) {
         *slot_agent = Some(agent_id.to_string());
+    } else {
+        normalize_opt_slot(slot_agent);
     }
     if let Some(thread_id) = non_empty(thread_id) {
         *slot_thread = Some(thread_id.to_string());
+    } else {
+        normalize_opt_slot(slot_thread);
     }
 }
 

@@ -60,7 +60,7 @@ as_uid() {
   local home="$2"
   local cmd="$3"
   docker exec --user "${uid}:${uid}" "$container" /bin/bash -c \
-    'exec env -i PATH="$1/.local/bin:$1/.cargo/bin:/home/linuxbrew/.linuxbrew/bin:/usr/local/bin:/usr/bin:/bin" HOME="$1" \
+    'exec env -i PATH="$1/.local/bin:$1/.cargo/bin:/usr/local/bin:/usr/bin:/bin:/home/linuxbrew/.linuxbrew/bin" HOME="$1" \
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=/usr/local/bin/krewos-cc-mold \
       CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=/usr/local/bin/krewos-cc-mold \
       LIBCLANG_PATH=/usr/lib/krewos-libclang \
@@ -147,8 +147,9 @@ docker exec --user "${AGENT_UID}:${BROWSER_UID}" "$container" /bin/bash -c 'rm -
 check "prlimit available" as_agent 'command -v prlimit >/dev/null'
 check "bash-completion available" as_agent 'test -r /usr/share/bash-completion/bash_completion && . /usr/share/bash-completion/bash_completion && declare -F _get_comp_words_by_ref >/dev/null'
 check "brew available" as_agent '/home/linuxbrew/.linuxbrew/bin/brew --version >/dev/null'
+check "unapproved agent process cannot invoke brew install over socket without capability token" agent_cannot '/home/linuxbrew/.linuxbrew/bin/brew install hello'
 if [[ "$run_brew" == 1 ]]; then
-  check "brew install hello" as_agent "brew install hello >/dev/null && hello"
+  check "brew install hello (operator)" docker exec "$container" /bin/bash -c "/home/linuxbrew/.linuxbrew/bin/brew install hello >/dev/null && /home/linuxbrew/.linuxbrew/bin/hello >/dev/null"
 fi
 
 container_pgrep() {

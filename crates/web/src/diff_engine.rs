@@ -21,6 +21,9 @@ const MAX_LCS_CELLS: usize = 250_000;
 /// Maximum tokens per line for intraline word-level diffing.
 const MAX_INTRALINE_TOKENS: usize = 256;
 
+/// Maximum modified line pairs evaluated for intraline diffing per hunk.
+const MAX_INTRALINE_PAIRS: usize = 64;
+
 /// Maximum total unchanged gap lines embedded in the full-file modal payload.
 const MAX_FULL_GAP_LINES: usize = 4_000;
 
@@ -430,7 +433,11 @@ fn compute_structured_diff_inner(
                 }],
             })
             .collect();
-        let split_rows = build_split_rows(&lines);
+        let split_rows = if include_gap_lines {
+            build_split_rows(&lines)
+        } else {
+            Vec::new()
+        };
         let sections = if lines.is_empty() {
             Vec::new()
         } else {
@@ -520,7 +527,11 @@ fn compute_structured_diff_inner(
             _ => full_hunk_lines,
         };
         emitted_diff_lines += lines.len();
-        let split_rows = build_split_rows(&lines);
+        let split_rows = if include_gap_lines {
+            build_split_rows(&lines)
+        } else {
+            Vec::new()
+        };
         sections.push(DiffSection::Hunk(DiffHunk {
             header,
             old_start,
@@ -716,7 +727,7 @@ fn build_hunk_lines_with_intraline(ops: &[RawOp<'_>]) -> Vec<DiffLine> {
                         RawOp::Equal { .. } => break,
                     }
                 }
-                let pair_count = dels.len().min(adds.len());
+                let pair_count = dels.len().min(adds.len()).min(MAX_INTRALINE_PAIRS);
                 let mut del_spans: Vec<Vec<DiffSpan>> = dels
                     .iter()
                     .map(|(_, t)| {
@@ -993,13 +1004,14 @@ fn lcs_diff_middle<'a>(
 ) -> Vec<RawOp<'a>> {
     let n = a.len();
     let m = b.len();
-    let mut dp = vec![vec![0u32; m + 1]; n + 1];
+    let stride = m + 1;
+    let mut dp = vec![0u32; (n + 1) * stride];
     for i in (0..n).rev() {
         for j in (0..m).rev() {
-            dp[i][j] = if a[i] == b[j] {
-                dp[i + 1][j + 1] + 1
+            dp[i * stride + j] = if a[i] == b[j] {
+                dp[(i + 1) * stride + j + 1] + 1
             } else {
-                dp[i + 1][j].max(dp[i][j + 1])
+                dp[(i + 1) * stride + j].max(dp[i * stride + j + 1])
             };
         }
     }
@@ -1014,7 +1026,7 @@ fn lcs_diff_middle<'a>(
             });
             i += 1;
             j += 1;
-        } else if dp[i + 1][j] >= dp[i][j + 1] {
+        } else if dp[(i + 1) * stride + j] >= dp[i * stride + j + 1] {
             ops.push(RawOp::Delete {
                 old_ln: old_offset + i + 1,
                 text: a[i],
@@ -1101,13 +1113,14 @@ fn compute_intraline_spans(before: &str, after: &str) -> Option<(Vec<DiffSpan>, 
 
     let n = a.len();
     let m = b.len();
-    let mut dp = vec![vec![0u16; m + 1]; n + 1];
+    let stride = m + 1;
+    let mut dp = vec![0u16; (n + 1) * stride];
     for i in (0..n).rev() {
         for j in (0..m).rev() {
-            dp[i][j] = if a[i] == b[j] {
-                dp[i + 1][j + 1].saturating_add(1)
+            dp[i * stride + j] = if a[i] == b[j] {
+                dp[(i + 1) * stride + j + 1].saturating_add(1)
             } else {
-                dp[i + 1][j].max(dp[i][j + 1])
+                dp[(i + 1) * stride + j].max(dp[i * stride + j + 1])
             };
         }
     }
@@ -1123,7 +1136,7 @@ fn compute_intraline_spans(before: &str, after: &str) -> Option<(Vec<DiffSpan>, 
             add_raw.push((b[j], false));
             i += 1;
             j += 1;
-        } else if dp[i + 1][j] >= dp[i][j + 1] {
+        } else if dp[(i + 1) * stride + j] >= dp[i * stride + j + 1] {
             del_raw.push((a[i], true));
             i += 1;
         } else {

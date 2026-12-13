@@ -126,6 +126,12 @@ pub async fn delete_thread(
         Err(error) => return store_thread_error_response(error),
     };
 
+    state.cancel_dm_turns(Some(&thread_id), None);
+    let (_, drained) = state
+        .group_turn_queues()
+        .cancel_and_drain_thread(&thread_id);
+    drop(drained);
+
     for ev in superseded_events {
         state.event_bus().publish_with_seq(ev.seq, ev.event);
     }

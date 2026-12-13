@@ -250,20 +250,23 @@ pub async fn execute_read_tool_archive_tool(
         }
 
         let mut rendered = String::new();
+        let mut rendered_chars = 0usize;
         let mut omitted_windows = false;
         for (w_idx, (start, end)) in windows.iter().copied().enumerate() {
             if w_idx > 0 {
                 rendered.push_str("---\n");
+                rendered_chars += 4;
             }
             for (offset, line) in lines[start..end].iter().enumerate() {
                 let line_no = start + offset + 1;
                 let entry = format!("{line_no}: {line}\n");
-                if rendered.chars().count() + entry.chars().count() > READ_ARCHIVE_MAX_OUTPUT_CHARS
-                {
+                let entry_chars = entry.chars().count();
+                if rendered_chars + entry_chars > READ_ARCHIVE_MAX_OUTPUT_CHARS {
                     omitted_windows = true;
                     break;
                 }
                 rendered.push_str(&entry);
+                rendered_chars += entry_chars;
             }
             if omitted_windows {
                 break;
@@ -318,18 +321,19 @@ pub async fn execute_read_tool_archive_tool(
     let start_idx = start_line - 1;
     let target_end_idx = (start_idx + max_lines).min(total_lines);
     let mut content = String::new();
+    let mut content_chars = 0usize;
     let mut actual_end_line = start_line;
     let mut char_capped = false;
     for (offset, line) in lines[start_idx..target_end_idx].iter().enumerate() {
         let line_no = start_idx + offset + 1;
         let formatted = format!("{line_no}: {line}\n");
-        if !content.is_empty()
-            && content.chars().count() + formatted.chars().count() > READ_ARCHIVE_MAX_OUTPUT_CHARS
-        {
+        let formatted_chars = formatted.chars().count();
+        if !content.is_empty() && content_chars + formatted_chars > READ_ARCHIVE_MAX_OUTPUT_CHARS {
             char_capped = true;
             break;
         }
         content.push_str(&formatted);
+        content_chars += formatted_chars;
         actual_end_line = line_no;
     }
     if content.is_empty() && start_idx < total_lines {

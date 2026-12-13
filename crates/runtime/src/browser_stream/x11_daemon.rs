@@ -829,6 +829,43 @@ impl X11StreamState {
         let _ = self.conn.flush();
     }
 
+    fn release_shift_keys(&mut self) {
+        let mut released_any = false;
+        if self.shift_l_held {
+            self.shift_l_held = false;
+            if let Some(kc) = self.keymap.resolve_for_release(XK_SHIFT_L) {
+                let _ = self.conn.xtest_fake_input(
+                    xproto::KEY_RELEASE_EVENT,
+                    kc,
+                    x11rb::CURRENT_TIME,
+                    self.root,
+                    0,
+                    0,
+                    0,
+                );
+                released_any = true;
+            }
+        }
+        if self.shift_r_held {
+            self.shift_r_held = false;
+            if let Some(kc) = self.keymap.resolve_for_release(XK_SHIFT_R) {
+                let _ = self.conn.xtest_fake_input(
+                    xproto::KEY_RELEASE_EVENT,
+                    kc,
+                    x11rb::CURRENT_TIME,
+                    self.root,
+                    0,
+                    0,
+                    0,
+                );
+                released_any = true;
+            }
+        }
+        if released_any {
+            let _ = self.conn.flush();
+        }
+    }
+
     fn release_all_held_keys(&mut self) {
         for kc in self.keymap.drain_pressed_keycodes() {
             let _ = self.conn.xtest_fake_input(
@@ -1032,6 +1069,9 @@ impl X11StreamState {
                 self.clients.remove(&id);
                 if self.clients.is_empty() {
                     self.release_all_held_keys();
+                } else {
+                    // Release sticky Shift modifiers if the disconnecting viewer held Shift down.
+                    self.release_shift_keys();
                 }
             }
             DaemonCmd::Message { id, msg } => match msg {
@@ -1319,7 +1359,7 @@ pub fn run_browser_stream_daemon() -> i32 {
             return 1;
         }
     };
-    let (cmd_tx, cmd_rx) = std_mpsc::channel::<DaemonCmd>();
+    let (cmd_tx, cmd_rx) = std_mpsc::sync_channel::<DaemonCmd>(256);
     let (x11_exit_tx, mut x11_exit_rx) = tokio::sync::oneshot::channel::<String>();
 
     let wake_for_x11 = std::sync::Arc::clone(&wake);
@@ -1434,12 +1474,11 @@ pub fn run_browser_stream_daemon() -> i32 {
                 while let Ok(Some(raw)) = read_framed_packet(&mut rd, MAX_C2S_FRAME_BYTES).await {
                     if let Some(msg) = C2SMessage::decode(&raw) {
                         if cmd_tx_c
-                            .send(DaemonCmd::Message { id: client_id, msg })
-                            .is_err()
+                            .try_send(DaemonCmd::Message { id: client_id, msg })
+                            .is_ok()
                         {
-                            break;
+                            wake_c.wake();
                         }
-                        wake_c.wake();
                     }
                 }
 

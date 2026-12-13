@@ -25,7 +25,6 @@ use crate::agent_silence::{
 use crate::gateway::TOOL_REFUSED_RULE_TOOL_NOT_OFFERED;
 use crate::gateway::{Gateway, GatewayOutcome, ToolCallRequest, ToolDecision};
 use crate::group_canal_multi_round::group_canal_assistant_reply_is_silent;
-use crate::mcp_grants::{McpGrantTable, McpToolTarget};
 use crate::mcp_transport::{
     McpTransportClient, StdioWakeToken, cap_runtime_event_tool_end_for_sse,
 };
@@ -40,7 +39,6 @@ use crate::store_service::SqliteService;
 use crate::tool_bus::RuntimeEventBus;
 use crate::tool_call_bus::ToolCallEndGuard;
 use crate::tool_policy::{TOOL_POLICY_AUDIT_TOKEN, TurnToolPolicy};
-use crate::tool_worker::IsolationConfig;
 use crate::turn_limits::{
     AgentToolTimeBudgetSecs, MCP_TOOL_RESULT_MAX_CHARS_DEFAULT, ToolLoopMax, TurnToolCallsMax,
     truncate_mcp_tool_result_text,
@@ -409,14 +407,9 @@ impl StubByokProvider {
 #[derive(Clone)]
 pub struct OneTurnToolGateway {
     pub decision: Option<ToolDecision>,
-    pub isolation: Option<IsolationConfig>,
-    pub mcp_target: Option<McpToolTarget>,
-    pub mcp_grants: Option<McpGrantTable>,
-    /// Stdio MCP invoke for ingress MVP (when set, grant-hit uses transport instead of stub execute).
     pub mcp_transport: Option<Arc<McpTransportClient>>,
     /// Per-turn stdio restart budget (set once at the start of [`run_one_turn`]).
     pub stdio_wake_token: Option<StdioWakeToken>,
-    pub transport_invoke_probe: Option<Arc<AtomicUsize>>,
     /// When set, group-canal agent tools persist through this SQLite service.
     pub dm_persist_store: Option<SqliteService>,
     pub group_canal_thread_id: Option<String>,
@@ -426,16 +419,9 @@ impl std::fmt::Debug for OneTurnToolGateway {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("OneTurnToolGateway")
             .field("decision", &self.decision)
-            .field("isolation", &self.isolation)
-            .field("mcp_target", &self.mcp_target)
-            .field("mcp_grants", &self.mcp_grants)
             .field(
                 "mcp_transport",
                 &self.mcp_transport.as_ref().map(|_| "<connected>"),
-            )
-            .field(
-                "transport_invoke_probe",
-                &self.transport_invoke_probe.as_ref().map(|_| "<probe>"),
             )
             .field(
                 "dm_persist_store",
@@ -579,11 +565,9 @@ pub enum OneTurnOutcome {
         detail: String,
     },
     RefusedSkillNotFound,
-    RefusedAgentNotFound,
 }
 
 const BYOK_REFUSE_DETAIL: &str = "byok_required";
-pub const AGENT_NOT_FOUND_DETAIL: &str = "agent_not_found";
 
 #[derive(Debug)]
 struct TurnBudgetInner {
@@ -1670,7 +1654,6 @@ async fn execute_one_agent_tool_inner(
     live: &mut Option<&mut ToolCallEndGuard>,
 ) -> GatewayOutcome {
     await_simulated_tool_delay(test_delay).await;
-    let isolation = tool_gateway.isolation.as_ref();
     let decision = tool_gateway.decision.clone();
     let builtin_decision = builtin_tool_decision(decision.clone(), &tool_call.tool_name);
     if tool_call.tool_name == SHELL_EXEC_TOOL_NAME {
@@ -1732,68 +1715,15 @@ async fn execute_one_agent_tool_inner(
             );
         }
     }
-    if let Some(client) = tool_gateway.mcp_transport.as_ref() {
-        if tool_gateway.mcp_target.is_none() && client.has_tool(tool_call.tool_name.as_str()) {
-            return gateway
-                .handle_shared_mcp_tool_call_for_agent_with_live(
-                    tool_call,
-                    Some(acting_agent_id),
-                    client,
-                    decision,
-                    tool_gateway.transport_invoke_probe.as_deref(),
-                    call_timeout_max,
-                    tool_gateway.stdio_wake_token,
-                    live,
-                )
-                .await;
-        }
-        if let (Some(target), Some(grants)) = (
-            tool_gateway.mcp_target.as_ref(),
-            tool_gateway.mcp_grants.as_ref(),
-        ) {
-            return gateway
-                .handle_mcp_tool_call_with_live(
-                    tool_call,
-                    target,
-                    grants,
-                    decision,
-                    isolation,
-                    tool_gateway.mcp_transport.as_deref(),
-                    tool_gateway.transport_invoke_probe.as_deref(),
-                    call_timeout_max,
-                    tool_gateway.stdio_wake_token,
-                    live,
-                )
-                .await;
-        }
+    if let Some(client) = tool_gateway.mcp_transport.as_ref()
+        && client.has_tool(tool_call.tool_name.as_str())
+    {
         return gateway
-            .handle_tool_call_for_agent_with_live(
+            .handle_shared_mcp_tool_call_for_agent_with_live(
                 tool_call,
-                acting_agent_id,
-                builtin_decision,
-                isolation,
-                tool_gateway.dm_persist_store.as_ref(),
-                tool_gateway
-                    .group_canal_thread_id
-                    .as_deref()
-                    .or(group_canal_thread_id),
-                live,
-            )
-            .await;
-    }
-    if let (Some(target), Some(grants)) = (
-        tool_gateway.mcp_target.as_ref(),
-        tool_gateway.mcp_grants.as_ref(),
-    ) {
-        return gateway
-            .handle_mcp_tool_call_with_live(
-                tool_call,
-                target,
-                grants,
+                Some(acting_agent_id),
+                client,
                 decision,
-                isolation,
-                tool_gateway.mcp_transport.as_deref(),
-                tool_gateway.transport_invoke_probe.as_deref(),
                 call_timeout_max,
                 tool_gateway.stdio_wake_token,
                 live,
@@ -1805,7 +1735,6 @@ async fn execute_one_agent_tool_inner(
             tool_call,
             acting_agent_id,
             builtin_decision,
-            isolation,
             tool_gateway.dm_persist_store.as_ref(),
             tool_gateway
                 .group_canal_thread_id
@@ -2921,11 +2850,7 @@ pub fn shared_mcp_tool_gateway(client: Arc<McpTransportClient>) -> OneTurnToolGa
             allowed: true,
             audit_token: MCP_SHARED_AUDIT_TOKEN.into(),
         }),
-        isolation: None,
-        mcp_target: None,
-        mcp_grants: None,
         mcp_transport: Some(client),
-        transport_invoke_probe: None,
         dm_persist_store: None,
         group_canal_thread_id: None,
         stdio_wake_token: None,
@@ -3038,11 +2963,7 @@ fn ingress_default_tool_gateway(
             allowed: true,
             audit_token: audit_token.into(),
         }),
-        isolation: None,
-        mcp_target: None,
-        mcp_grants: None,
         mcp_transport: None,
-        transport_invoke_probe: None,
         dm_persist_store: (offer_send_dm || offer_send_to_agent)
             .then_some(dm_persist_store)
             .flatten(),

@@ -401,6 +401,25 @@ impl SqliteStore {
                 });
             }
         }
+        if self.crew_sun_agent_id()?.as_deref() == Some(agent_id) {
+            let in_group: bool = self
+                .conn
+                .query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM thread_members tm
+                        INNER JOIN threads t ON t.id = tm.thread_id
+                        WHERE tm.agent_id = ?1 AND t.kind = 'group'
+                    )",
+                    [agent_id],
+                    |row| row.get(0),
+                )
+                .map_err(map_sqlite_error)?;
+            if in_group {
+                return Err(StoreError::BadRequest {
+                    detail: "cannot delete crew lead while assigned to a group thread".into(),
+                });
+            }
+        }
 
         let images =
             self.attachment_ids_in_threads("t.kind = 'agent' AND t.agent_id = ?1", agent_id)?;

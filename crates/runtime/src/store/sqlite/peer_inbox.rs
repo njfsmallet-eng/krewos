@@ -1,6 +1,6 @@
 //! Peer PM (`agent_peer_inbox` and `agent_peer_compaction` tables) persistence.
 
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 
 use super::{
     MAX_TRANSCRIPT_PAGE_LIMIT, SqliteStore, StoreError, ThreadKind, map_sqlite_error,
@@ -509,17 +509,21 @@ impl SqliteStore {
             return Ok(());
         }
         self.fail_closed_if_database_not_writable()?;
-        let mut stmt = self
-            .conn
-            .prepare(
-                "UPDATE agent_peer_inbox SET delivered = 1
-                 WHERE group_thread_id = ?1 AND to_agent_id = ?2 AND id = ?3",
-            )
-            .map_err(map_sqlite_error)?;
-        for row_id in row_ids {
-            stmt.execute(params![group_thread_id, to_agent_id, row_id])
-                .map_err(map_sqlite_write_error)?;
+        let txn = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)
+            .map_err(map_sqlite_write_error)?;
+        {
+            let mut stmt = txn
+                .prepare(
+                    "UPDATE agent_peer_inbox SET delivered = 1
+                     WHERE group_thread_id = ?1 AND to_agent_id = ?2 AND id = ?3",
+                )
+                .map_err(map_sqlite_error)?;
+            for row_id in row_ids {
+                stmt.execute(params![group_thread_id, to_agent_id, row_id])
+                    .map_err(map_sqlite_write_error)?;
+            }
         }
+        txn.commit().map_err(map_sqlite_write_error)?;
         Ok(())
     }
 

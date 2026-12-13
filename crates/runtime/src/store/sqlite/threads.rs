@@ -303,63 +303,6 @@ impl SqliteStore {
         ))
     }
 
-    /// Set stored thread title override (`''` clears override).
-    pub fn update_thread_title(&self, thread_id: &str, title: &str) -> Result<Thread, StoreError> {
-        self.fail_closed_if_database_not_writable()?;
-        self.get_thread(thread_id)?;
-        self.conn
-            .execute(
-                "UPDATE threads SET title = ?1 WHERE id = ?2",
-                params![title, thread_id],
-            )
-            .map_err(map_sqlite_write_error)?;
-        self.get_thread(thread_id)
-    }
-
-    /// Atomically update `threads.title` and record `thread.updated` in `event_outbox`.
-    pub fn update_thread_title_with_outbox(
-        &self,
-        thread_id: &str,
-        title: &str,
-        display_title_fn: impl FnOnce(&str, Option<&str>, &str) -> String,
-    ) -> Result<(Thread, String, OutboxEvent), StoreError> {
-        self.fail_closed_if_database_not_writable()?;
-        self.ensure_event_outbox_table()?;
-        let txn = Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate)
-            .map_err(map_sqlite_write_error)?;
-        let changed = txn
-            .execute(
-                "UPDATE threads SET title = ?1 WHERE id = ?2",
-                params![title, thread_id],
-            )
-            .map_err(map_sqlite_write_error)?;
-        if changed == 0 {
-            return Err(StoreError::NotFound {
-                entity: format!("thread:{thread_id}"),
-            });
-        }
-        let first_user: Option<String> = txn
-            .query_row(
-                "SELECT body FROM messages WHERE thread_id = ?1 AND role = 'user' \
-                 ORDER BY created_at ASC, rowid ASC LIMIT 1",
-                [thread_id],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(map_sqlite_error)?;
-        let display_title = display_title_fn(title, first_user.as_deref(), thread_id);
-        let outbox = Self::insert_outbox_event_in_txn(
-            &txn,
-            krewos_events::RuntimeEvent::ThreadUpdated(krewos_events::ThreadUpdated {
-                id: thread_id.to_string(),
-                title: display_title.clone(),
-            }),
-        )?;
-        txn.commit().map_err(map_sqlite_write_error)?;
-        let thread = self.get_thread(thread_id)?;
-        Ok((thread, display_title, outbox))
-    }
-
     /// Atomically update a group thread's title override and/or member list, and record
     /// `thread.updated` in `event_outbox`.
     pub fn update_group_thread_with_outbox(
@@ -443,16 +386,8 @@ impl SqliteStore {
         self.ensure_event_outbox_table()?;
         self.get_thread(thread_id)?;
         let images = self.attachment_ids_in_threads("t.id = ?1", thread_id)?;
-        let has_routines = self.table_exists("crew_routines")?;
         let txn = Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate)
             .map_err(map_sqlite_write_error)?;
-        if has_routines {
-            txn.execute(
-                "DELETE FROM crew_routines WHERE target_kind = 'circle' AND target_id = ?1",
-                params![thread_id],
-            )
-            .map_err(map_sqlite_write_error)?;
-        }
         let changed = txn
             .execute("DELETE FROM threads WHERE id = ?1", params![thread_id])
             .map_err(map_sqlite_write_error)?;

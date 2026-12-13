@@ -29,6 +29,10 @@ fn main() {
         }
     }
 
+    // Optional gitignored `.env` for local LLM (`KREWOS_LLM_*`); never required in CI/tests.
+    // Loaded once before building the Tokio runtime so env overrides stay single-threaded.
+    let _ = dotenvy::dotenv_override();
+
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -62,9 +66,6 @@ async fn async_main() {
         }
         return;
     }
-    // Optional gitignored `.env` for local LLM (`KREWOS_LLM_*`); never required in CI/tests.
-    // `.env` wins over stale shell exports (e.g. empty `BRAVE_API_KEY` from another context).
-    let _ = dotenvy::dotenv_override();
 
     tracing_subscriber::fmt()
         .with_env_filter(krewos_runtime::turn_trace::subscriber_env_filter())

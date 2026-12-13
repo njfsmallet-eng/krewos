@@ -47,7 +47,7 @@ pub(crate) fn message_views_for_thread_page(
     before_id: Option<&str>,
     limit: usize,
 ) -> Result<ListThreadMessagesResponse, StoreError> {
-    let page = store.list_messages_for_thread_page(thread_id, before_id, limit, false)?;
+    let page = store.list_messages_for_thread_page(thread_id, before_id, limit, true)?;
     let message_ids: Vec<String> = page.messages.iter().map(|m| m.id.clone()).collect();
     let mut by_message = store.attachments_by_message_for_ids(&message_ids)?;
     let mut turns_by_message = store.turn_ids_by_user_message_for_ids(thread_id, &message_ids)?;

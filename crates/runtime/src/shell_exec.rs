@@ -26,7 +26,7 @@ macro_rules! homebrew_bin_dir {
     };
 }
 
-/// Where `brew install` puts executables (first entry of [`SHELL_EXEC_PATH_DEFAULT`]).
+/// Where `brew install` puts executables (appended after standard Debian system directories in [`SHELL_EXEC_PATH_DEFAULT`]).
 pub const HOMEBREW_BIN_DIR: &str = homebrew_bin_dir!();
 
 /// System hint so the model knows it can run commands in its sandbox workspace.
@@ -71,6 +71,8 @@ pub const KREWOS_SHELL_EXEC_OUTPUT_MAX_CHARS_ENV: &str = "KREWOS_SHELL_EXEC_OUTP
 pub const KREWOS_SHELL_EXEC_NPROC_MAX_ENV: &str = "KREWOS_SHELL_EXEC_NPROC_MAX";
 /// Per-invocation marker inherited by all sandbox descendants (timeout cleanup sweep).
 pub const KREWOS_SHELL_EXEC_ID_ENV: &str = "KREWOS_SHELL_EXEC_ID";
+/// Ephemeral capability token authorizing `/tmp/.krewos-brew.sock` requests for an approved `brew` command or operator PTY.
+pub const KREWOS_BREW_PROXY_TOKEN_ENV: &str = "KREWOS_BREW_PROXY_TOKEN";
 /// Dedicated UID/GID for the `linuxbrew` user (`10003:10003`) that owns `/home/linuxbrew`.
 pub const KREWOS_BREW_UID_ENV: &str = "KREWOS_BREW_UID";
 pub const KREWOS_BREW_GID_ENV: &str = "KREWOS_BREW_GID";
@@ -84,10 +86,12 @@ pub const LINUXBREW_HOME_DIR: &str = "/home/linuxbrew";
 pub const LINUXBREW_CACHE_DIR: &str = "/home/linuxbrew/.cache";
 
 pub const SHELL_EXEC_WORKSPACE_DEFAULT: &str = "/workspace";
-/// Homebrew first, then the Debian defaults (the child never inherits the runtime `PATH`).
+/// Debian and `/usr/local` SDK directories first, followed by Homebrew so shared formulae can never
+/// hijack core system or Rust/C++ toolchain binaries across agent sandboxes.
 pub const SHELL_EXEC_PATH_DEFAULT: &str = concat!(
+    "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:",
     homebrew_bin_dir!(),
-    ":/home/linuxbrew/.linuxbrew/sbin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    ":/home/linuxbrew/.linuxbrew/sbin"
 );
 pub const SHELL_EXEC_TIMEOUT_SECS_DEFAULT: u64 = 600;
 pub const SHELL_EXEC_TIMEOUT_SECS_MAX: u64 = 3600;
@@ -1334,6 +1338,302 @@ pub fn command_invokes_brew(command: &str) -> bool {
         .any(|segment| segment_invokes_brew(segment))
 }
 
+fn command_invokes_brew_any_subcommand(command: &str) -> bool {
+    if command_invokes_brew(command) {
+        return true;
+    }
+    match crate::permissions::shell_parser::parse_shell_command(command) {
+        crate::permissions::shell_parser::ShellParseOutcome::Parsed { subcommands }
+        | crate::permissions::shell_parser::ShellParseOutcome::Malformed {
+            partial_subcommands: subcommands,
+            ..
+        } => subcommands
+            .iter()
+            .any(|sub| sub.program_basename() == "brew"),
+    }
+}
+
+fn command_allows_third_party_brew_taps(command: &str) -> bool {
+    let subcommands = match crate::permissions::shell_parser::parse_shell_command(command) {
+        crate::permissions::shell_parser::ShellParseOutcome::Parsed { subcommands } => subcommands,
+        crate::permissions::shell_parser::ShellParseOutcome::Malformed {
+            partial_subcommands,
+            ..
+        } => partial_subcommands,
+    };
+    subcommands.iter().any(|sub| {
+        if sub.program_basename() != "brew" {
+            return false;
+        }
+        if !crate::permissions::shell_parser::brew_argv_third_party_taps(&sub.argv).is_empty() {
+            return true;
+        }
+        sub.concrete_argv_variants.iter().any(|var| {
+            !crate::permissions::shell_parser::brew_argv_third_party_taps(var).is_empty()
+        }) || (sub.has_dynamic_expansion
+            && crate::permissions::shell_parser::brew_subcommand_can_reference_tap(&sub.argv))
+    })
+}
+
+fn brew_args_use_third_party_tap(args: &[String]) -> bool {
+    let mut full_argv = Vec::with_capacity(args.len() + 1);
+    full_argv.push("brew".to_string());
+    full_argv.extend(args.iter().cloned());
+    !crate::permissions::shell_parser::brew_argv_third_party_taps(&full_argv).is_empty()
+}
+
+#[derive(Debug, Clone)]
+enum AuthorizedBrewScope {
+    ShellExec {
+        exec_id: String,
+        allow_third_party_taps: bool,
+    },
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    InteractivePty { root_pid: Option<u32> },
+}
+
+#[derive(Debug, Clone)]
+struct AuthorizedBrewLease {
+    id: u64,
+    token: String,
+    expected_uid: Option<u32>,
+    scope: AuthorizedBrewScope,
+}
+
+static AUTHORIZED_BREW_LEASES: std::sync::LazyLock<Mutex<Vec<AuthorizedBrewLease>>> =
+    std::sync::LazyLock::new(|| Mutex::new(Vec::new()));
+static NEXT_BREW_LEASE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Scoped capability lease authorizing `/tmp/.krewos-brew.sock` invocations until dropped.
+pub(crate) struct BrewProxyLeaseGuard {
+    id: u64,
+}
+
+impl BrewProxyLeaseGuard {
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn bind_pty_root_pid(&self, pid: u32) {
+        if let Ok(mut leases) = AUTHORIZED_BREW_LEASES.lock()
+            && let Some(entry) = leases.iter_mut().find(|l| l.id == self.id)
+            && let AuthorizedBrewScope::InteractivePty { root_pid } = &mut entry.scope
+        {
+            *root_pid = Some(pid);
+        }
+    }
+}
+
+impl Drop for BrewProxyLeaseGuard {
+    fn drop(&mut self) {
+        if let Ok(mut leases) = AUTHORIZED_BREW_LEASES.lock() {
+            leases.retain(|l| l.id != self.id);
+        }
+    }
+}
+
+fn generate_brew_proxy_token() -> String {
+    let mut bytes = [0u8; 32];
+    if getrandom::getrandom(&mut bytes).is_err() {
+        let fallback = format!(
+            "{}-{}-{}",
+            new_shell_exec_id(),
+            new_shell_exec_id(),
+            NEXT_BREW_LEASE_ID.load(std::sync::atomic::Ordering::Relaxed)
+        );
+        return fallback;
+    }
+    let mut out = String::with_capacity(64);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn acquire_shell_exec_brew_lease(
+    exec_id: &str,
+    identity: SandboxIdentity,
+    command: &str,
+) -> (String, BrewProxyLeaseGuard) {
+    let id = NEXT_BREW_LEASE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let token = generate_brew_proxy_token();
+    let expected_uid = match identity {
+        SandboxIdentity::SwitchTo { uid, .. } => Some(uid.get()),
+        SandboxIdentity::Inherit => None,
+    };
+    let allow_third_party_taps = command_allows_third_party_brew_taps(command);
+    if let Ok(mut leases) = AUTHORIZED_BREW_LEASES.lock() {
+        leases.push(AuthorizedBrewLease {
+            id,
+            token: token.clone(),
+            expected_uid,
+            scope: AuthorizedBrewScope::ShellExec {
+                exec_id: exec_id.to_string(),
+                allow_third_party_taps,
+            },
+        });
+    }
+    (token, BrewProxyLeaseGuard { id })
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn acquire_pty_brew_lease(identity: SandboxIdentity) -> (String, BrewProxyLeaseGuard) {
+    let id = NEXT_BREW_LEASE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let token = generate_brew_proxy_token();
+    let expected_uid = match identity {
+        SandboxIdentity::SwitchTo { uid, .. } => Some(uid.get()),
+        SandboxIdentity::Inherit => None,
+    };
+    if let Ok(mut leases) = AUTHORIZED_BREW_LEASES.lock() {
+        leases.push(AuthorizedBrewLease {
+            id,
+            token: token.clone(),
+            expected_uid,
+            scope: AuthorizedBrewScope::InteractivePty { root_pid: None },
+        });
+    }
+    (token, BrewProxyLeaseGuard { id })
+}
+
+#[cfg(target_os = "linux")]
+fn pid_is_self_or_descendant_of(mut cur_pid: i32, ancestor_pid: u32) -> bool {
+    let Ok(target) = i32::try_from(ancestor_pid) else {
+        return false;
+    };
+    if cur_pid <= 0 || target <= 0 {
+        return false;
+    }
+    for _ in 0..32 {
+        if cur_pid == target {
+            return true;
+        }
+        if cur_pid <= 1 {
+            return false;
+        }
+        let status_path = format!("/proc/{cur_pid}/status");
+        let Ok(status) = std::fs::read_to_string(status_path) else {
+            return false;
+        };
+        let mut next_ppid: Option<i32> = None;
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("PPid:") {
+                next_ppid = rest.split_whitespace().next().and_then(|s| s.parse().ok());
+                break;
+            }
+        }
+        match next_ppid {
+            Some(ppid) if ppid > 0 && ppid != cur_pid => cur_pid = ppid,
+            _ => return false,
+        }
+    }
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn pid_carries_shell_exec_marker(pid: i32, exec_id: &str) -> bool {
+    if pid <= 0 {
+        return false;
+    }
+    let environ_path = format!("/proc/{pid}/environ");
+    let Ok(environ) = std::fs::read(environ_path) else {
+        return false;
+    };
+    let marker = format!("{KREWOS_SHELL_EXEC_ID_ENV}={exec_id}");
+    environ_has_marker(&environ, &marker)
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+fn authorize_brew_proxy_request(
+    auth_token: Option<&str>,
+    req_exec_id: Option<&str>,
+    peer_uid: u32,
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] peer_pid: Option<i32>,
+    args: &[String],
+) -> Result<(), &'static str> {
+    use subtle::ConstantTimeEq;
+
+    if peer_uid == 0 {
+        return Ok(());
+    }
+    if args.len() == 1
+        && matches!(
+            args[0].as_str(),
+            "--version"
+                | "-v"
+                | "--help"
+                | "-h"
+                | "--prefix"
+                | "--cellar"
+                | "--repository"
+                | "--repo"
+                | "--cache"
+        )
+    {
+        return Ok(());
+    }
+    let Some(provided) = auth_token.filter(|s| !s.is_empty()) else {
+        return Err("brew proxy error: direct socket access denied (missing capability token)");
+    };
+    let snapshot: Vec<AuthorizedBrewLease> = AUTHORIZED_BREW_LEASES
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    let matched = snapshot.into_iter().find(|lease| {
+        lease.token.len() == provided.len()
+            && bool::from(lease.token.as_bytes().ct_eq(provided.as_bytes()))
+    });
+    let Some(lease) = matched else {
+        return Err("brew proxy error: direct socket access denied (invalid or expired token)");
+    };
+    if let Some(expected_uid) = lease.expected_uid
+        && expected_uid != peer_uid
+    {
+        return Err("brew proxy error: direct socket access denied (UID mismatch)");
+    }
+    match lease.scope {
+        AuthorizedBrewScope::ShellExec {
+            exec_id,
+            allow_third_party_taps,
+        } => {
+            if req_exec_id != Some(exec_id.as_str()) {
+                return Err("brew proxy error: exec_id mismatch");
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(pid) = peer_pid
+                && !pid_carries_shell_exec_marker(pid, &exec_id)
+                && !caller_holds_brew_command_lock(Some(&exec_id), Some(pid))
+            {
+                return Err(
+                    "brew proxy error: caller process is not part of authorized shell_exec",
+                );
+            }
+            if !allow_third_party_taps && brew_args_use_third_party_tap(args) {
+                return Err(
+                    "brew proxy error: third-party Homebrew tap was not approved for this command",
+                );
+            }
+            Ok(())
+        }
+        AuthorizedBrewScope::InteractivePty { root_pid } => {
+            #[cfg(target_os = "linux")]
+            {
+                let Some(pty_pid) = root_pid else {
+                    return Err("brew proxy error: PTY session not yet bound");
+                };
+                let Some(caller_pid) = peer_pid else {
+                    return Err("brew proxy error: missing peer PID credential");
+                };
+                if !pid_is_self_or_descendant_of(caller_pid, pty_pid) {
+                    return Err(
+                        "brew proxy error: caller process is outside the authorized PTY session",
+                    );
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            let _ = root_pid;
+            Ok(())
+        }
+    }
+}
+
 fn split_shell_segments(command: &str) -> Vec<String> {
     let mut segments = Vec::new();
     let mut buf = String::new();
@@ -1923,7 +2223,7 @@ pub async fn run_sandboxed_with_hooks(
     hooks: Option<ShellExecLiveHooks>,
 ) -> Result<ShellExecOutcome, ShellExecError> {
     let command = spec.args.last().map(String::as_str).unwrap_or("");
-    if command_invokes_brew(command) {
+    if command_invokes_brew_any_subcommand(command) {
         // Lock wait and run share one deadline so a brew call never exceeds `spec.timeout`.
         let deadline = tokio::time::Instant::now() + spec.timeout;
         let lock_wait = tokio::time::timeout_at(deadline, BREW_COMMAND_LOCK.lock());
@@ -1935,11 +2235,18 @@ pub async fn run_sandboxed_with_hooks(
             return Ok(brew_lock_busy_outcome());
         }
         let owner_guard = ActiveBrewLockOwnerGuard::acquire(&spec.exec_id);
+        let (brew_token, brew_lease) =
+            acquire_shell_exec_brew_lease(&spec.exec_id, spec.identity, command);
+        let mut bounded_env = spec.env.clone();
+        bounded_env.retain(|(k, _)| k != KREWOS_BREW_PROXY_TOKEN_ENV);
+        bounded_env.push((KREWOS_BREW_PROXY_TOKEN_ENV.to_string(), brew_token));
         let bounded = SandboxCommandSpec {
             timeout: remaining,
+            env: bounded_env,
             ..spec.clone()
         };
         let outcome = run_sandboxed_inner(&bounded, hooks).await;
+        drop(brew_lease);
         drop(owner_guard);
         drop(guard);
         return outcome;
@@ -2179,14 +2486,11 @@ fn append_brew_timeout_notice(stderr: &mut String, command: &str) {
 }
 
 fn new_shell_exec_id() -> String {
-    use std::io::Read;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     let mut bytes = [0u8; 16];
-    let random_ok = std::fs::File::open("/dev/urandom")
-        .and_then(|mut file| file.read_exact(&mut bytes))
-        .is_ok();
+    let random_ok = getrandom::getrandom(&mut bytes).is_ok();
     if random_ok {
         // UUID v4 layout (random per command; not a secret, only a cleanup marker).
         bytes[6] = (bytes[6] & 0x0f) | 0x40;
@@ -3475,6 +3779,8 @@ struct BrewProxyRequest {
     args: Vec<String>,
     #[serde(default)]
     exec_id: Option<String>,
+    #[serde(default)]
+    auth_token: Option<String>,
 }
 
 #[cfg(unix)]
@@ -3616,6 +3922,24 @@ async fn handle_brew_proxy_connection_inner(
             return;
         }
     };
+
+    if let Err(denial) = authorize_brew_proxy_request(
+        req.auth_token.as_deref(),
+        req.exec_id.as_deref(),
+        peer_uid,
+        peer_pid,
+        &req.args,
+    ) {
+        let _ = send_brew_proxy_frame(
+            &writer,
+            &BrewProxyFrame::Stderr {
+                data_hex: encode_hex(format!("{denial}\n").as_bytes()),
+            },
+        )
+        .await;
+        let _ = send_brew_proxy_frame(&writer, &BrewProxyFrame::Exit { code: 1 }).await;
+        return;
+    }
 
     if let Err(reason) = validate_brew_proxy_args(&req.args) {
         let _ = send_brew_proxy_frame(
@@ -3834,7 +4158,14 @@ fn run_brew_proxy_client_with_socket(socket_path: &Path, args: Vec<String>) -> i
     let exec_id = std::env::var(KREWOS_SHELL_EXEC_ID_ENV)
         .ok()
         .filter(|s| !s.is_empty());
-    let req = BrewProxyRequest { args, exec_id };
+    let auth_token = std::env::var(KREWOS_BREW_PROXY_TOKEN_ENV)
+        .ok()
+        .filter(|s| !s.is_empty());
+    let req = BrewProxyRequest {
+        args,
+        exec_id,
+        auth_token,
+    };
     let Ok(mut payload) = serde_json::to_vec(&req) else {
         return 1;
     };
@@ -4575,8 +4906,13 @@ mod tests {
         assert!(hint.contains("same KrewOS container"), "{hint}");
         assert!(hint.contains(HOMEBREW_BIN_DIR), "{hint}");
         assert!(
-            SHELL_EXEC_PATH_DEFAULT.starts_with(HOMEBREW_BIN_DIR),
-            "Homebrew must stay first in the sandbox PATH"
+            SHELL_EXEC_PATH_DEFAULT
+                .starts_with("/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:"),
+            "System and toolchain directories must precede Homebrew in the sandbox PATH"
+        );
+        assert!(
+            SHELL_EXEC_PATH_DEFAULT.contains(HOMEBREW_BIN_DIR),
+            "Homebrew bin dir must remain on the sandbox PATH"
         );
     }
 
@@ -5563,7 +5899,7 @@ mod tests {
 import json, os, socket, sys
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 s.connect({sock:?})
-req = {{"args": sys.argv[1:], "exec_id": os.environ.get("KREWOS_SHELL_EXEC_ID")}}
+req = {{"args": sys.argv[1:], "exec_id": os.environ.get("KREWOS_SHELL_EXEC_ID"), "auth_token": os.environ.get("KREWOS_BREW_PROXY_TOKEN")}}
 s.sendall((json.dumps(req) + "\n").encode())
 f = s.makefile("r")
 for line in f:
@@ -5699,6 +6035,74 @@ sys.exit(1)
         assert_eq!(
             std::fs::read(outside.path().join("keep.txt")).expect("keep.txt intact"),
             b"untouched"
+        );
+    }
+
+    #[test]
+    fn brew_proxy_socket_rejects_unauthenticated_uid_mismatch_and_unapproved_tap_escalation() {
+        let uid_20001 = SandboxUid::new(20_001).expect("uid 20001");
+        let gid_10002 = SandboxGid::new(10_002).expect("gid 10002");
+        let identity = SandboxIdentity::SwitchTo {
+            uid: uid_20001,
+            gid: gid_10002,
+        };
+
+        // 1. Direct socket connection without token is rejected for non-root agent UIDs.
+        let unauth = authorize_brew_proxy_request(
+            None,
+            None,
+            20_001,
+            None,
+            &["install".into(), "jq".into()],
+        );
+        assert!(unauth.is_err());
+
+        // 2. Lease issued for an official `brew install jq` command rejects UID mismatch,
+        //    exec_id mismatch, third-party tap escalation, and revokes on Drop.
+        let (tok, lease) = acquire_shell_exec_brew_lease("exec-123", identity, "brew install jq");
+        assert!(
+            authorize_brew_proxy_request(
+                Some(&tok),
+                Some("exec-123"),
+                20_001,
+                None,
+                &["install".into(), "jq".into()],
+            )
+            .is_ok()
+        );
+        assert!(
+            authorize_brew_proxy_request(
+                Some(&tok),
+                Some("exec-123"),
+                20_002,
+                None,
+                &["install".into(), "jq".into()],
+            )
+            .is_err(),
+            "another agent UID must not reuse a brew lease token"
+        );
+        assert!(
+            authorize_brew_proxy_request(
+                Some(&tok),
+                Some("exec-123"),
+                20_001,
+                None,
+                &["install".into(), "attacker/tap/backdoor".into()],
+            )
+            .is_err(),
+            "lease approved only for official formulae must reject third-party tap escalation"
+        );
+        drop(lease);
+        assert!(
+            authorize_brew_proxy_request(
+                Some(&tok),
+                Some("exec-123"),
+                20_001,
+                None,
+                &["install".into(), "jq".into()],
+            )
+            .is_err(),
+            "dropped brew lease must immediately revoke socket token"
         );
     }
 }

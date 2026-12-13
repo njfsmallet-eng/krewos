@@ -3,7 +3,9 @@ use crate::rmcp_http_fixture as fixture;
 
 use krewos_events::RuntimeEvent;
 use krewos_runtime::{
-    ToolCallRequest, mcp_config::McpServerEndpoint, mcp_transport::McpTransportClient,
+    ResolvedMcpServer, ToolCallRequest,
+    mcp_config::McpServerEndpoint,
+    mcp_transport::{McpClientSettings, McpTransportClient},
 };
 use serde_json::json;
 use std::collections::HashMap;
@@ -11,12 +13,16 @@ use std::collections::HashMap;
 #[tokio::test]
 async fn model_offer_and_real_mcp_wire_omit_model_api_version() {
     let server = fixture::spawn_rmcp_http_fixture("brave", &["brave_llm_context"], &[]);
-    let client = McpTransportClient::connect(
-        McpServerEndpoint::Remote {
-            url: server.url.clone(),
-            headers: HashMap::new(),
-        },
-        None,
+    let client = McpTransportClient::connect_catalog(
+        vec![ResolvedMcpServer {
+            name: "brave".into(),
+            approved_tools: None,
+            endpoint: McpServerEndpoint::Remote {
+                url: server.url.clone(),
+                headers: HashMap::new(),
+            },
+        }],
+        McpClientSettings::default(),
     )
     .expect("client");
     let wire = client.openai_tools_wire().expect("tool offer");

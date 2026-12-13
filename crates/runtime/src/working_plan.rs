@@ -221,14 +221,6 @@ fn render_verified_facts_section(
     }
 }
 
-/// Render a persisted [`WorkingPlan`] into a compact, Vault-scrubbed runtime system block.
-pub fn render_working_plan_for_context(
-    plan: &WorkingPlan,
-    redactor: &VaultRedactor,
-) -> Option<String> {
-    render_working_plan_and_facts_for_context(Some(plan), &[], redactor)
-}
-
 /// Render both the active [`WorkingPlan`] (if any) and runtime-attested [`VerifiedFact`] rows into
 /// a single deterministic `tail_system` block.
 pub fn render_working_plan_and_facts_for_context(
@@ -715,27 +707,9 @@ pub async fn execute_working_plan_tool(
                 updated_at: String::new(),
             };
             let res = sqlite.submit(move |store| {
-                // Validate/apply fact proofs first so an invalid `source_call_id` fails closed
-                // without partially mutating the plan or wiping existing facts.
-                let saved_facts = if clear_facts {
-                    store.replace_verified_facts(
-                        &thread_owned,
-                        &agent_owned,
-                        &facts,
-                        &remove_keys,
-                    )?
-                } else if !facts.is_empty() || !remove_keys.is_empty() {
-                    store.apply_verified_fact_mutations(
-                        &thread_owned,
-                        &agent_owned,
-                        &facts,
-                        &remove_keys,
-                    )?
-                } else {
-                    store.list_verified_facts(&thread_owned, &agent_owned)?
-                };
-                let saved_plan = store.upsert_working_plan(&plan)?;
-                Ok((saved_plan, saved_facts))
+                // Validate/apply fact proofs and upsert the plan atomically inside one IMMEDIATE
+                // transaction so invalid facts never leave partial mutations.
+                store.save_working_plan_and_facts(&plan, clear_facts, &facts, &remove_keys)
             });
             match res {
                 Ok(fut) => match fut.await {

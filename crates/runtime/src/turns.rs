@@ -14,7 +14,6 @@ use crate::agent_activity::TurnActivityGuard;
 use crate::agent_dm::{AGENT_PRIVATE_DM_SOFT_SYSTEM_HINT, SEND_DM_TO_USER_TOOL_SYSTEM_HINT};
 use crate::agent_identity::AgentIdentityProfile;
 use crate::agent_identity::group_canal_speaking_member_identity_hint;
-use crate::agent_loop::AGENT_NOT_FOUND_DETAIL;
 use crate::agent_loop::{
     ByokCredentials, OneTurnLlmBackend, OneTurnOutcome, OneTurnRequest, OneTurnTestSeams,
     OneTurnToolGateway, StubByokProvider, idle_agent_status, missing_byok_agent_status,
@@ -40,14 +39,13 @@ use crate::group_mentions::{
     GROUP_ROOM_CANAL_SOFT_SYSTEM_HINT, GROUP_USER_PRIORITY_INTERRUPTION_SYSTEM_HINT,
     GroupAddressingHint, GroupThreadMember, canal_posters_since_user_message,
     format_group_members_roster, group_addressing_system_content, group_canal_already_posted_hint,
-    group_circle_lead_hint, group_thread_member_id_names, load_group_thread_members_with_skills,
+    group_circle_lead_hint, group_thread_member_id_names, load_group_thread_members,
     resolve_group_turn_targets, with_workspace_skills,
 };
 use crate::group_turn_orchestrator::{
     GroupWakeScheduler, HopDepth, PriorityPmSent, Wake, WakeKind, WakeReport,
 };
 use crate::ids::AgentId;
-use crate::ingress_mcp::{build_ingress_mcp_turn, ingress_mcp_matches_turn};
 use crate::memory_ledger::{MemoryContext, load_rendered_memory_in_store};
 use crate::openai_compat::OpenAiCompatProvider;
 use crate::peer_inbox_compaction::{
@@ -349,7 +347,6 @@ fn turn_status_for_outcome(outcome: &OneTurnOutcome) -> &'static str {
         OneTurnOutcome::FailedUpstream { kind, .. } => upstream_error_code(*kind),
         OneTurnOutcome::RefusedMissingByok => USER_MESSAGE_TURN_STATUS_MISSING_BYOK,
         OneTurnOutcome::RefusedSkillNotFound => USER_MESSAGE_TURN_STATUS_SKILL_NOT_FOUND,
-        OneTurnOutcome::RefusedAgentNotFound => USER_MESSAGE_TURN_STATUS_AGENT_NOT_FOUND,
         OneTurnOutcome::Completed { .. } => USER_MESSAGE_TURN_STATUS_UPSTREAM_FAILED,
     }
 }
@@ -382,11 +379,6 @@ fn turn_ingress_error_response(outcome: &OneTurnOutcome) -> axum::response::Resp
             StatusCode::BAD_REQUEST,
             "skill_not_found",
             SKILL_NOT_FOUND_DETAIL,
-        ),
-        OneTurnOutcome::RefusedAgentNotFound => api_error(
-            StatusCode::NOT_FOUND,
-            "agent_not_found",
-            AGENT_NOT_FOUND_DETAIL,
         ),
         OneTurnOutcome::Completed { .. } => {
             crate::api_http_errors::internal_api_error("unexpected completed outcome on error path")
@@ -498,10 +490,6 @@ pub struct GroupTurnPrepared {
     pub skill_instructions: Option<String>,
     pub user_message_id: String,
     pub user_message_created_at: String,
-    pub members: Vec<String>,
-    pub thread_members: Vec<GroupThreadMember>,
-    pub members_to_run: Vec<String>,
-    pub group_addressing_broadcast: bool,
     pub accepted_outbox_seq: Option<u64>,
     /// `true` for internal `[Permissions: ...]` / `[Vault: ...]` continuations (never trigger mid-task compaction).
     pub is_system_continuation: bool,
@@ -533,12 +521,6 @@ struct GroupTurnPeerOrchestration {
     last_canal_poster_agent_id: Option<String>,
     /// Whether the most recently executed wake parked on `Ask` awaiting human approval.
     wake_approval_paused: bool,
-}
-
-/// `true` when default ingress is capable of wiring MCP `tool_gateway` + [`Gateway`] on [`run_one_turn`].
-/// Opt-in per turn via server MCP config / test fixture — not active on every turn.
-pub fn turn_ingress_mcp_tool_gateway_wired() -> bool {
-    true
 }
 
 /// One code path for agent (DM) turns.
@@ -844,16 +826,7 @@ fn prepare_group_turn_persist(
 
     let user_text_for_persist = body.message.trim();
     let candidate_turn_id = trace.id().to_string();
-    let (
-        turn_id,
-        members,
-        group_addressing_broadcast,
-        members_to_run,
-        thread_members,
-        user_message_id,
-        user_message_created_at,
-        accepted_outbox_seq,
-    ) = {
+    let (turn_id, user_message_id, user_message_created_at, accepted_outbox_seq) = {
         let thread = match store.get_thread(thread_id) {
             Ok(thread) => thread,
             Err(err) => {
@@ -884,25 +857,20 @@ fn prepare_group_turn_persist(
             ));
         }
         // Members first: a failed read must not leave a committed user row (and claimed images).
-        let loaded = store.list_thread_members(thread_id).and_then(|members| {
-            let thread_members =
-                load_group_thread_members_with_skills(store, &members, state.workspace_root())?;
-            Ok((members, thread_members))
-        });
-        let (members, thread_members) = match loaded {
-            Ok(loaded) => loaded,
-            Err(err) => {
-                trace.log_end_group(
-                    HttpTurnOutcome::StorePrecondition,
-                    "store_precondition",
-                    0,
-                    0,
-                    GroupCanalStopReason::Quiescence,
-                    "",
-                );
-                return Err(TurnIngressResult::StorePrecondition(err));
-            }
-        };
+        let loaded = store
+            .list_thread_members(thread_id)
+            .and_then(|members| load_group_thread_members(store, &members));
+        if let Err(err) = loaded {
+            trace.log_end_group(
+                HttpTurnOutcome::StorePrecondition,
+                "store_precondition",
+                0,
+                0,
+                GroupCanalStopReason::Quiescence,
+                "",
+            );
+            return Err(TurnIngressResult::StorePrecondition(err));
+        }
         let queued = match store.count_queued_turns_for_thread(thread_id) {
             Ok(queued) => queued,
             Err(err) => {
@@ -989,20 +957,8 @@ fn prepare_group_turn_persist(
                     return Err(TurnIngressResult::Persist(err));
                 }
             };
-        let member_id_and_names = group_thread_member_id_names(&thread_members);
-        let (group_addressing_broadcast, members_to_run) = resolve_group_turn_targets(
-            state.workspace_root(),
-            &body.message,
-            body.skill_id.as_deref(),
-            &members,
-            &member_id_and_names,
-        );
         (
             turn.id,
-            members,
-            group_addressing_broadcast,
-            members_to_run,
-            thread_members,
             user_message.id,
             user_message.created_at,
             accepted_outbox_seq,
@@ -1017,10 +973,6 @@ fn prepare_group_turn_persist(
             skill_instructions,
             user_message_id,
             user_message_created_at,
-            members,
-            thread_members,
-            members_to_run,
-            group_addressing_broadcast,
             accepted_outbox_seq,
             is_system_continuation: false,
         },
@@ -1028,36 +980,13 @@ fn prepare_group_turn_persist(
 }
 
 fn build_group_turn_prepared_from_durable_turn(
-    store: &SqliteStore,
-    workspace_root: &std::path::Path,
     turn: DurableTurn,
     user_message_created_at: String,
     attachment_ids: Vec<String>,
     accepted_outbox_seq: Option<u64>,
-) -> Result<GroupTurnPrepared, StoreError> {
-    let members = store.list_thread_members(&turn.thread_id)?;
-    let thread_members = load_group_thread_members_with_skills(store, &members, workspace_root)?;
-    let skill_instructions = None;
-    let member_id_and_names = group_thread_member_id_names(&thread_members);
+) -> GroupTurnPrepared {
     let is_system_continuation =
         turn.agent_id.is_some() && is_system_continuation_turn_message(&turn.user_body);
-    let (group_addressing_broadcast, members_to_run) = match turn.agent_id.as_deref() {
-        Some(target_id) => {
-            let targets = if members.iter().any(|m| m == target_id) {
-                vec![target_id.to_string()]
-            } else {
-                Vec::new()
-            };
-            (false, targets)
-        }
-        None => resolve_group_turn_targets(
-            workspace_root,
-            &turn.user_body,
-            turn.skill_id.as_deref(),
-            &members,
-            &member_id_and_names,
-        ),
-    };
     let body = PostTurnBody {
         agent_id: turn.agent_id,
         message: turn.user_body,
@@ -1065,26 +994,22 @@ fn build_group_turn_prepared_from_durable_turn(
         skill_id: turn.skill_id,
         attachment_ids,
     };
-    Ok(GroupTurnPrepared {
+    GroupTurnPrepared {
         turn_id: turn.id,
         body,
         thread_id: turn.thread_id,
-        skill_instructions,
+        skill_instructions: None,
         user_message_id: turn.user_message_id,
         user_message_created_at,
-        members,
-        thread_members,
-        members_to_run,
-        group_addressing_broadcast,
         accepted_outbox_seq,
         is_system_continuation,
-    })
+    }
 }
 
 /// Reconstruct `GroupTurnPrepared` jobs for all `queued` group turns in FIFO (`seq ASC`) order.
 pub(crate) fn load_recovered_queued_group_turns(
     store: &SqliteStore,
-    workspace_root: &std::path::Path,
+    _workspace_root: &std::path::Path,
 ) -> Vec<GroupTurnPrepared> {
     let Ok(queued) = store.list_queued_group_turns() else {
         return Vec::new();
@@ -1099,16 +1024,12 @@ pub(crate) fn load_recovered_queued_group_turns(
             .ok()
             .flatten()
             .unwrap_or_else(|| turn.created_at.clone());
-        if let Ok(job) = build_group_turn_prepared_from_durable_turn(
-            store,
-            workspace_root,
+        prepared.push(build_group_turn_prepared_from_durable_turn(
             turn,
             user_message_created_at,
             attachment_ids,
             None,
-        ) {
-            prepared.push(job);
-        }
+        ));
     }
     prepared
 }
@@ -1130,31 +1051,43 @@ pub(crate) async fn execute_prepared_group_turn(
     let message_for_mentions = body.message.clone();
     let skill_id_for_targets = body.skill_id.clone();
     let workspace_root_for_targets = state.workspace_root().to_path_buf();
-    let (
-        assistants_before_turn,
-        members,
-        thread_members,
-        group_addressing_broadcast,
-        members_to_run,
-        initial_frozen,
-    ) = match state
-        .call_store(move |store| {
-            let Some(claimed) = store.claim_next_queued_group_turn(&count_thread)? else {
-                return Ok(None);
-            };
-            if claimed.id != expected_turn_id {
-                return Ok(None);
-            }
-            let fresh_members = store.list_thread_members(&count_thread)?;
-            let fresh_thread_members = load_group_thread_members_with_skills(
-                store,
-                &fresh_members,
-                &workspace_root_for_targets,
-            )?;
-            let member_id_and_names = group_thread_member_id_names(&fresh_thread_members);
-            let (group_addressing_broadcast, members_to_run) = match claimed.agent_id.as_deref() {
+    let (assistants_before_turn, members, base_thread_members, claimed_agent_id, initial_frozen) =
+        match state
+            .call_store(move |store| {
+                let Some(claimed) = store.claim_next_queued_group_turn(&count_thread)? else {
+                    return Ok(None);
+                };
+                if claimed.id != expected_turn_id {
+                    return Ok(None);
+                }
+                let fresh_members = store.list_thread_members(&count_thread)?;
+                let base_thread_members = load_group_thread_members(store, &fresh_members)?;
+                let initial_frozen = store
+                    .parked_interactive_agent_ids_on_thread(&count_thread)
+                    .unwrap_or_default();
+                let count = count_assistant_messages_on_thread(store, &count_thread);
+                Ok(Some((
+                    count,
+                    fresh_members,
+                    base_thread_members,
+                    claimed.agent_id,
+                    initial_frozen,
+                )))
+            })
+            .await
+        {
+            Ok(Some(tuple)) => tuple,
+            Ok(None) => return TurnIngressResult::TurnInProgress,
+            Err(error) => return TurnIngressResult::StorePrecondition(error),
+        };
+    let members_for_skills = members.clone();
+    let (thread_members, group_addressing_broadcast, members_to_run) =
+        match tokio::task::spawn_blocking(move || {
+            let enriched = with_workspace_skills(&base_thread_members, &workspace_root_for_targets);
+            let member_id_and_names = group_thread_member_id_names(&enriched);
+            let (broadcast, targets) = match claimed_agent_id.as_deref() {
                 Some(target_id) => {
-                    let targets = if fresh_members.iter().any(|m| m == target_id) {
+                    let targets = if members_for_skills.iter().any(|m| m == target_id) {
                         vec![target_id.to_string()]
                     } else {
                         Vec::new()
@@ -1165,43 +1098,21 @@ pub(crate) async fn execute_prepared_group_turn(
                     &workspace_root_for_targets,
                     &message_for_mentions,
                     skill_id_for_targets.as_deref(),
-                    &fresh_members,
+                    &members_for_skills,
                     &member_id_and_names,
                 ),
             };
-            let initial_frozen = store
-                .parked_interactive_agent_ids_on_thread(&count_thread)
-                .unwrap_or_default();
-            let count = count_assistant_messages_on_thread(store, &count_thread);
-            Ok(Some((
-                count,
-                fresh_members,
-                fresh_thread_members,
-                group_addressing_broadcast,
-                members_to_run,
-                initial_frozen,
-            )))
+            (enriched, broadcast, targets)
         })
         .await
-    {
-        Ok(Some((
-            count,
-            fresh_members,
-            fresh_thread_members,
-            group_addressing_broadcast,
-            members_to_run,
-            initial_frozen,
-        ))) => (
-            count,
-            fresh_members,
-            fresh_thread_members,
-            group_addressing_broadcast,
-            members_to_run,
-            initial_frozen,
-        ),
-        Ok(None) => return TurnIngressResult::TurnInProgress,
-        Err(error) => return TurnIngressResult::StorePrecondition(error),
-    };
+        {
+            Ok(res) => res,
+            Err(err) => {
+                return TurnIngressResult::StorePrecondition(StoreError::Internal {
+                    detail: format!("group skill discovery task failed: {err}"),
+                });
+            }
+        };
 
     let user_preempted_prior_turn = state.group_turn_queues().take_turn_preempted(thread_id);
     let first_member = members.first().cloned();
@@ -1802,9 +1713,7 @@ fn persist_dm_outcome_after_early_user(
     mut outcome: OneTurnOutcome,
 ) -> Result<DmTurnPersisted, StoreError> {
     let persisted_any = match &mut outcome {
-        OneTurnOutcome::RefusedMissingByok
-        | OneTurnOutcome::RefusedSkillNotFound
-        | OneTurnOutcome::RefusedAgentNotFound => {
+        OneTurnOutcome::RefusedMissingByok | OneTurnOutcome::RefusedSkillNotFound => {
             drop_refused_dm_user(state, store, agent_id, row)?;
             false
         }
@@ -1857,9 +1766,9 @@ fn persist_dm_turn_late(
         }
         OneTurnOutcome::Completed { .. } => DmPersist::UserOnly,
         OneTurnOutcome::FailedUpstream { .. } => DmPersist::UserOnly,
-        OneTurnOutcome::RefusedMissingByok
-        | OneTurnOutcome::RefusedSkillNotFound
-        | OneTurnOutcome::RefusedAgentNotFound => DmPersist::Nothing,
+        OneTurnOutcome::RefusedMissingByok | OneTurnOutcome::RefusedSkillNotFound => {
+            DmPersist::Nothing
+        }
     };
     let user_message_id = match persist {
         DmPersist::UserAndAssistant(assistant_text) => {
@@ -2645,17 +2554,9 @@ async fn compact_peer_inbox_for_member(
 
 fn one_turn_llm_backend(
     state: &RuntimeApiState,
-    agent_id: &str,
-    message: &str,
+    _agent_id: &str,
+    _message: &str,
 ) -> OneTurnLlmBackend {
-    let mcp_fixture = state.ingress_mcp_stdio_fixture();
-    let mcp_turn =
-        mcp_fixture.filter(|fixture| ingress_mcp_matches_turn(fixture, agent_id, message));
-    if let Some(fixture) = mcp_turn
-        && build_ingress_mcp_turn(fixture).is_ok()
-    {
-        return OneTurnLlmBackend::Stub(stub_llm_for_state(state));
-    }
     if state.ingress_uses_stub_llm() {
         OneTurnLlmBackend::Stub(stub_llm_for_state(state))
     } else if let Some(config) = state.openai_compat_config() {
@@ -2710,6 +2611,7 @@ struct IngressCompileContext {
     agent_id: AgentId,
     body: PostTurnBody,
     skill_instructions: Option<String>,
+    available_skills_hint: Option<String>,
     workspace_agents_md: Option<String>,
     user_text: String,
     group_addressing_hint: Option<GroupAddressingHint>,
@@ -2742,11 +2644,7 @@ fn compile_ingress_context(
 ) -> Result<CompiledIngressContext, StoreError> {
     let agent_id = input.agent_id.as_str();
     let body = &input.body;
-    let enriched_thread_members = input
-        .thread_members
-        .as_deref()
-        .map(|members| with_workspace_skills(members, state.workspace_root()));
-    let thread_members = enriched_thread_members.as_deref();
+    let thread_members = input.thread_members.as_deref();
     let group_thread_id = input.group_thread_id.as_deref();
     let current_user_message_id = input.current_user_message_id.as_deref();
     let is_group = input.group_addressing_hint.is_some();
@@ -2847,14 +2745,7 @@ fn compile_ingress_context(
         )),
         _ => None,
     };
-    let available_skills = available_skills_system_hint(
-        state.workspace_root(),
-        agent_id,
-        input
-            .skill_instructions
-            .as_ref()
-            .and(body.skill_id.as_deref()),
-    );
+    let available_skills = input.available_skills_hint.clone();
     let vault_inventory = store
         .and_then(|s| s.list_vault_secrets_for_agent(agent_id).ok())
         .and_then(|rows| crate::vault::vault_inventory_system_content(&rows));
@@ -3019,9 +2910,6 @@ async fn execute_turn_llm(
     }
 
     let byok = configured_server_byok(state);
-    let mcp_fixture = state.ingress_mcp_stdio_fixture();
-    let mcp_turn =
-        mcp_fixture.filter(|fixture| ingress_mcp_matches_turn(fixture, agent_id, &body.message));
 
     let is_group_canal_turn = group_addressing_hint.is_some();
     let group_thread_id = group_canal_thread_id
@@ -3035,16 +2923,7 @@ async fn execute_turn_llm(
         OneTurnLlmBackend,
         Option<OneTurnToolGateway>,
         bool,
-    ) = if let Some(fixture) = mcp_turn {
-        match build_ingress_mcp_turn(fixture) {
-            Ok((stub, gateway)) => (OneTurnLlmBackend::Stub(stub), Some(gateway), false),
-            Err(_) => (
-                OneTurnLlmBackend::Stub(stub_llm_for_state(state)),
-                None,
-                false,
-            ),
-        }
-    } else if state.ingress_uses_stub_llm() {
+    ) = if state.ingress_uses_stub_llm() {
         (
             OneTurnLlmBackend::Stub(stub_llm_for_state(state)),
             None,
@@ -3114,16 +2993,48 @@ async fn execute_turn_llm(
     }
     let vault_redactor = Arc::new(crate::vault::VaultRedactor::new(&resolved_secrets));
     let vault_redactor_for_tools = Arc::clone(&vault_redactor);
+    let skill_instructions = skill_instructions.map(|instr| {
+        if vault_redactor.is_empty() {
+            instr
+        } else {
+            vault_redactor.redact_text(&instr)
+        }
+    });
+    let (preloaded_thread_members, preloaded_available_skills) = {
+        let ws_root = state.workspace_root().to_path_buf();
+        let acting_id = agent_id.to_string();
+        let active_skill = skill_instructions
+            .as_ref()
+            .and(body.skill_id.as_deref())
+            .map(str::to_string);
+        let raw_members = thread_members.map(<[GroupThreadMember]>::to_vec);
+        let red_for_skills = Arc::clone(&vault_redactor);
+        tokio::task::spawn_blocking(move || {
+            let enriched_members = raw_members.map(|m| with_workspace_skills(&m, &ws_root));
+            let avail = available_skills_system_hint(&ws_root, &acting_id, active_skill.as_deref())
+                .map(|hint| {
+                    if red_for_skills.is_empty() {
+                        hint
+                    } else {
+                        red_for_skills.redact_text(&hint)
+                    }
+                });
+            (enriched_members, avail)
+        })
+        .await
+        .unwrap_or((None, None))
+    };
     let context_max_chars = state.turn_limits().context_max_chars.get();
     let effective_tool_loop_max_chars = state.turn_limits().effective_tool_loop_max_chars();
     let compile_input = IngressCompileContext {
         agent_id: compile_agent,
         body: body.clone(),
         skill_instructions: skill_instructions.clone(),
+        available_skills_hint: preloaded_available_skills,
         workspace_agents_md: loaded_workspace_agents_md.map(|loaded| loaded.content),
         user_text: user_text_for_llm.clone(),
         group_addressing_hint,
-        thread_members: thread_members.map(<[GroupThreadMember]>::to_vec),
+        thread_members: preloaded_thread_members,
         group_thread_id: group_thread_id.map(str::to_owned),
         current_user_message_id: llm_trace
             .peer_orch
@@ -3346,7 +3257,10 @@ async fn execute_turn_llm(
         }
         if state.routine_tools_enabled() {
             gateway = gateway.with_routine_tool_handler(
-                crate::routines::build_routine_tool_handler(state.clone()),
+                crate::routines::build_routine_tool_handler_for_turn(
+                    state.clone(),
+                    llm_trace.routine_context.is_some(),
+                ),
             );
         }
         if state.vault_tools_enabled() {
@@ -3469,8 +3383,7 @@ async fn execute_turn_llm(
         OneTurnOutcome::Completed { .. } => true,
         OneTurnOutcome::RefusedMissingByok
         | OneTurnOutcome::FailedUpstream { .. }
-        | OneTurnOutcome::RefusedSkillNotFound
-        | OneTurnOutcome::RefusedAgentNotFound => false,
+        | OneTurnOutcome::RefusedSkillNotFound => false,
     };
     if let (true, Some(gtid)) = (model_saw_prompt, group_thread_id) {
         let delivered_thread = gtid.to_owned();
@@ -3867,7 +3780,6 @@ pub(crate) async fn submit_system_continuation_turn(
             };
             let trace = TurnTrace::new();
             let candidate_turn_id = trace.id().to_string();
-            let workspace_root = state.workspace_root().to_path_buf();
             let target_agent = parsed_agent.as_str().to_string();
             let tid_for_store = thread.id.clone();
             let body_for_store = trimmed_body.clone();
@@ -3878,8 +3790,6 @@ pub(crate) async fn submit_system_continuation_turn(
                     if !members.iter().any(|m| m == &target_agent) {
                         return Ok(None);
                     }
-                    let thread_members =
-                        load_group_thread_members_with_skills(store, &members, &workspace_root)?;
                     let outcome = store.accept_group_turn(AcceptGroupTurnInput {
                         turn_id: &candidate_turn_id,
                         thread_id: &tid_for_store,
@@ -3903,7 +3813,7 @@ pub(crate) async fn submit_system_continuation_turn(
                     let prepared = GroupTurnPrepared {
                         turn_id: turn.id,
                         body: PostTurnBody {
-                            agent_id: Some(target_agent.clone()),
+                            agent_id: Some(target_agent),
                             message: body_for_store,
                             thread_id: Some(tid_for_store.clone()),
                             skill_id: None,
@@ -3913,10 +3823,6 @@ pub(crate) async fn submit_system_continuation_turn(
                         skill_instructions: None,
                         user_message_id: user_message.id,
                         user_message_created_at: user_message.created_at,
-                        members,
-                        thread_members,
-                        members_to_run: vec![target_agent],
-                        group_addressing_broadcast: false,
                         accepted_outbox_seq: Some(turn_accepted_outbox.seq),
                         is_system_continuation: true,
                     };
@@ -4363,13 +4269,11 @@ pub(crate) async fn retry_turn_command(
                     let thread_id = turn.thread_id.clone();
                     let user_message_id = turn.user_message_id.clone();
                     let prepared_group = build_group_turn_prepared_from_durable_turn(
-                        store,
-                        state_for_retry.workspace_root(),
                         turn,
                         user_message_created_at,
                         attachment_ids,
                         Some(turn_accepted_outbox.seq),
-                    )?;
+                    );
                     let queue_position = state_for_retry.group_turn_queues().enqueue_on(
                         Arc::new(state_for_retry.clone()),
                         prepared_group,
@@ -4897,7 +4801,13 @@ async fn execute_agent_routine_turn(
         };
     };
     let _dm_turn_slot = state.lock_dm_turn(agent_id.as_str()).await;
-    let _thread_guard = state.try_lock_dm_thread(Some(&thread_id), agent_id.as_str());
+    let Some(thread_guard) = state.try_lock_dm_thread(Some(&thread_id), agent_id.as_str()) else {
+        return RoutineTurnOutcome::Failed {
+            turn_id: None,
+            error: "turn_in_progress".to_string(),
+        };
+    };
+    let dm_preempt_watch = thread_guard.preempt_watch();
     let _activity = state.agent_activity().begin_turn(Some(agent_id.as_str()));
 
     let routine_user_text = format!("[Routine · {}] {}", routine.title, routine.prompt.trim());
@@ -4957,10 +4867,11 @@ async fn execute_agent_routine_turn(
             continuation_wake: false,
             peer_orch: None,
             routine_context: Some(&mut routine_ctx),
-            dm_preempt_watch: None,
+            dm_preempt_watch: Some(dm_preempt_watch.clone()),
         },
     )
     .await;
+    let _ = thread_guard;
 
     match outcome {
         Ok(OneTurnOutcome::Completed {
@@ -5063,13 +4974,13 @@ mod turn_outcome_http_unit_tests {
     }
 
     #[tokio::test]
-    async fn refused_agent_not_found_maps_to_404_json() {
-        let response = turn_ingress_error_response(&OneTurnOutcome::RefusedAgentNotFound);
+    async fn refused_skill_not_found_maps_to_400_json() {
+        let response = turn_ingress_error_response(&OneTurnOutcome::RefusedSkillNotFound);
         let (status, wire) = error_body(response).await;
-        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(
             wire.get("error").and_then(|v| v.as_str()),
-            Some("agent_not_found")
+            Some("skill_not_found")
         );
     }
 
@@ -5105,8 +5016,8 @@ mod turn_outcome_http_unit_tests {
             USER_MESSAGE_TURN_STATUS_UPSTREAM_UNAUTHORIZED
         );
         assert_eq!(
-            turn_status_for_outcome(&OneTurnOutcome::RefusedAgentNotFound),
-            USER_MESSAGE_TURN_STATUS_AGENT_NOT_FOUND
+            turn_status_for_outcome(&OneTurnOutcome::RefusedSkillNotFound),
+            USER_MESSAGE_TURN_STATUS_SKILL_NOT_FOUND
         );
     }
 

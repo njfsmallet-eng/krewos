@@ -35,10 +35,8 @@ mod group_turn_orchestrator;
 pub mod group_turn_post_helpers;
 pub mod health;
 pub mod ids;
-pub mod ingress_mcp;
 pub mod lsp;
 pub mod mcp_config;
-pub mod mcp_grants;
 pub mod mcp_sandbox;
 mod mcp_tool_adapter;
 pub mod mcp_transport;
@@ -71,7 +69,6 @@ mod tool_bus;
 mod tool_call_bus;
 pub mod tool_context_ledger;
 pub mod tool_policy;
-pub mod tool_worker;
 mod turn_limits;
 pub mod turn_trace;
 mod turns;
@@ -112,8 +109,7 @@ pub use agent_memory::{
 };
 pub use agent_memory_dream::{
     DreamError, DreamPrompt, DreamReply, DreamRunOutcome, DreamRunReport, STUB_DREAM_MEMORY_PREFIX,
-    agent_has_unread_dream_messages, build_dream_prompt, llm_dream_planner,
-    run_dream_for_agent_with, stub_dream_reply,
+    build_dream_prompt, llm_dream_planner, run_dream_for_agent_with, stub_dream_reply,
 };
 pub use agent_peer_pm::{
     PEER_INBOX_SUMMARY_SYSTEM_PREFIX, PEER_PM_WAKE_ADDRESSING_HINT,
@@ -176,8 +172,8 @@ pub use peer_inbox_compaction::{
 };
 pub use presence_registry::spawn_presence_registry;
 pub use routine_worker::{
-    RoutineRuntime, run_due_routines_pass, spawn_routine_worker, trigger_routine_now,
-    wait_for_running_routines_to_finish,
+    MAX_CONCURRENT_ROUTINES, RoutineRuntime, run_due_routines_pass, spawn_routine_worker,
+    trigger_routine_now, wait_for_running_routines_to_finish,
 };
 pub use routines::{
     CreateRoutineInput, CronSpec, MAX_ROUTINE_CONSECUTIVE_FAILURES, PatchRoutineBody,
@@ -185,8 +181,8 @@ pub use routines::{
     ROUTINE_RUN_TOOL_NAME, ROUTINE_TOOL_AUDIT_TOKEN, ROUTINE_TOOLS_SYSTEM_HINT,
     ROUTINE_UPDATE_TOOL_NAME, RoutineFinishState, RoutineRow, RoutineRunRow, RoutineRunStatus,
     RoutineRunTrigger, RoutineScheduleKind, RoutineScheduleSpec, RoutineStatus, RoutineTargetKind,
-    RoutineValidationError, UpdateRoutinePatch, build_routine_tool_handler, compute_finish_state,
-    routine_tools_openai_wire,
+    RoutineValidationError, UpdateRoutinePatch, build_routine_tool_handler,
+    build_routine_tool_handler_for_turn, compute_finish_state, routine_tools_openai_wire,
 };
 pub use server_settings::{
     DEFAULT_LLM_MODEL, KREWOS_DATA_DIR_ENV, KREWOS_DREAM_MODEL_ENV,
@@ -246,15 +242,14 @@ pub use turns::{
     FORBIDDEN_INGRESS_TITLE_SUBSTRINGS, INGRESS_PARENT_MESSAGE_ID, INGRESS_THREAD_TITLE_MAX_LEN,
     PostTurnBody, PostTurnStopBody, TurnStopOutcome, ingress_thread_title_from_user_message,
     ingress_thread_title_red_safe, normalize_stored_thread_title_override,
-    thread_list_display_title, turn_ingress_mcp_tool_gateway_wired,
+    thread_list_display_title,
 };
 pub use turns::{TurnIngressResult, run_turn_ingress};
 pub use working_plan::{
     PlanStep, PlanStepStatus, UPDATE_PLAN_TOOL_NAME, VERIFIED_FACTS_RENDER_MAX_CHARS,
     VERIFIED_FACTS_SECTION_HEADER, WORKING_PLAN_AUDIT_TOKEN, WORKING_PLAN_SYSTEM_HINT,
     WORKING_PLAN_SYSTEM_PREFIX, WorkingPlan, execute_working_plan_tool, format_verified_fact_badge,
-    render_working_plan_and_facts_for_context, render_working_plan_for_context,
-    update_plan_openai_tool_wire,
+    render_working_plan_and_facts_for_context, update_plan_openai_tool_wire,
 };
 pub use workspace_agents_md::{
     LoadedWorkspaceAgentsMd, WORKSPACE_AGENTS_MD_FILE_NAME, WORKSPACE_AGENTS_MD_MAX_CHARS,
@@ -467,16 +462,6 @@ macro_rules! runtime_api_routes_with_prefix {
     };
 }
 
-/// Shared `/api/*` HTTP surface (SSE, turns, agents, threads) — same handlers as [`app_router`].
-pub fn runtime_api_router(state: RuntimeApiState) -> Router<RuntimeApiState> {
-    state.resume_queued_turns();
-    runtime_api_routes_with_prefix!(
-        Router::new().fallback(api_http_errors::api_unknown_route),
-        ""
-    )
-    .with_state(state)
-}
-
 /// HTTP router for integration tests (SSE + one-turn ingress).
 pub fn events_test_router(bus: RuntimeEventBus) -> Router {
     events_test_router_state(RuntimeApiState::new(bus))
@@ -555,18 +540,56 @@ pub fn app_router(leptos_options: LeptosOptions, api_state: RuntimeApiState) -> 
         api_http_errors::DEFAULT_API_BODY_LIMIT_BYTES,
     );
 
-    async fn shell_progressive_js() -> impl IntoResponse {
+    async fn shell_progressive_js(headers: axum::http::HeaderMap) -> axum::response::Response {
+        use axum::http::HeaderValue;
+        use sha2::{Digest, Sha256};
+        static ETAG: std::sync::OnceLock<(String, HeaderValue)> = std::sync::OnceLock::new();
+        let (etag_str, etag_val) = ETAG.get_or_init(|| {
+            let digest =
+                Sha256::digest(krewos_web::shell_progressive::SHELL_PROGRESSIVE_JS.as_bytes());
+            let mut hex = String::with_capacity(digest.len() * 2 + 2);
+            hex.push('"');
+            for b in digest {
+                use std::fmt::Write as _;
+                let _ = write!(&mut hex, "{b:02x}");
+            }
+            hex.push('"');
+            let hv =
+                HeaderValue::from_str(&hex).unwrap_or_else(|_| HeaderValue::from_static("\"0\""));
+            (hex, hv)
+        });
+        let matches = headers
+            .get(header::IF_NONE_MATCH)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|raw| {
+                raw.split(',').any(|token| {
+                    let t = token.trim();
+                    t == etag_str || t.strip_prefix("W/") == Some(etag_str.as_str()) || t == "*"
+                })
+            });
+        if matches {
+            return (
+                StatusCode::NOT_MODIFIED,
+                [
+                    (header::ETAG, etag_val.clone()),
+                    (header::CACHE_CONTROL, HeaderValue::from_static("no-cache")),
+                ],
+            )
+                .into_response();
+        }
         (
             StatusCode::OK,
             [
                 (
                     header::CONTENT_TYPE,
-                    "application/javascript; charset=utf-8",
+                    HeaderValue::from_static("application/javascript; charset=utf-8"),
                 ),
-                (header::CACHE_CONTROL, "no-cache"),
+                (header::CACHE_CONTROL, HeaderValue::from_static("no-cache")),
+                (header::ETAG, etag_val.clone()),
             ],
             krewos_web::shell_progressive::SHELL_PROGRESSIVE_JS,
         )
+            .into_response()
     }
 
     async fn text_font() -> impl IntoResponse {
@@ -724,20 +747,14 @@ pub use group_mentions::{
 pub use group_turn_orchestrator::{
     GroupWakeScheduler, HopDepth, PriorityPmSent, Wake, WakeKind, WakeReport,
 };
-pub use ingress_mcp::{
-    INGRESS_MCP_FIXTURE_SERVER_ID, INGRESS_MCP_FIXTURE_TOOL_NAME,
-    INGRESS_MCP_SERVER_DOWN_TURN_MESSAGE, INGRESS_MCP_TOOL_TURN_MESSAGE, IngressMcpStdioFixture,
-};
 pub use mcp_config::McpServerEndpoint;
-pub use mcp_grants::{McpGrantTable, McpToolTarget};
 pub use mcp_transport::{
     KREWOS_MCP_CALL_TIMEOUT_SECS_ENV, KREWOS_MCP_CONNECT_TIMEOUT_SECS_ENV, McpCallTimeout,
     McpCapabilitySnapshot, McpClientSettings, McpConnectTimeout, McpInvokeOutcome,
-    McpServerHealthStatus, McpServerSecret, McpServerSnapshot, McpToolDescriptor,
-    McpTransportClient, McpTransportError, StdioWakeToken, mcp_call_result_is_error,
+    McpServerHealthStatus, McpServerSnapshot, McpToolDescriptor, McpTransportClient,
+    McpTransportError, StdioWakeToken, mcp_call_result_is_error,
     mcp_input_schema_to_openai_parameters, mcp_result_to_llm_text,
 };
-pub use tool_worker::IsolationConfig;
 pub use turn_limits::{
     AgentToolTimeBudgetSecs, ContextMaxChars, GroupQueueMax, KREWOS_AGENT_TOOL_LOOP_MAX_ENV,
     KREWOS_AGENT_TOOL_TIME_BUDGET_SECS_ENV, KREWOS_CONTEXT_MAX_CHARS_ENV,

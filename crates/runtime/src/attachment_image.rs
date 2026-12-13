@@ -7,11 +7,14 @@
 use std::borrow::Cow;
 use std::io::Cursor;
 
+use image::codecs::gif::GifDecoder;
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::PngEncoder;
 use image::imageops::FilterType;
 use image::metadata::Orientation;
-use image::{DynamicImage, ImageDecoder, ImageError, ImageFormat, ImageReader, Limits};
+use image::{
+    AnimationDecoder, DynamicImage, ImageDecoder, ImageError, ImageFormat, ImageReader, Limits,
+};
 use krewos_web::composer::{IMAGE_ATTACHMENT_MAX_DECODE_PX, IMAGE_ATTACHMENT_MAX_EDGE_PX};
 
 /// Quality of re-encoded JPEG copies.
@@ -19,6 +22,8 @@ pub const JPEG_QUALITY: u8 = 85;
 
 /// Most memory one decode may allocate.
 const MAX_DECODE_ALLOC_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_GIF_FRAMES: usize = 512;
+const MAX_GIF_CUMULATIVE_PIXELS: u64 = 64_000_000;
 
 /// The bytes to store, and their format (which may differ from the upload).
 #[derive(Debug)]
@@ -87,12 +92,14 @@ pub fn normalize_image<'a>(
         bytes: Cow::Borrowed(bytes),
     };
     if format == ImageFormat::Gif {
+        validate_gif_animation(bytes)?;
         return Ok(untouched);
     }
     let orientation = decoder.orientation()?;
     let has_metadata = decoder.exif_metadata()?.is_some()
         || decoder.xmp_metadata()?.is_some()
-        || decoder.iptc_metadata()?.is_some();
+        || decoder.iptc_metadata()?.is_some()
+        || has_trailing_or_ancillary_payload(format, bytes);
     let oversized = width.max(height) > IMAGE_ATTACHMENT_MAX_EDGE_PX;
     if !oversized && !has_metadata && orientation == Orientation::NoTransforms {
         // Still decode: a valid header over corrupt pixels must not be stored.
@@ -129,6 +136,148 @@ pub fn normalize_image<'a>(
             bytes: Cow::Owned(out),
         })
     }
+}
+
+fn validate_gif_animation(bytes: &[u8]) -> Result<(), NormalizeError> {
+    let mut decoder = match GifDecoder::new(Cursor::new(bytes)) {
+        Ok(decoder) => decoder,
+        Err(ImageError::Limits(_)) => return Err(NormalizeError::TooLarge),
+        Err(err) => return Err(err.into()),
+    };
+    if let Err(err) = decoder.set_limits(decode_limits()) {
+        return match err {
+            ImageError::Limits(_) => Err(NormalizeError::TooLarge),
+            other => Err(other.into()),
+        };
+    }
+    let mut frames = 0usize;
+    let mut cumulative_pixels = 0u64;
+    for frame_res in decoder.into_frames() {
+        let frame = match frame_res {
+            Ok(frame) => frame,
+            Err(ImageError::Limits(_)) => return Err(NormalizeError::TooLarge),
+            Err(err) => return Err(err.into()),
+        };
+        frames += 1;
+        if frames > MAX_GIF_FRAMES {
+            return Err(NormalizeError::TooLarge);
+        }
+        let (w, h) = frame.buffer().dimensions();
+        cumulative_pixels =
+            cumulative_pixels.saturating_add(u64::from(w).saturating_mul(u64::from(h)));
+        if cumulative_pixels > MAX_GIF_CUMULATIVE_PIXELS {
+            return Err(NormalizeError::TooLarge);
+        }
+    }
+    Ok(())
+}
+
+fn has_trailing_or_ancillary_payload(format: ImageFormat, bytes: &[u8]) -> bool {
+    match format {
+        ImageFormat::Png => !png_is_clean(bytes),
+        ImageFormat::Jpeg => !jpeg_is_clean(bytes),
+        _ => false,
+    }
+}
+
+fn trailing_looks_like_polyglot(trailing: &[u8]) -> bool {
+    !trailing.is_empty()
+        && (trailing.contains(&b'<')
+            || trailing
+                .windows(4)
+                .any(|w| w == b"PK\x03\x04" || w == b"%PDF"))
+}
+
+fn png_is_clean(bytes: &[u8]) -> bool {
+    const SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    if !bytes.starts_with(SIG) {
+        return false;
+    }
+    let mut pos = SIG.len();
+    while pos + 12 <= bytes.len() {
+        let len = u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
+            as usize;
+        let kind = &bytes[pos + 4..pos + 8];
+        let Some(next) = pos.checked_add(12).and_then(|v| v.checked_add(len)) else {
+            return false;
+        };
+        if next > bytes.len() {
+            return false;
+        }
+        match kind {
+            b"IHDR" | b"PLTE" | b"IDAT" | b"tRNS" | b"gAMA" | b"cHRM" | b"sRGB" | b"pHYs"
+            | b"bKGD" => {}
+            b"IEND" => return !trailing_looks_like_polyglot(&bytes[next..]),
+            _ => return false,
+        }
+        pos = next;
+    }
+    false
+}
+
+fn jpeg_is_clean(bytes: &[u8]) -> bool {
+    if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+        return false;
+    }
+    let mut pos = 2usize;
+    while pos < bytes.len() {
+        while pos < bytes.len() && bytes[pos] == 0xFF {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            return false;
+        }
+        let marker = bytes[pos];
+        pos += 1;
+        match marker {
+            0x00 | 0x01 | 0xD0..=0xD8 => continue,
+            0xD9 => return !trailing_looks_like_polyglot(&bytes[pos..]),
+            0xDA => {
+                // Scan entropy-coded data until the next unescaped marker (excluding RST0..7).
+                if pos + 2 > bytes.len() {
+                    return false;
+                }
+                let seg_len = u16::from_be_bytes([bytes[pos], bytes[pos + 1]]) as usize;
+                if seg_len < 2 || pos + seg_len > bytes.len() {
+                    return false;
+                }
+                pos += seg_len;
+                while pos < bytes.len() {
+                    if bytes[pos] != 0xFF {
+                        pos += 1;
+                        continue;
+                    }
+                    let mut ff_end = pos + 1;
+                    while ff_end < bytes.len() && bytes[ff_end] == 0xFF {
+                        ff_end += 1;
+                    }
+                    if ff_end >= bytes.len() {
+                        return false;
+                    }
+                    let next_marker = bytes[ff_end];
+                    if next_marker == 0x00 || (0xD0..=0xD7).contains(&next_marker) {
+                        pos = ff_end + 1;
+                    } else {
+                        pos = ff_end - 1;
+                        break;
+                    }
+                }
+            }
+            // Disallow COM (0xFE) and non-JFIF APP1..APP15 (0xE1..0xEF).
+            0xFE | 0xE1..=0xEF => return false,
+            _ => {
+                if pos + 2 > bytes.len() {
+                    return false;
+                }
+                let seg_len = u16::from_be_bytes([bytes[pos], bytes[pos + 1]]) as usize;
+                if seg_len < 2 || pos + seg_len > bytes.len() {
+                    return false;
+                }
+                pos += seg_len;
+            }
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -348,6 +497,49 @@ mod tests {
         assert!(matches!(
             normalize_image("image/jpeg", &jpeg[..40]),
             Err(NormalizeError::Unreadable(_))
+        ));
+    }
+
+    #[test]
+    fn polyglot_chunks_comments_and_trailing_bytes_are_stripped() {
+        let mut clean_png = png(40, 40);
+        // Append trailing HTML payload after IEND -> must re-encode cleanly without trailing bytes.
+        clean_png.extend_from_slice(b"<script>alert(1)</script>");
+        let out_png = normalize_image("image/png", &clean_png).unwrap();
+        assert_eq!(out_png.mime, "image/png");
+        assert_ne!(&*out_png.bytes, &clean_png[..]);
+        assert!(png_is_clean(&out_png.bytes));
+
+        let mut clean_jpeg = jpeg(40, 40);
+        clean_jpeg.extend_from_slice(b"<html><script>alert(1)</script></html>");
+        let out_jpeg = normalize_image("image/jpeg", &clean_jpeg).unwrap();
+        assert_eq!(out_jpeg.mime, "image/jpeg");
+        assert!(jpeg_is_clean(&out_jpeg.bytes));
+
+        // Inject a JPEG COM (0xFF 0xFE) segment immediately after SOI (0xFF 0xD8).
+        let base_jpeg = jpeg(40, 40);
+        let mut with_com = base_jpeg[..2].to_vec();
+        with_com.extend_from_slice(&[0xFF, 0xFE, 0x00, 0x06, b't', b'e', b's', b't']);
+        with_com.extend_from_slice(&base_jpeg[2..]);
+        let out_com = normalize_image("image/jpeg", &with_com).unwrap();
+        assert!(jpeg_is_clean(&out_com.bytes));
+    }
+
+    #[test]
+    fn gif_frame_count_cap_rejects_oversized_animations() {
+        use image::Frame;
+        use image::codecs::gif::GifEncoder;
+        let mut out = Vec::new();
+        {
+            let mut encoder = GifEncoder::new(&mut out);
+            let frame_img = RgbaImage::from_pixel(4, 4, Rgba([1, 2, 3, 255]));
+            for _ in 0..(MAX_GIF_FRAMES + 1) {
+                encoder.encode_frame(Frame::new(frame_img.clone())).unwrap();
+            }
+        }
+        assert!(matches!(
+            normalize_image("image/gif", &out),
+            Err(NormalizeError::TooLarge)
         ));
     }
 }

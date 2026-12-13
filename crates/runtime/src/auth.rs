@@ -1,5 +1,5 @@
 //! Single-user authentication. No loopback, proxy-header or agent-tool authentication bypass.
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier, password_hash::SaltString};
@@ -12,6 +12,7 @@ use axum::{
     response::{Html, IntoResponse, Redirect, Response},
     routing::get,
 };
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use futures::StreamExt;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -208,9 +209,9 @@ impl AuthService {
             if attempts.len() >= MAX_ATTEMPTS {
                 return Err(AuthError::RateLimited);
             }
-            attempts.push(now);
         }
         if password.len() > 1024 {
+            self.record_failed_attempt(now)?;
             return Err(AuthError::InvalidCredentials);
         }
         let hash =
@@ -219,6 +220,7 @@ impl AuthService {
             .verify_password(password.as_bytes(), &hash)
             .is_ok();
         if !verified || username != self.config.username {
+            self.record_failed_attempt(now)?;
             return Err(AuthError::InvalidCredentials);
         }
         let bytes = self.tokens.generate()?;
@@ -234,6 +236,13 @@ impl AuthService {
             .map_err(|_| AuthError::Unavailable)?
             .clear();
         Ok(token)
+    }
+
+    fn record_failed_attempt(&self, now: i64) -> Result<(), AuthError> {
+        let mut attempts = self.attempts.lock().map_err(|_| AuthError::Unavailable)?;
+        attempts.retain(|at| now.saturating_sub(*at) < 60_000);
+        attempts.push(now);
+        Ok(())
     }
 
     pub fn authenticate(&self, token: &str) -> Result<bool, AuthError> {
@@ -302,6 +311,23 @@ fn auth_error(error: AuthError) -> Response {
     response
 }
 
+/// Per-request session handle stored by `protect` so long-lived WebSocket upgrades can
+/// periodically revalidate session validity against SQLite.
+#[derive(Clone)]
+pub struct VerifiedSessionHandle {
+    auth: Arc<AuthService>,
+    token: String,
+}
+
+impl VerifiedSessionHandle {
+    pub(crate) async fn is_valid(&self) -> bool {
+        matches!(
+            check_session(self.auth.clone(), self.token.clone()).await,
+            Ok(true)
+        )
+    }
+}
+
 async fn check_session(auth: Arc<AuthService>, token: String) -> Result<bool, AuthError> {
     if token.len() != 64 || !token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Ok(false);
@@ -315,7 +341,66 @@ async fn check_session(auth: Arc<AuthService>, token: String) -> Result<bool, Au
         .await?)
 }
 
-async fn protect(State(auth): State<Arc<AuthService>>, request: Request, next: Next) -> Response {
+// Allowlist the two static Leptos SSR bootstrap inline scripts without enabling `'unsafe-inline'`:
+// 1. `__RESOLVED_RESOURCES=[];__SERIALIZED_ERRORS=[];__PENDING_RESOURCES=[];__RESOURCE_RESOLVERS=[];`
+// 2. `__INCOMPLETE_CHUNKS=[];`
+#[cfg(test)]
+const LEPTOS_SSR_SCRIPT_HASHES: &str = "'sha256-2e+rGxtst+bbxdLf6Dp32aL0uyPdikvr0awq53hVU58=' 'sha256-PEoA+SZ6ZbFCusLsUEMftpXvTp6Abhw9kvgQnCC8l3U='";
+
+const DEFAULT_CSP: &str = "default-src 'self'; script-src 'self' 'sha256-2e+rGxtst+bbxdLf6Dp32aL0uyPdikvr0awq53hVU58=' 'sha256-PEoA+SZ6ZbFCusLsUEMftpXvTp6Abhw9kvgQnCC8l3U='; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; frame-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'self'; form-action 'self'";
+
+fn browser_viewer_csp_header() -> &'static HeaderValue {
+    static HEADER: OnceLock<HeaderValue> = OnceLock::new();
+    HEADER.get_or_init(|| {
+        let script_hash = crate::container_supervisor::BROWSER_STREAM_INDEX_HTML
+            .split_once("<script type=\"module\">")
+            .and_then(|(_, after)| after.split_once("</script>"))
+            .map(|(script_body, _)| {
+                let digest = Sha256::digest(script_body.as_bytes());
+                format!("'sha256-{}'", BASE64_STANDARD.encode(digest))
+            })
+            .unwrap_or_default();
+        let policy = format!(
+            "default-src 'self'; script-src 'self' {script_hash}; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; frame-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'self'; form-action 'self'"
+        );
+        HeaderValue::from_str(&policy).unwrap_or_else(|_| HeaderValue::from_static(DEFAULT_CSP))
+    })
+}
+
+fn apply_security_headers(response: &mut Response, path: &str) {
+    if response.status() == StatusCode::SWITCHING_PROTOCOLS {
+        return;
+    }
+    let headers = response.headers_mut();
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("same-origin"),
+    );
+    headers.insert(
+        header::X_FRAME_OPTIONS,
+        HeaderValue::from_static("SAMEORIGIN"),
+    );
+    if !headers.contains_key(header::CONTENT_SECURITY_POLICY) {
+        let csp = if path == crate::container_supervisor::BROWSER_INDEX_PATH
+            || path == crate::container_supervisor::BROWSER_INDEX_HTML_PATH
+        {
+            browser_viewer_csp_header().clone()
+        } else {
+            HeaderValue::from_static(DEFAULT_CSP)
+        };
+        headers.insert(header::CONTENT_SECURITY_POLICY, csp);
+    }
+}
+
+async fn protect(
+    State(auth): State<Arc<AuthService>>,
+    mut request: Request,
+    next: Next,
+) -> Response {
     let path = request.uri().path().to_owned();
     if matches!(
         path.as_str(),
@@ -354,11 +439,16 @@ async fn protect(State(auth): State<Arc<AuthService>>, request: Request, next: N
             *request.method(),
             Method::GET | Method::HEAD | Method::OPTIONS
         ))
-        && request
+        && (request
             .headers()
             .get(header::ORIGIN)
             .and_then(|value| value.to_str().ok())
             != Some(auth.config.origin.as_str())
+            || request
+                .headers()
+                .get("sec-fetch-site")
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|value| value.eq_ignore_ascii_case("cross-site")))
     {
         return crate::api_http_errors::api_error(
             StatusCode::FORBIDDEN,
@@ -381,7 +471,9 @@ async fn protect(State(auth): State<Arc<AuthService>>, request: Request, next: N
                 | krewos_web::shell_progressive::SHELL_PROGRESSIVE_SCRIPT_PATH
         ) && *request.method() == Method::GET)
     {
-        return next.run(request).await;
+        let mut response = next.run(request).await;
+        apply_security_headers(&mut response, &path);
+        return response;
     }
     let token = match session_cookie(&request) {
         Some(token) => token,
@@ -404,14 +496,21 @@ async fn protect(State(auth): State<Arc<AuthService>>, request: Request, next: N
         }
         Err(error) => return auth_error(error),
     }
+    request.extensions_mut().insert(VerifiedSessionHandle {
+        auth: auth.clone(),
+        token: token.clone(),
+    });
     let response = next.run(request).await;
-    if response
+    let mut response = if response
         .headers()
         .get(header::CONTENT_TYPE)
         .is_some_and(|value| value.as_bytes().starts_with(b"text/event-stream"))
     {
         let (parts, body) = response.into_parts();
-        let interval = tokio::time::interval(Duration::from_secs(30));
+        let interval = tokio::time::interval_at(
+            tokio::time::Instant::now() + Duration::from_secs(30),
+            Duration::from_secs(30),
+        );
         let stream = futures::stream::unfold(
             (body.into_data_stream(), auth, token, interval),
             |(mut body, auth, token, mut interval)| async move {
@@ -428,7 +527,9 @@ async fn protect(State(auth): State<Arc<AuthService>>, request: Request, next: N
         Response::from_parts(parts, Body::from_stream(stream))
     } else {
         response
-    }
+    };
+    apply_security_headers(&mut response, &path);
+    response
 }
 
 fn login_form_error(
@@ -511,7 +612,11 @@ async fn login(State(auth): State<Arc<AuthService>>, body: axum::body::Bytes) ->
             }
         }
         Ok(Err(error)) => {
-            let sun_persona = primary_agent_persona(&auth).await;
+            let sun_persona = if matches!(error, AuthError::RateLimited) {
+                None
+            } else {
+                primary_agent_persona(&auth).await
+            };
             login_form_error(error, &submitted_username, sun_persona.as_ref())
         }
         Err(_) => {
@@ -576,10 +681,11 @@ mod tests {
     use super::*;
     use crate::clock::ManualClock;
 
-    struct StaticTokens;
+    struct StaticTokens(std::sync::atomic::AtomicU8);
     impl TokenSource for StaticTokens {
         fn generate(&self) -> Result<[u8; 32], AuthError> {
-            Ok([0x42; 32])
+            let b = self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok([b; 32])
         }
     }
 
@@ -594,7 +700,7 @@ mod tests {
             cfg,
             Arc::new(Mutex::new(store)),
             clock,
-            Arc::new(StaticTokens),
+            Arc::new(StaticTokens(std::sync::atomic::AtomicU8::new(0x42))),
         ));
         let token = svc.login("owner", "secret-pass").expect("login");
         (dir, svc, token.expose().to_string())
@@ -686,6 +792,7 @@ mod tests {
 
         // Duplicate Host headers must be rejected
         let dup_host = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .method("GET")
@@ -699,5 +806,101 @@ mod tests {
             .await
             .expect("resp");
         assert_eq!(dup_host.status(), StatusCode::BAD_REQUEST);
+
+        // Sec-Fetch-Site: cross-site on state-changing requests -> 403 Forbidden
+        let cross_site = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/private")
+                    .header("host", "krewos.localhost:8443")
+                    .header("origin", "https://krewos.localhost:8443")
+                    .header("sec-fetch-site", "cross-site")
+                    .header("cookie", format!("krewos_session={token}"))
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("resp");
+        assert_eq!(cross_site.status(), StatusCode::FORBIDDEN);
+
+        // Authenticated GET response receives baseline security headers
+        let ok = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/private")
+                    .header("host", "krewos.localhost:8443")
+                    .header("cookie", format!("krewos_session={token}"))
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("resp");
+        assert_eq!(ok.status(), StatusCode::OK);
+        assert_eq!(
+            ok.headers()
+                .get(header::X_CONTENT_TYPE_OPTIONS)
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+        assert_eq!(
+            ok.headers()
+                .get(header::X_FRAME_OPTIONS)
+                .and_then(|v| v.to_str().ok()),
+            Some("SAMEORIGIN")
+        );
+        assert_eq!(
+            ok.headers()
+                .get(header::REFERRER_POLICY)
+                .and_then(|v| v.to_str().ok()),
+            Some("same-origin")
+        );
+        let csp = ok
+            .headers()
+            .get(header::CONTENT_SECURITY_POLICY)
+            .and_then(|v| v.to_str().ok())
+            .expect("csp header");
+        assert!(csp.contains("font-src 'self' data:"), "{csp}");
+        assert!(csp.contains(LEPTOS_SSR_SCRIPT_HASHES), "{csp}");
+        assert!(
+            !csp.contains("'unsafe-inline'") || csp.contains("style-src 'self' 'unsafe-inline'")
+        );
+        for (script, expected) in [
+            (
+                "__RESOLVED_RESOURCES=[];__SERIALIZED_ERRORS=[];__PENDING_RESOURCES=[];__RESOURCE_RESOLVERS=[];",
+                "'sha256-2e+rGxtst+bbxdLf6Dp32aL0uyPdikvr0awq53hVU58='",
+            ),
+            (
+                "__INCOMPLETE_CHUNKS=[];",
+                "'sha256-PEoA+SZ6ZbFCusLsUEMftpXvTp6Abhw9kvgQnCC8l3U='",
+            ),
+        ] {
+            let hash = format!(
+                "'sha256-{}'",
+                BASE64_STANDARD.encode(Sha256::digest(script.as_bytes()))
+            );
+            assert_eq!(hash, expected);
+            assert!(csp.contains(&hash), "{csp}");
+        }
+    }
+
+    #[test]
+    fn successful_logins_do_not_consume_rate_limit_budget() {
+        let (_dir, svc, _token) = test_auth();
+        for _ in 0..8 {
+            assert!(svc.login("owner", "secret-pass").is_ok());
+        }
+        for _ in 0..MAX_ATTEMPTS {
+            assert!(matches!(
+                svc.login("owner", "wrong"),
+                Err(AuthError::InvalidCredentials)
+            ));
+        }
+        assert!(matches!(
+            svc.login("owner", "secret-pass"),
+            Err(AuthError::RateLimited)
+        ));
     }
 }

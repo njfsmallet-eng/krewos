@@ -148,6 +148,7 @@ impl SqliteStore {
             defer_dm_user: std::cell::Cell::new(false),
         };
         store.enable_foreign_keys()?;
+        store.configure_performance_pragmas();
         store.seed_next_id_counter_from_database()?;
         Ok(store)
     }
@@ -583,6 +584,16 @@ impl SqliteStore {
         self.conn
             .pragma_update(None, "foreign_keys", true)
             .map_err(map_sqlite_error)
+    }
+
+    fn configure_performance_pragmas(&self) {
+        let _ = self.conn.pragma_update(None, "busy_timeout", 5000);
+        if self.path != Path::new(":memory:") {
+            let _ = self.conn.pragma_update(None, "journal_mode", "WAL");
+            let _ = self.conn.pragma_update(None, "synchronous", "NORMAL");
+        }
+        let _ = self.conn.pragma_update(None, "cache_size", -16_384);
+        let _ = self.conn.pragma_update(None, "temp_store", "MEMORY");
     }
 }
 

@@ -3754,6 +3754,9 @@
       while (group.children.length > 0) {
         const child = group.children[0];
         group.remove(child);
+        if (child.children && child.children.length > 0) {
+          disposeTree(child);
+        }
         if (
           child.geometry &&
           child.geometry !== sharedSphereGeo &&
@@ -4716,11 +4719,24 @@
     }
 
     function stepSpringVec3(pos, vel, goal, omega, dt, instant) {
-      const sx = stepSpring(pos.x, vel.x, goal.x, omega, dt, instant);
-      const sy = stepSpring(pos.y, vel.y, goal.y, omega, dt, instant);
-      const sz = stepSpring(pos.z, vel.z, goal.z, omega, dt, instant);
-      pos.set(sx.value, sy.value, sz.value);
-      vel.set(sx.vel, sy.vel, sz.vel);
+      if (instant) {
+        pos.copy(goal);
+        vel.set(0, 0, 0);
+        return;
+      }
+      if (!(dt > 0)) return;
+      const e = Math.exp(-omega * dt);
+      const stepAxis = (v, vv, g) => {
+        const d = v - g;
+        if (Math.abs(d) < 0.0008 && Math.abs(vv) < 0.005) return [g, 0];
+        const c = vv + omega * d;
+        return [g + (d + c * dt) * e, (vv - c * omega * dt) * e];
+      };
+      const [nx, vx] = stepAxis(pos.x, vel.x, goal.x);
+      const [ny, vy] = stepAxis(pos.y, vel.y, goal.y);
+      const [nz, vz] = stepAxis(pos.z, vel.z, goal.z);
+      pos.set(nx, ny, nz);
+      vel.set(vx, vy, vz);
     }
 
     function orbitalWorldOf(agent, clock) {

@@ -244,21 +244,11 @@ impl TurnToolPolicy {
     }
 
     /// `true` when `tool_name` is offered on this wake through `gateway`.
-    ///
-    /// Caller-configured routes that enforce their own policy (an explicit per-call grant
-    /// table, or an explicit isolated worker) stay authoritative for the tools they route.
     pub(crate) fn allows(&self, tool_name: &str, gateway: &OneTurnToolGateway) -> bool {
-        if self.builtins.contains(tool_name) {
-            return true;
-        }
-        if gateway
-            .mcp_transport
-            .as_ref()
-            .is_some_and(|client| client.has_tool(tool_name))
-        {
-            return true;
-        }
-        let explicit_grants = gateway.mcp_target.is_some() && gateway.mcp_grants.is_some();
-        explicit_grants || gateway.isolation.is_some()
+        self.builtins.contains(tool_name)
+            || gateway
+                .mcp_transport
+                .as_ref()
+                .is_some_and(|client| client.has_tool(tool_name))
     }
 }

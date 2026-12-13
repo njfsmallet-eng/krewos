@@ -475,7 +475,6 @@ fn gateway_stay_silent_returns_outcome_without_bus_events() {
             audit_token: "audit".into(),
         }),
         None,
-        None,
         Some("group-thread"),
     );
     assert_eq!(outcome, GatewayOutcome::StaySilent);

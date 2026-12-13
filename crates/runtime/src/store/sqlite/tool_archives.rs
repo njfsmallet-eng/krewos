@@ -1,7 +1,7 @@
 //! SQLite persistence for out-of-context tool output archives (`tool_archives`) and
 //! runtime-attested verified facts (`agent_verified_facts`) — migration v14.
 
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
 use super::{SqliteStore, StoreError, map_sqlite_error, map_sqlite_write_error, now_rfc3339_z};
@@ -314,72 +314,71 @@ impl SqliteStore {
         let line_count = count_lines_nonempty(&bounded_output);
         let created_at = now_rfc3339_z();
 
-        self.conn
-            .execute(
-                "INSERT INTO tool_archives (
-                    call_id, thread_id, agent_id, turn_id, audit_seq, tool_name, cmd_digest,
-                    is_mutating, ok, exit_code, timed_out, raw_output, char_len, line_count,
-                    truncated, created_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
-                ON CONFLICT(thread_id, agent_id, call_id) DO UPDATE SET
-                    turn_id = COALESCE(excluded.turn_id, tool_archives.turn_id),
-                    audit_seq = COALESCE(excluded.audit_seq, tool_archives.audit_seq),
-                    tool_name = excluded.tool_name,
-                    cmd_digest = excluded.cmd_digest,
-                    is_mutating = excluded.is_mutating,
-                    ok = excluded.ok,
-                    exit_code = excluded.exit_code,
-                    timed_out = excluded.timed_out,
-                    raw_output = excluded.raw_output,
-                    char_len = excluded.char_len,
-                    line_count = excluded.line_count,
-                    truncated = excluded.truncated,
-                    created_at = excluded.created_at",
-                params![
-                    entry.call_id.trim(),
-                    entry.thread_id,
-                    entry.agent_id,
-                    entry.turn_id,
-                    entry.audit_seq.map(|v| v as i64),
-                    entry.tool_name,
-                    entry.cmd_digest,
-                    i64::from(entry.is_mutating),
-                    i64::from(entry.ok),
-                    entry.exit_code,
-                    i64::from(entry.timed_out),
-                    bounded_output,
-                    char_len as i64,
-                    line_count as i64,
-                    i64::from(truncated),
-                    created_at,
-                ],
-            )
+        let txn = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)
             .map_err(map_sqlite_write_error)?;
+        txn.execute(
+            "INSERT INTO tool_archives (
+                call_id, thread_id, agent_id, turn_id, audit_seq, tool_name, cmd_digest,
+                is_mutating, ok, exit_code, timed_out, raw_output, char_len, line_count,
+                truncated, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+            ON CONFLICT(thread_id, agent_id, call_id) DO UPDATE SET
+                turn_id = COALESCE(excluded.turn_id, tool_archives.turn_id),
+                audit_seq = COALESCE(excluded.audit_seq, tool_archives.audit_seq),
+                tool_name = excluded.tool_name,
+                cmd_digest = excluded.cmd_digest,
+                is_mutating = excluded.is_mutating,
+                ok = excluded.ok,
+                exit_code = excluded.exit_code,
+                timed_out = excluded.timed_out,
+                raw_output = excluded.raw_output,
+                char_len = excluded.char_len,
+                line_count = excluded.line_count,
+                truncated = excluded.truncated,
+                created_at = excluded.created_at",
+            params![
+                entry.call_id.trim(),
+                entry.thread_id,
+                entry.agent_id,
+                entry.turn_id,
+                entry.audit_seq.map(|v| v as i64),
+                entry.tool_name,
+                entry.cmd_digest,
+                i64::from(entry.is_mutating),
+                i64::from(entry.ok),
+                entry.exit_code,
+                i64::from(entry.timed_out),
+                bounded_output,
+                char_len as i64,
+                line_count as i64,
+                i64::from(truncated),
+                created_at,
+            ],
+        )
+        .map_err(map_sqlite_write_error)?;
 
-        self.conn
-            .execute(
-                "DELETE FROM tool_archives
-                 WHERE thread_id = ?1 AND agent_id = ?2
-                   AND seq NOT IN (
-                       SELECT seq FROM tool_archives
-                       WHERE thread_id = ?1 AND agent_id = ?2
-                       ORDER BY seq DESC
-                       LIMIT ?3
-                   )",
-                params![
-                    entry.thread_id,
-                    entry.agent_id,
-                    MAX_TOOL_ARCHIVES_PER_THREAD_AGENT as i64
-                ],
-            )
-            .map_err(map_sqlite_write_error)?;
+        txn.execute(
+            "DELETE FROM tool_archives
+             WHERE thread_id = ?1 AND agent_id = ?2
+               AND seq NOT IN (
+                   SELECT seq FROM tool_archives
+                   WHERE thread_id = ?1 AND agent_id = ?2
+                   ORDER BY seq DESC
+                   LIMIT ?3
+               )",
+            params![
+                entry.thread_id,
+                entry.agent_id,
+                MAX_TOOL_ARCHIVES_PER_THREAD_AGENT as i64
+            ],
+        )
+        .map_err(map_sqlite_write_error)?;
 
         let sql = format!(
             "SELECT {ARCHIVE_META_COLUMNS} FROM tool_archives
              WHERE thread_id = ?1 AND agent_id = ?2 AND call_id = ?3"
         );
-        let meta = self
-            .conn
+        let meta = txn
             .query_row(
                 &sql,
                 params![entry.thread_id, entry.agent_id, entry.call_id.trim()],
@@ -387,6 +386,7 @@ impl SqliteStore {
             )
             .optional()
             .map_err(map_sqlite_error)?;
+        txn.commit().map_err(map_sqlite_write_error)?;
         Ok(meta)
     }
 
@@ -620,6 +620,34 @@ impl SqliteStore {
         remove_keys: &[String],
     ) -> Result<Vec<VerifiedFact>, StoreError> {
         self.apply_verified_fact_mutations_inner(thread_id, agent_id, true, upserts, remove_keys)
+    }
+
+    /// Atomically apply verified-fact mutations (if any) and upsert the active working plan inside
+    /// a single `IMMEDIATE` transaction so partial failures roll back cleanly.
+    pub fn save_working_plan_and_facts(
+        &self,
+        plan: &crate::working_plan::WorkingPlan,
+        clear_facts: bool,
+        upserts: &[VerifiedFactInput],
+        remove_keys: &[String],
+    ) -> Result<(crate::working_plan::WorkingPlan, Vec<VerifiedFact>), StoreError> {
+        self.fail_closed_if_database_not_writable()?;
+        let txn = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)
+            .map_err(map_sqlite_write_error)?;
+        let saved_facts = if clear_facts || !upserts.is_empty() || !remove_keys.is_empty() {
+            self.apply_verified_fact_mutations_inner(
+                &plan.thread_id,
+                &plan.agent_id,
+                clear_facts,
+                upserts,
+                remove_keys,
+            )?
+        } else {
+            self.list_verified_facts(&plan.thread_id, &plan.agent_id)?
+        };
+        let saved_plan = self.upsert_working_plan(plan)?;
+        txn.commit().map_err(map_sqlite_write_error)?;
+        Ok((saved_plan, saved_facts))
     }
 
     fn purge_expired_verified_facts(

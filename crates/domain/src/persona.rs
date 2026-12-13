@@ -461,9 +461,8 @@ pub struct Persona {
 
 impl Persona {
     #[must_use]
-    pub fn new(seed: impl Into<String>, traits: PersonaTraits) -> Self {
-        let raw_seed = seed.into();
-        let crafted_seed = craft_persona_seed(&raw_seed, &traits);
+    pub fn new(seed: impl AsRef<str>, traits: PersonaTraits) -> Self {
+        let crafted_seed = craft_persona_seed(seed.as_ref(), &traits);
         Self {
             seed: crafted_seed,
             hue: traits.hue,
@@ -474,11 +473,17 @@ impl Persona {
     }
 
     #[must_use]
-    pub fn derived_from_seed(seed: impl Into<String>) -> Self {
-        let raw = seed.into();
-        let clean = sanitize_and_cap_seed(&raw, PERSONA_SEED_MAX_BYTES);
+    pub fn derived_from_seed(seed: impl AsRef<str>) -> Self {
+        let clean = sanitize_and_cap_seed(seed.as_ref(), PERSONA_SEED_MAX_BYTES);
         let traits = PersonaTraits::derived_from_seed(&clean);
-        Self::new(clean.into_owned(), traits)
+        let crafted_seed = craft_persona_seed(&clean, &traits);
+        Self {
+            seed: crafted_seed,
+            hue: traits.hue,
+            energy: traits.energy,
+            warmth: traits.warmth,
+            rigor: traits.rigor,
+        }
     }
 
     #[must_use]

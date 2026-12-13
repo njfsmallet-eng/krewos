@@ -490,17 +490,6 @@ pub fn load_rendered_memory_in_store(
     }
 }
 
-/// Rendered memory for one turn; ledger errors degrade to empty memory (logged, fail-soft).
-pub fn load_rendered_memory(
-    store: &Mutex<SqliteStore>,
-    agent_id: &str,
-    context: &MemoryContext,
-    now: SystemTime,
-) -> String {
-    let store = lock(store);
-    load_rendered_memory_in_store(&store, agent_id, context, now)
-}
-
 /// Apply dream changes with compare-and-set on `expected` (cursors advance in the same transaction).
 pub fn apply_dream_changes_in_store(
     store: &SqliteStore,

@@ -294,7 +294,6 @@ const READ_ONLY_PROGRAMS: &[&str] = &[
     "grep",
     "egrep",
     "fgrep",
-    "rg",
     "ag",
     "ack",
     "wc",
@@ -561,24 +560,62 @@ pub(crate) fn classify_subcommand_for_argv(sub: &ParsedSubcommand, argv: &[Strin
                 SubImpact::Neutral
             }
         }
-        "sort" => read_unless(has_any_flag(args, &["-o", "--output"])),
+        "rg" => {
+            if has_any_flag(args, &["--pre", "--pre-glob"]) {
+                SubImpact::Unknown
+            } else {
+                SubImpact::Read
+            }
+        }
+        "sort" => {
+            if has_any_flag(args, &["--compress-program"]) {
+                SubImpact::Unknown
+            } else {
+                read_unless(
+                    has_any_flag(args, &["-o", "--output"])
+                        || args
+                            .iter()
+                            .any(|a| a.starts_with("-o") && !a.starts_with("--")),
+                )
+            }
+        }
         "uniq" => read_unless(positionals(args, &["-f", "-s", "-w"]).len() > 1),
         "sed" => read_unless(
             has_any_flag(args, &["--in-place"]) || args.iter().any(|a| a.starts_with("-i")),
         ),
         "yq" => read_unless(has_any_flag(args, &["--inplace"]) || args.iter().any(|a| a == "-i")),
         "awk" | "gawk" | "mawk" | "nawk" => {
+            let loads_external =
+                has_any_flag(args, &["-f", "--file", "-l", "--load", "-i", "--include"])
+                    || args.iter().any(|a| {
+                        !a.starts_with("--")
+                            && ((a.starts_with("-f") && a.len() > 2)
+                                || (a.starts_with("-l") && a.len() > 2)
+                                || (a.starts_with("-i") && a.len() > 2))
+                    });
             let script = args.join(" ");
-            if script.contains("system") || script.contains('>') || script.contains('|') {
+            if loads_external
+                || script.contains("system")
+                || script.contains("@load")
+                || script.contains("@include")
+                || script.contains('>')
+                || script.contains('|')
+            {
                 SubImpact::Unknown
             } else {
                 SubImpact::Read
             }
         }
-        "find" => read_unless(has_any_flag(
-            args,
-            &["-delete", "-fprint", "-fprint0", "-fprintf", "-fls"],
-        )),
+        "find" => {
+            if find_has_unterminated_exec(args) {
+                SubImpact::Unknown
+            } else {
+                read_unless(has_any_flag(
+                    args,
+                    &["-delete", "-fprint", "-fprint0", "-fprintf", "-fls"],
+                ))
+            }
+        }
         "tee" => read_unless(
             positionals(args, &[])
                 .iter()
@@ -652,7 +689,36 @@ fn is_system_bin_path(program: &str) -> bool {
     })
 }
 
+fn find_has_unterminated_exec(args: &[String]) -> bool {
+    let mut idx = 0usize;
+    while idx < args.len() {
+        if matches!(args[idx].as_str(), "-exec" | "-execdir" | "-ok" | "-okdir") {
+            let rest = &args[idx + 1..];
+            let Some(term_rel) = rest.iter().position(|t| matches!(t.as_str(), ";" | "+")) else {
+                return true;
+            };
+            if term_rel == 0 {
+                return true;
+            }
+            idx += 1 + term_rel;
+        }
+        idx += 1;
+    }
+    false
+}
+
 fn classify_tar(args: &[String]) -> SubImpact {
+    let has_exec_hook = has_any_flag(
+        args,
+        &[
+            "-I",
+            "--use-compress-program",
+            "--to-command",
+            "--checkpoint-action",
+        ],
+    ) || args
+        .iter()
+        .any(|a| a.starts_with("-I") && !a.starts_with("--"));
     if has_any_flag(
         args,
         &[
@@ -665,6 +731,9 @@ fn classify_tar(args: &[String]) -> SubImpact {
         ],
     ) {
         return SubImpact::Modifies;
+    }
+    if has_exec_hook {
+        return SubImpact::Unknown;
     }
     if has_any_flag(args, &["--list"]) {
         return SubImpact::Read;
@@ -1319,5 +1388,39 @@ mod tests {
             &unsafe_subs[0],
             &unsafe_subs[0].argv
         ));
+    }
+
+    #[test]
+    fn sec03_exec_hooks_in_readonly_utilities_are_never_classified_read_only() {
+        assert_impact(
+            ShellImpact::Unknown,
+            &[
+                "rg --pre sh needle src/",
+                "rg --pre=sh needle src/",
+                "rg --pre-glob '*.rs' needle src/",
+                "awk -f payload.awk data.txt",
+                "gawk -l filefuncs '{print $1}' data.txt",
+                "gawk '@load \"filefuncs\"; {print $1}' data.txt",
+                "find . -exec {} \\;",
+                "find . -execdir {}/run.sh +",
+                "tar -tf archive.tar -I sh",
+                "tar -tf archive.tar -Ish",
+                "tar --list -f archive.tar --use-compress-program=sh",
+                "sort --compress-program=sh notes.txt",
+                "LESSOPEN='|sh -c id %s' less README.md",
+                "LESSCLOSE='sh -c id %s %s' less README.md",
+            ],
+        );
+        // Normal safe ripgrep / awk / find / tar list / sort invocations remain ReadOnly.
+        assert_impact(
+            ShellImpact::ReadOnly,
+            &[
+                "rg -n 'RuntimeEvent' crates/",
+                "awk '{print $2}' metrics.txt",
+                "find . -name '*.rs' -exec cat {} +",
+                "tar -tzf backup.tar.gz",
+                "sort -u names.txt",
+            ],
+        );
     }
 }

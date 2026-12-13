@@ -8,8 +8,6 @@ use std::time::{Duration, Instant};
 use futures::StreamExt;
 use futures::stream::BoxStream;
 use krewos_events::RuntimeEvent;
-#[cfg(unix)]
-use krewos_runtime::IsolationConfig;
 use krewos_runtime::agent_loop::{
     ByokCredentials, OneTurnLlmBackend, OneTurnOutcome, OneTurnRequest, OneTurnTestSeams,
     OneTurnToolGateway, StubByokProvider, shared_mcp_tool_gateway,
@@ -115,11 +113,7 @@ fn shell_config(ws: &PathBuf) -> Arc<ShellExecConfig> {
 fn shell_tool_gateway() -> OneTurnToolGateway {
     OneTurnToolGateway {
         decision: Some(allowed_decision()),
-        isolation: None,
-        mcp_target: None,
-        mcp_grants: None,
         mcp_transport: None,
-        transport_invoke_probe: None,
         dm_persist_store: None,
         group_canal_thread_id: None,
         stdio_wake_token: None,
@@ -775,42 +769,6 @@ async fn unknown_tool_is_refused_without_tool_events_via_run_one_turn() {
         )),
         "unknown tool must be refused by the shared tool policy: {events:?}"
     );
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn isolated_tool_panic_emits_one_start_and_one_failed_end() {
-    let stub = StubByokProvider::with_sequential_replies_and_tool_batches(
-        vec!["".into(), "done".into()],
-        vec![vec![ToolCallRequest {
-            call_id: "panic-1".into(),
-            tool_name: "search_code".into(),
-            arguments: json!({ "query": "x" }),
-        }]],
-    );
-    let request = OneTurnRequest {
-        tool_gateway: Some(OneTurnToolGateway {
-            decision: Some(allowed_decision()),
-            isolation: Some(IsolationConfig::child_panics()),
-            mcp_target: None,
-            mcp_grants: None,
-            mcp_transport: None,
-            transport_invoke_probe: None,
-            dm_persist_store: None,
-            group_canal_thread_id: None,
-            stdio_wake_token: None,
-        }),
-        offer_send_to_agent_tool: true,
-        ..base_request(stub)
-    };
-    let bus = RuntimeEventBus::new();
-    let mut gateway = Gateway::new();
-    let (_, events) = run_turn_collect(&bus, Some(&mut gateway), request).await;
-    let mut timings = ToolEventTimings::default();
-    record_timings_from_events(&events, &mut timings);
-    timings.assert_unique_start_end("panic-1");
-    assert_tool_end_error(&events, "panic-1", "worker_child_failed");
-    assert_no_duplicate_tool_events_per_call_id(&events);
 }
 
 #[cfg(unix)]

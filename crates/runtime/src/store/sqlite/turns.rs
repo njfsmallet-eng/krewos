@@ -451,31 +451,6 @@ impl SqliteStore {
         Ok(active.is_some())
     }
 
-    /// Map `user_message_id -> turn_id` for all turns in `thread_id`.
-    pub fn turn_ids_by_user_message_for_thread(
-        &self,
-        thread_id: &str,
-    ) -> Result<HashMap<String, String>, StoreError> {
-        if !self.table_exists("turns")? {
-            return Ok(HashMap::new());
-        }
-        let mut stmt = self
-            .conn
-            .prepare("SELECT user_message_id, id FROM turns WHERE thread_id = ?1 ORDER BY seq ASC")
-            .map_err(map_sqlite_error)?;
-        let rows = stmt
-            .query_map([thread_id], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })
-            .map_err(map_sqlite_error)?;
-        let mut map = HashMap::new();
-        for row in rows {
-            let (msg_id, turn_id) = row.map_err(map_sqlite_error)?;
-            map.insert(msg_id, turn_id);
-        }
-        Ok(map)
-    }
-
     /// Map `user_message_id -> turn_id` for `message_ids` in `thread_id`.
     pub fn turn_ids_by_user_message_for_ids(
         &self,

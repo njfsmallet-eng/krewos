@@ -293,6 +293,13 @@
     document.addEventListener("paste", (event) => {
       const dialog = browserDialog();
       if (!dialog || !dialog.open) return;
+      const target = event.target;
+      if (
+        target instanceof Element &&
+        (target.matches("input, textarea, select") || target.isContentEditable)
+      ) {
+        return;
+      }
       const text = event.clipboardData ? event.clipboardData.getData("text/plain") : "";
       if (text) {
         pushHostClipboardToBrowser(text);
@@ -300,7 +307,9 @@
     });
 
     window.addEventListener("message", async (event) => {
-      if (event.origin && event.origin !== window.location.origin) return;
+      if (!event.origin || event.origin !== window.location.origin) return;
+      const frame = $("[data-browser-frame]", browserConsole() || document);
+      if (frame && frame.contentWindow && event.source !== frame.contentWindow) return;
       const payload = event.data;
       if (!payload || typeof payload !== "object") return;
       if (payload.type === "krewos:browser-clipboard" && typeof payload.text === "string") {

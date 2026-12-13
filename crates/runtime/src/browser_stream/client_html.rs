@@ -468,7 +468,13 @@ pub const BROWSER_STREAM_INDEX_HTML: &str = r##"<!DOCTYPE html>
       const text = textDecoder.decode(bytes.subarray(1));
       if (!text || text === lastClipboardText) return;
       lastClipboardText = text;
-      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      const recentlyInteracted = Date.now() - lastUserInteractionAt < 5000;
+      if (
+        document.hasFocus() &&
+        recentlyInteracted &&
+        navigator.clipboard &&
+        typeof navigator.clipboard.writeText === "function"
+      ) {
         try {
           await navigator.clipboard.writeText(text);
         } catch (_) {}
@@ -476,7 +482,7 @@ pub const BROWSER_STREAM_INDEX_HTML: &str = r##"<!DOCTYPE html>
       try {
         if (window.parent && window.parent !== window) {
           window.parent.postMessage(
-            { type: "krewos:browser-clipboard", text },
+            { type: "krewos:browser-clipboard", text: text.slice(0, 65536) },
             window.location.origin
           );
         }
@@ -551,6 +557,14 @@ pub const BROWSER_STREAM_INDEX_HTML: &str = r##"<!DOCTYPE html>
       });
     }
 
+    canvas.addEventListener("pointerdown", () => {
+      lastUserInteractionAt = Date.now();
+    }, true);
+
+    canvas.addEventListener("keydown", () => {
+      lastUserInteractionAt = Date.now();
+    }, true);
+
     function domButtonToX11(btn) {
       if (btn === 0) return 1; // Left
       if (btn === 1) return 2; // Middle
@@ -559,6 +573,8 @@ pub const BROWSER_STREAM_INDEX_HTML: &str = r##"<!DOCTYPE html>
       if (btn === 4) return 9; // Forward
       return 0;
     }
+
+    let lastUserInteractionAt = 0;
 
     canvas.addEventListener("pointermove", (event) => {
       pendingMove = clientToRemote(event.clientX, event.clientY);

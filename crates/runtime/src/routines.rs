@@ -408,13 +408,13 @@ pub fn routine_tools_openai_wire() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": ROUTINE_LIST_TOOL_NAME,
-                "description": "List crew routines (scheduled or on-demand autonomous tasks for agents) with their status, schedule, next run time, and last run outcome.",
+                "description": "List your own scheduled or on-demand routines with their status, schedule, next run time, and last run outcome.",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "target_id": {
                             "type": "string",
-                            "description": "Optional agent id to filter routines."
+                            "description": "Optional agent id filter (must match your own agent id if provided)."
                         }
                     },
                     "additionalProperties": false
@@ -425,7 +425,7 @@ pub fn routine_tools_openai_wire() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": ROUTINE_CREATE_TOOL_NAME,
-                "description": "Create a new scheduled or one-shot routine targeting an agent. All times are evaluated in UTC.",
+                "description": "Create a new scheduled or one-shot routine targeting your own agent. All times are evaluated in UTC.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -440,7 +440,7 @@ pub fn routine_tools_openai_wire() -> Vec<Value> {
                         },
                         "target_id": {
                             "type": "string",
-                            "description": "Target agent id (e.g. 'helios'). Defaults to your own agent id."
+                            "description": "Target agent id (must match your own agent id if provided; defaults to your own agent id)."
                         },
                         "schedule_kind": {
                             "type": "string",
@@ -561,14 +561,24 @@ pub fn routine_tools_openai_wire() -> Vec<Value> {
 pub const ROUTINE_TOOL_AUDIT_TOKEN: &str = "audit-routine-tool";
 
 /// Soft system hint describing the built-in routine tools available to agents.
-pub const ROUTINE_TOOLS_SYSTEM_HINT: &str = "You can manage scheduled and on-demand crew routines using `routine_list`, `routine_create`, \
+pub const ROUTINE_TOOLS_SYSTEM_HINT: &str = "You can manage your own scheduled and on-demand routines using `routine_list`, `routine_create`, \
 `routine_update`, `routine_delete`, and `routine_run`. All routine schedules use UTC (`interval` in minutes, \
 `daily` as `HH:MM`, `weekly` as `DOW HH:MM`, `cron` as 5-field `min hour dom mon dow`, or `once` as `YYYY-MM-DDTHH:MM`). \
-Every routine targets an agent; if `target_id` is omitted on `routine_create`, the routine targets your own agent.";
+Every agent is strictly scoped to its own routines (`target_id` defaults to and must match your own agent).";
 
 /// Build the async [`crate::gateway::RoutineToolHandler`] bound to `state`.
 pub fn build_routine_tool_handler(
     state: crate::api_state::RuntimeApiState,
+) -> crate::gateway::RoutineToolHandler {
+    build_routine_tool_handler_for_turn(state, false)
+}
+
+/// Build the async [`crate::gateway::RoutineToolHandler`] bound to `state`, marking whether the
+/// caller is itself executing inside a scheduled/on-demand routine turn (which forbids recursive
+/// `routine_run` invocations).
+pub fn build_routine_tool_handler_for_turn(
+    state: crate::api_state::RuntimeApiState,
+    in_routine_turn: bool,
 ) -> crate::gateway::RoutineToolHandler {
     std::sync::Arc::new(
         move |acting_agent_id: String,
@@ -583,6 +593,7 @@ pub fn build_routine_tool_handler(
                     group_canal_thread_id.as_deref(),
                     &tool_name,
                     &arguments,
+                    in_routine_turn,
                 )
                 .await
             })
@@ -596,27 +607,48 @@ async fn execute_routine_tool_call(
     _group_canal_thread_id: Option<&str>,
     tool_name: &str,
     arguments: &Value,
+    in_routine_turn: bool,
 ) -> (bool, Value) {
+    let acting_agent_id = acting_agent_id.trim();
+    if acting_agent_id.is_empty() {
+        return (
+            false,
+            json!({ "error": "routine_forbidden", "detail": "missing acting agent identity" }),
+        );
+    }
     let now_ms = crate::clock::unix_millis(state.clock().now());
     match tool_name {
         ROUTINE_LIST_TOOL_NAME => {
-            let target_kind = arguments
-                .get("target_kind")
-                .and_then(|v| v.as_str())
-                .and_then(RoutineTargetKind::parse);
-            let target_id = arguments
+            if let Some(raw_kind) = arguments.get("target_kind").and_then(|v| v.as_str())
+                && RoutineTargetKind::parse(raw_kind) != Some(RoutineTargetKind::Agent)
+            {
+                return (
+                    false,
+                    json!({ "error": "invalid_target_kind", "detail": "target_kind must be 'agent'" }),
+                );
+            }
+            if let Some(requested_id) = arguments
                 .get("target_id")
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .map(str::to_string);
+                && requested_id != acting_agent_id
+            {
+                return (
+                    false,
+                    json!({
+                        "error": "routine_forbidden",
+                        "detail": "agents may only list their own routines"
+                    }),
+                );
+            }
+            let owner_id = acting_agent_id.to_string();
             match state.call_store(move |store| store.list_routines()).await {
                 Ok(all) => {
                     let routines: Vec<RoutineRow> = all
                         .into_iter()
                         .filter(|r| {
-                            target_kind.is_none_or(|k| r.target_kind == k)
-                                && target_id.as_deref().is_none_or(|id| r.target_id == id)
+                            r.target_kind == RoutineTargetKind::Agent && r.target_id == owner_id
                         })
                         .collect();
                     (true, json!({ "routines": routines }))
@@ -650,13 +682,22 @@ async fn execute_routine_tool_call(
                 },
                 None => RoutineTargetKind::Agent,
             };
-            let target_id = arguments
+            if let Some(requested_id) = arguments
                 .get("target_id")
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .unwrap_or_else(|| acting_agent_id.to_string());
+                && requested_id != acting_agent_id
+            {
+                return (
+                    false,
+                    json!({
+                        "error": "routine_forbidden",
+                        "detail": "agents may only create routines targeting themselves"
+                    }),
+                );
+            }
+            let target_id = acting_agent_id.to_string();
             let Some(schedule_kind) = arguments
                 .get("schedule_kind")
                 .and_then(|v| v.as_str())
@@ -768,16 +809,28 @@ async fn execute_routine_tool_call(
                 v.as_str()
                     .and_then(|s| normalize_optional_skill_id(Some(s)))
             });
+            if let Some(requested_id) = arguments
+                .get("target_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && requested_id != acting_agent_id
+            {
+                return (
+                    false,
+                    json!({
+                        "error": "routine_forbidden",
+                        "detail": "agents may not reassign a routine to another agent"
+                    }),
+                );
+            }
             let patch = UpdateRoutinePatch {
                 title: arguments
                     .get("title")
                     .and_then(|v| v.as_str())
                     .map(str::to_string),
                 target_kind,
-                target_id: arguments
-                    .get("target_id")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string),
+                target_id: None,
                 schedule_kind,
                 schedule_expr: arguments
                     .get("schedule_expr")
@@ -790,15 +843,28 @@ async fn execute_routine_tool_call(
                 skill_id,
                 status,
             };
+            let owner_id = acting_agent_id.to_string();
             match state
-                .call_store(move |store| store.update_routine(&routine_id, &patch, now_ms))
+                .call_store(move |store| {
+                    let existing = store.get_routine(&routine_id)?;
+                    if existing.target_kind != RoutineTargetKind::Agent
+                        || existing.target_id != owner_id
+                    {
+                        return Ok(Err("agents may only update their own routines"));
+                    }
+                    store.update_routine(&routine_id, &patch, now_ms).map(Ok)
+                })
                 .await
             {
-                Ok((routine, outbox)) => {
+                Ok(Ok((routine, outbox))) => {
                     state.event_bus().publish_with_seq(outbox.seq, outbox.event);
                     state.routine_runtime().notify_wake();
                     (true, json!({ "routine": routine }))
                 }
+                Ok(Err(detail)) => (
+                    false,
+                    json!({ "error": "routine_forbidden", "detail": detail }),
+                ),
                 Err(err) => (
                     false,
                     json!({ "error": "routine_update_failed", "detail": err.to_string() }),
@@ -819,15 +885,28 @@ async fn execute_routine_tool_call(
                 );
             };
             let deleted_id = routine_id.clone();
+            let owner_id = acting_agent_id.to_string();
             match state
-                .call_store(move |store| store.delete_routine(&routine_id))
+                .call_store(move |store| {
+                    let existing = store.get_routine(&routine_id)?;
+                    if existing.target_kind != RoutineTargetKind::Agent
+                        || existing.target_id != owner_id
+                    {
+                        return Ok(Err("agents may only delete their own routines"));
+                    }
+                    store.delete_routine(&routine_id).map(Ok)
+                })
                 .await
             {
-                Ok(outbox) => {
+                Ok(Ok(outbox)) => {
                     state.event_bus().publish_with_seq(outbox.seq, outbox.event);
                     state.routine_runtime().notify_wake();
                     (true, json!({ "deleted": true, "routine_id": deleted_id }))
                 }
+                Ok(Err(detail)) => (
+                    false,
+                    json!({ "error": "routine_forbidden", "detail": detail }),
+                ),
                 Err(err) => (
                     false,
                     json!({ "error": "routine_delete_failed", "detail": err.to_string() }),
@@ -835,6 +914,15 @@ async fn execute_routine_tool_call(
             }
         }
         ROUTINE_RUN_TOOL_NAME => {
+            if in_routine_turn {
+                return (
+                    false,
+                    json!({
+                        "error": "routine_recursive_run_forbidden",
+                        "detail": "routine_run cannot be invoked from inside a routine turn"
+                    }),
+                );
+            }
             let Some(routine_id) = arguments
                 .get("routine_id")
                 .and_then(|v| v.as_str())
@@ -847,6 +935,33 @@ async fn execute_routine_tool_call(
                     json!({ "error": "missing_routine_id", "detail": "routine_id is required" }),
                 );
             };
+            let check_id = routine_id.clone();
+            let owner_id = acting_agent_id.to_string();
+            match state
+                .call_store(move |store| {
+                    let existing = store.get_routine(&check_id)?;
+                    Ok(existing.target_kind == RoutineTargetKind::Agent
+                        && existing.target_id == owner_id)
+                })
+                .await
+            {
+                Ok(true) => {}
+                Ok(false) => {
+                    return (
+                        false,
+                        json!({
+                            "error": "routine_forbidden",
+                            "detail": "agents may only trigger their own routines"
+                        }),
+                    );
+                }
+                Err(err) => {
+                    return (
+                        false,
+                        json!({ "error": "routine_run_failed", "detail": err.to_string() }),
+                    );
+                }
+            }
             match crate::routine_worker::trigger_routine_now(
                 state,
                 routine_id,

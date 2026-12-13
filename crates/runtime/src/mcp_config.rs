@@ -13,7 +13,8 @@ const LOCAL_BROWSER_MCP_URL: &str = "http://127.0.0.1:8931/mcp";
 
 /// Normalize the in-container `browser` MCP server URL (`http://browser:8931/mcp` ->
 /// `http://127.0.0.1:8931/mcp`) and attach the runtime-internal `x-krewos-mcp-token` header
-/// when `token` is non-empty so unprivileged sandbox UIDs (`20001+`) cannot invoke `:8931`.
+/// ONLY when the URL targets the local in-container browser MCP endpoint so the secret token can
+/// never be sent to an external endpoint.
 pub fn apply_internal_browser_mcp_auth(servers: &mut [ResolvedMcpServer], token: Option<&str>) {
     let token = token.map(str::trim).filter(|t| !t.is_empty());
     for server in servers {
@@ -24,7 +25,9 @@ pub fn apply_internal_browser_mcp_auth(servers: &mut [ResolvedMcpServer], token:
             if url == LEGACY_BROWSER_SIDECAR_URL {
                 *url = LOCAL_BROWSER_MCP_URL.to_string();
             }
-            if let Some(secret) = token {
+            if url == LOCAL_BROWSER_MCP_URL
+                && let Some(secret) = token
+            {
                 headers
                     .entry(BROWSER_MCP_TOKEN_HEADER.to_string())
                     .or_insert_with(|| secret.to_string());
@@ -210,6 +213,7 @@ pub fn parse_mcp_config(json: &str) -> Result<Vec<ResolvedMcpServer>, McpConfigE
                         "server `{server_name}` url must be http or https"
                     )));
                 }
+                validate_remote_mcp_url(server_name, url)?;
                 let headers = match resolve_headers_map(entry.headers)? {
                     Some(map) => map,
                     None => continue,
@@ -226,6 +230,45 @@ pub fn parse_mcp_config(json: &str) -> Result<Vec<ResolvedMcpServer>, McpConfigE
         }
     }
     Ok(out)
+}
+
+fn validate_remote_mcp_url(server_name: &str, url: &str) -> Result<(), McpConfigError> {
+    let parsed = reqwest::Url::parse(url).map_err(|err| {
+        McpConfigError::Validation(format!("server `{server_name}` invalid url: {err}"))
+    })?;
+    let host = parsed
+        .host_str()
+        .unwrap_or("")
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host.is_empty() {
+        return Err(McpConfigError::Validation(format!(
+            "server `{server_name}` url must include a host"
+        )));
+    }
+    if matches!(
+        host.as_str(),
+        "169.254.169.254"
+            | "100.100.100.200"
+            | "[fd00:ec2::254]"
+            | "fd00:ec2::254"
+            | "metadata"
+            | "metadata.google.internal"
+            | "metadata.goog"
+    ) || host.ends_with(".metadata.google.internal")
+        || host.ends_with(".metadata.goog")
+    {
+        return Err(McpConfigError::Validation(format!(
+            "server `{server_name}` remote url cannot target cloud metadata endpoints"
+        )));
+    }
+    let is_loopback = matches!(host.as_str(), "127.0.0.1" | "localhost" | "[::1]" | "::1");
+    if server_name != "browser" && is_loopback && matches!(parsed.port(), Some(3000 | 8931)) {
+        return Err(McpConfigError::Validation(format!(
+            "server `{server_name}` cannot target internal container loopback ports"
+        )));
+    }
+    Ok(())
 }
 
 /// `tools` entries must be distinct names the LLM wire accepts (`^[a-zA-Z0-9_-]{1,64}$`).

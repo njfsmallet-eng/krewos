@@ -51,9 +51,9 @@ fn notice_for_turn_outcome(outcome: &OneTurnOutcome) -> Option<UiNotice> {
     match outcome {
         OneTurnOutcome::Completed { .. } => None,
         OneTurnOutcome::RefusedMissingByok => Some(UiNotice::MissingByok),
-        OneTurnOutcome::FailedUpstream { .. }
-        | OneTurnOutcome::RefusedSkillNotFound
-        | OneTurnOutcome::RefusedAgentNotFound => Some(UiNotice::TurnRejected),
+        OneTurnOutcome::FailedUpstream { .. } | OneTurnOutcome::RefusedSkillNotFound => {
+            Some(UiNotice::TurnRejected)
+        }
     }
 }
 

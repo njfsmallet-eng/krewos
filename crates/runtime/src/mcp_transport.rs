@@ -33,7 +33,6 @@ use crate::browser_tabs::{
 };
 use crate::gateway::ToolCallRequest;
 use crate::mcp_config::{McpServerEndpoint, ResolvedMcpServer};
-use crate::mcp_grants::{McpGrantTable, McpToolTarget};
 use crate::turn_limits::MCP_TOOL_RESULT_MAX_CHARS_DEFAULT;
 
 /// Per-server handshake + `tools/list` budget at startup (seconds).
@@ -49,10 +48,6 @@ const STDIO_KILL_GRACE: Duration = Duration::from_millis(500);
 const STDIO_RESTART_ABANDON_AFTER_FAILURES: u32 = 3;
 /// Per-server wake tokens that already consumed a restart attempt (monotonic ids; evict oldest).
 const STDIO_RESTART_WAKE_ATTEMPT_HISTORY: usize = 64;
-
-pub fn status() -> &'static str {
-    "catalog"
-}
 
 /// Startup budget for one server (handshake + `tools/list`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -157,27 +152,6 @@ impl McpClientSettings {
     pub fn with_stdio_restart_abandon_after_failures(mut self, limit: u32) -> Self {
         self.stdio_restart_abandon_after_failures = limit;
         self
-    }
-}
-
-#[derive(Clone)]
-pub struct McpServerSecret(String);
-
-impl McpServerSecret {
-    pub fn new(value: impl Into<String>) -> Self {
-        Self(value.into())
-    }
-
-    pub(crate) fn expose_for_transport_auth(&self) -> &str {
-        &self.0
-    }
-}
-
-impl std::fmt::Debug for McpServerSecret {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("McpServerSecret")
-            .field("value", &"<redacted>")
-            .finish()
     }
 }
 
@@ -563,34 +537,6 @@ impl McpTransportClient {
         let (_, skips) = client.catalog();
         log_catalog_skips(&skips);
         Ok(client)
-    }
-
-    /// Single-server connect (ingress fixtures). A secret becomes `Authorization: Bearer` on
-    /// remote endpoints that declare no headers.
-    pub fn connect(
-        endpoint: McpServerEndpoint,
-        secret: Option<McpServerSecret>,
-    ) -> Result<Self, McpTransportError> {
-        let endpoint = match (endpoint, secret) {
-            (McpServerEndpoint::Remote { url, headers }, Some(secret)) if headers.is_empty() => {
-                McpServerEndpoint::Remote {
-                    url,
-                    headers: HashMap::from([(
-                        "Authorization".into(),
-                        format!("Bearer {}", secret.expose_for_transport_auth()),
-                    )]),
-                }
-            }
-            (endpoint, _) => endpoint,
-        };
-        Self::connect_catalog(
-            vec![ResolvedMcpServer {
-                approved_tools: None,
-                name: "legacy".into(),
-                endpoint,
-            }],
-            McpClientSettings::default(),
-        )
     }
 
     fn build<F, Fut>(settings: McpClientSettings, connect: F) -> Result<Self, McpTransportError>
@@ -1857,24 +1803,6 @@ impl McpTransportClient {
             }
             other => other,
         }
-    }
-
-    pub async fn invoke_granted(
-        &self,
-        grants: &McpGrantTable,
-        target: &McpToolTarget,
-        request: &ToolCallRequest,
-        stdio_wake: Option<StdioWakeToken>,
-    ) -> Result<McpInvokeOutcome, McpTransportError> {
-        if !grants.is_granted(
-            target.agent_id.as_str(),
-            target.server_id.as_str(),
-            request.tool_name.as_str(),
-        ) {
-            return Err(McpTransportError::NotGranted);
-        }
-        self.invoke_tool_for_agent(Some(target.agent_id.as_str()), request, None, stdio_wake)
-            .await
     }
 }
 
@@ -3464,21 +3392,11 @@ mod tests {
     use krewos_events::RuntimeEvent;
     use serde_json::json;
 
-    const TEST_SECRET: &str = "krewos-red-mcp-server-secret-not-on-bus";
-
     fn tool(name: &str) -> Tool {
         let Value::Object(schema) = json!({ "type": "object" }) else {
             unreachable!("literal is an object")
         };
         Tool::new(name.to_string(), "test tool", schema)
-    }
-
-    #[test]
-    fn server_secret_debug_is_redacted() {
-        let secret = McpServerSecret::new(TEST_SECRET);
-        let debug = format!("{secret:?}");
-        assert!(!debug.contains(TEST_SECRET));
-        assert!(debug.contains("redacted"));
     }
 
     #[test]
@@ -4196,27 +4114,6 @@ mod tests {
             params.pointer("/properties/country/enum"),
             Some(&json!(["FR", "US"]))
         );
-    }
-
-    #[tokio::test]
-    async fn invoke_without_grant_returns_not_granted() {
-        let client =
-            McpTransportClient::connect_catalog(vec![], McpClientSettings::default()).unwrap();
-        let grants = McpGrantTable::new();
-        let target = McpToolTarget {
-            agent_id: "agent-grant-miss".into(),
-            server_id: "server-a".into(),
-        };
-        let request = ToolCallRequest {
-            call_id: "call-grant-miss-transport".into(),
-            tool_name: "fixture_echo".into(),
-            arguments: json!({}),
-        };
-        let err = client
-            .invoke_granted(&grants, &target, &request, None)
-            .await
-            .expect_err("grant miss");
-        assert_eq!(err, McpTransportError::NotGranted);
     }
 
     fn scripted_client(call_timeout: Duration) -> McpTransportClient {

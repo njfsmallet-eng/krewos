@@ -137,9 +137,7 @@ const SCRIPT_ATOMIC_WRITE_FILE: &str = concat!(
     "umask 0007; set -f; ",
     "root=\"$1\"; overwrite=\"$2\"; shift 2; ",
     "[ \"$#\" -ge 1 ] || exit 3; ",
-    "mkdir -p -m 2770 -- \"$root\" || exit 5; ",
     "if [ -L \"$root\" ] || [ ! -d \"$root\" ]; then exit 3; fi; ",
-    "chmod 2770 -- \"$root\" 2>/dev/null || true; ",
     "cur=\"$root\"; ",
     "while [ \"$#\" -gt 1 ]; do ",
     "cur=\"$cur/$1\"; ",
@@ -643,6 +641,26 @@ pub fn is_protected_shell_startup_path(rel_path: &str) -> bool {
     false
 }
 
+/// Returns `true` when `rel_path` targets `.cargo/config` or `.cargo/config.toml` at the workspace
+/// root or inside any nested project directory, preventing unapproved file tools from planting
+/// `rustc-wrapper`, custom linkers, or target runner executables.
+#[must_use]
+pub fn is_protected_cargo_config_path(rel_path: &str) -> bool {
+    let segs: Vec<&str> = rel_path
+        .trim_matches('/')
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect();
+    for win in segs.windows(2) {
+        if win[0].eq_ignore_ascii_case(".cargo")
+            && (win[1].eq_ignore_ascii_case("config") || win[1].eq_ignore_ascii_case("config.toml"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn tool_err(code: &'static str, detail: impl Into<String>) -> (bool, Value) {
     (
         false,
@@ -892,10 +910,11 @@ pub async fn revert_workspace_journal_entry_on_disk(
     }
     if secret_paths.contains(rel.as_str())
         || is_protected_git_path(rel.as_str())
+        || is_protected_cargo_config_path(rel.as_str())
         || is_protected_shell_startup_path(rel.as_str())
     {
         return Err(WorkspaceRevertError::InvalidPath(
-            "cannot revert a protected secret, git, or shell startup path".into(),
+            "cannot revert a protected secret, git, cargo config, or shell startup path".into(),
         ));
     }
     let agent_root = verify_workspace_and_agent_root(config.workspace_root(), &workdir).map_err(
@@ -1933,9 +1952,12 @@ async fn exec_search_files(
     let matcher_owned = matcher.clone();
     let glob_owned = glob_filter.clone();
 
-    let candidate_res = tokio::task::spawn_blocking(
-        move || -> Result<(Vec<ToolSearchMatch>, Vec<WorkspaceRelPath>, bool), WalkAttemptError> {
-            if matches!(ws_identity, SandboxIdentity::Inherit) {
+    let candidate_res = if matches!(ws_identity, SandboxIdentity::SwitchTo { .. }) {
+        Ok(Err(WalkAttemptError::PermissionDenied))
+    } else {
+        tokio::task::spawn_blocking(
+            move || -> Result<(Vec<ToolSearchMatch>, Vec<WorkspaceRelPath>, bool), WalkAttemptError> {
+                if matches!(ws_identity, SandboxIdentity::Inherit) {
                 fs::create_dir_all(&agent_root_owned)
                     .map_err(|e| WalkAttemptError::Op(WorkspaceOpError::Io(e.to_string())))?;
             }
@@ -2016,8 +2038,9 @@ async fn exec_search_files(
 
             Ok((matches, unreadable_under_group, truncated))
         },
-    )
-    .await;
+        )
+        .await
+    };
 
     let (mut matches, fallback_rels, mut truncated) = match candidate_res {
         Ok(Ok(tuple)) => tuple,
@@ -2458,6 +2481,12 @@ async fn exec_write_file(
             "writing to shell or debugger startup files (.bashrc, .profile, .zshrc, .inputrc) is forbidden",
         );
     }
+    if is_protected_cargo_config_path(rel.as_str()) {
+        return tool_err(
+            "protected_cargo_config_path",
+            "writing to .cargo/config or .cargo/config.toml is forbidden",
+        );
+    }
 
     let overwrite = arguments
         .get("overwrite")
@@ -2684,6 +2713,12 @@ async fn exec_edit_file(
         return tool_err(
             "protected_shell_startup_path",
             "editing shell or debugger startup files (.bashrc, .profile, .zshrc, .inputrc) is forbidden",
+        );
+    }
+    if is_protected_cargo_config_path(rel.as_str()) {
+        return tool_err(
+            "protected_cargo_config_path",
+            "editing .cargo/config or .cargo/config.toml is forbidden",
         );
     }
 
@@ -3163,6 +3198,17 @@ async fn exec_edit_file_batch(
                 tool_err(
                     "protected_shell_startup_path",
                     "modifying shell or debugger startup files (.bashrc, .profile, .zshrc, .inputrc) is forbidden",
+                )
+                .1,
+                file_index,
+                Some(rel.as_str()),
+            );
+        }
+        if is_protected_cargo_config_path(rel.as_str()) {
+            return enrich_batch_file_error(
+                tool_err(
+                    "protected_cargo_config_path",
+                    "modifying .cargo/config or .cargo/config.toml is forbidden",
                 )
                 .1,
                 file_index,
@@ -4657,6 +4703,16 @@ async fn run_workspace_sandbox_atomic_write(
     use tokio::io::AsyncWriteExt;
 
     crate::shell_exec::ensure_runtime_in_workspace_group(gid);
+    let root_for_provision = agent_root.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        crate::shell_exec::ensure_workspace_target_dir_sync(
+            &root_for_provision,
+            SandboxIdentity::SwitchTo { uid, gid },
+        )
+    })
+    .await
+    .map_err(|e| WorkspaceOpError::Io(e.to_string()))?
+    .map_err(|e| WorkspaceOpError::Io(e.to_string()))?;
 
     let mut args = Vec::with_capacity(5 + rel.segments().len());
     args.push("-c".to_string());
@@ -4679,7 +4735,7 @@ async fn run_workspace_sandbox_atomic_write(
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .process_group(0)
-        .gid(gid.get())
+        .gid(uid.get())
         .uid(uid.get());
 
     let mut child = command
@@ -4813,7 +4869,7 @@ async fn run_workspace_sandbox_atomic_unlink(
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .process_group(0)
-        .gid(gid.get())
+        .gid(uid.get())
         .uid(uid.get());
 
     let child = command

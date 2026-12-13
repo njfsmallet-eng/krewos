@@ -152,6 +152,44 @@ function isAllowedLocalDevUrl(rawUrl) {
   return parsedPort === port;
 }
 
+function isLoopbackOrMetadataIpv4(host) {
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (!m) return false;
+  const a = Number(m[1]);
+  const b = Number(m[2]);
+  const c = Number(m[3]);
+  const d = Number(m[4]);
+  if (a > 255 || b > 255 || c > 255 || d > 255) return true;
+  if (a === 0 || a === 127) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 100 && b === 100 && c === 100 && d === 200) return true;
+  if (a >= 224) return true;
+  return false;
+}
+
+function isWildcardLoopbackOrInternalDomain(host) {
+  return (
+    host === "localhost" ||
+    host.endsWith(".localhost") ||
+    host === "host.docker.internal" ||
+    host === "gateway.docker.internal" ||
+    host === "kubernetes.default" ||
+    host.endsWith(".internal") ||
+    host === "nip.io" ||
+    host.endsWith(".nip.io") ||
+    host === "sslip.io" ||
+    host.endsWith(".sslip.io") ||
+    host === "xip.io" ||
+    host.endsWith(".xip.io") ||
+    host === "lvh.me" ||
+    host.endsWith(".lvh.me") ||
+    host === "localtest.me" ||
+    host.endsWith(".localtest.me") ||
+    host === "vcap.me" ||
+    host.endsWith(".vcap.me")
+  );
+}
+
 function isBlockedBrowserTargetUrl(rawUrl) {
   if (isAllowedLocalDevUrl(rawUrl)) return false;
   const s = String(rawUrl || "").trim();
@@ -163,8 +201,8 @@ function isBlockedBrowserTargetUrl(rawUrl) {
     return true;
   }
   const proto = parsed.protocol.toLowerCase();
-  if (proto === "about:" || proto === "data:" || proto === "blob:") {
-    return false;
+  if (proto === "about:" || proto === "blob:") {
+    return proto === "blob:" && s.toLowerCase().startsWith("blob:file:");
   }
   if (proto !== "http:" && proto !== "https:" && proto !== "ws:" && proto !== "wss:") {
     return true;
@@ -178,29 +216,22 @@ function isBlockedBrowserTargetUrl(rawUrl) {
   }
   if (!host) return true;
   if (
-    host === "localhost" ||
-    host.endsWith(".localhost") ||
-    host === "0.0.0.0" ||
+    isWildcardLoopbackOrInternalDomain(host) ||
+    isLoopbackOrMetadataIpv4(host) ||
     host === "::1" ||
     host === "::" ||
     host === "0:0:0:0:0:0:0:1" ||
     host === "0:0:0:0:0:0:0:0" ||
-    host === "169.254.169.254" ||
-    host === "100.100.100.200" ||
     host === "fd00:ec2::254" ||
-    host === "metadata.google.internal" ||
     host === "metadata" ||
-    host.endsWith(".metadata.google.internal") ||
+    host === "instance-data" ||
     host === "metadata.goog" ||
     host.endsWith(".metadata.goog") ||
-    host.startsWith("127.") ||
-    host.startsWith("169.254.") ||
-    host.startsWith("::ffff:127.") ||
-    host.startsWith("::ffff:7f") ||
-    host.startsWith("::ffff:0.") ||
-    host.startsWith("::ffff:0:0") ||
-    host.startsWith("::ffff:169.254.") ||
-    host.startsWith("::ffff:a9fe:") ||
+    host.startsWith("::7f") ||
+    host.startsWith("::127.") ||
+    host.startsWith("0:0:0:0:0:0:7f") ||
+    host.startsWith("::ffff:") ||
+    host.startsWith("0:0:0:0:0:ffff:") ||
     host.startsWith("fe80:")
   ) {
     return true;
@@ -579,9 +610,17 @@ async function spawnAgentEntry(agentId, profileDir, cwd, config, clientInfo, pwD
   }
   chromiumArgs.push("about:blank");
 
+  const chromiumEnv = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (!k.startsWith("KREWOS_") && typeof v === "string") {
+      chromiumEnv[k] = v;
+    }
+  }
+  chromiumEnv.DISPLAY = DISPLAY_NAME;
+
   const proc = spawn("chromium", chromiumArgs, {
     stdio: ["ignore", logFd, logFd, "pipe", "pipe"],
-    env: Object.assign({}, process.env, { DISPLAY: DISPLAY_NAME }),
+    env: chromiumEnv,
   });
   try {
     fs.closeSync(logFd);

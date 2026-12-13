@@ -14,6 +14,5 @@ leptos_router = { workspace = true, features = ["ssr"] }
 krewos-events = { path = "../events" }
 krewos-domain = { path = "../domain" }
 pulldown-cmark = { version = "0.13.4", default-features = false, features = ["html"] }
-reactive_graph = "0.1"
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }

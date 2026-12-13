@@ -102,21 +102,43 @@ fn is_url_boundary_before(ch: char) -> bool {
 }
 
 fn trim_trailing_url_punctuation(token: &str) -> &str {
+    let mut open_paren = 0usize;
+    let mut close_paren = 0usize;
+    let mut open_bracket = 0usize;
+    let mut close_bracket = 0usize;
+    let mut open_brace = 0usize;
+    let mut close_brace = 0usize;
+    for ch in token.chars() {
+        match ch {
+            '(' => open_paren += 1,
+            ')' => close_paren += 1,
+            '[' => open_bracket += 1,
+            ']' => close_bracket += 1,
+            '{' => open_brace += 1,
+            '}' => close_brace += 1,
+            _ => {}
+        }
+    }
     let mut end = token.len();
-    while end > 0 {
-        let slice = &token[..end];
-        let Some(last) = slice.chars().next_back() else {
-            break;
-        };
-        let strip = match last {
+    for ch in token.chars().rev() {
+        let strip = match ch {
             '.' | ',' | ';' | ':' | '!' | '?' | '»' | '"' | '\'' | '…' => true,
-            ')' => slice.matches(')').count() > slice.matches('(').count(),
-            ']' => slice.matches(']').count() > slice.matches('[').count(),
-            '}' => slice.matches('}').count() > slice.matches('{').count(),
+            ')' if close_paren > open_paren => {
+                close_paren -= 1;
+                true
+            }
+            ']' if close_bracket > open_bracket => {
+                close_bracket -= 1;
+                true
+            }
+            '}' if close_brace > open_brace => {
+                close_brace -= 1;
+                true
+            }
             _ => false,
         };
         if strip {
-            end -= last.len_utf8();
+            end -= ch.len_utf8();
         } else {
             break;
         }
@@ -163,6 +185,8 @@ fn find_next_bare_url(text: &str, from: usize) -> Option<(usize, usize, String)>
                 if let Some(target_url) = href {
                     return Some((i, i + clean.len(), target_url));
                 }
+                i += raw_len.max(1);
+                continue;
             }
         }
         let step = tail.chars().next().map_or(1, char::len_utf8);
@@ -187,7 +211,9 @@ fn linkify_event<'a>(
         }
         _ => {}
     }
-    let in_link = links.iter().any(|opened| matches!(opened, Opened::Link));
+    let in_link = links
+        .iter()
+        .any(|opened| matches!(opened, Opened::Link | Opened::HtmlLink));
     if in_link || *in_code_block {
         return vec![event];
     }
@@ -195,7 +221,7 @@ fn linkify_event<'a>(
         Event::Code(raw) => {
             if let Some(href) = extract_inline_code_link_url(&raw) {
                 let open_tag = format!(
-                    "<a href=\"{}\" class=\"utterance__code-link\">",
+                    "<a href=\"{}\" class=\"utterance__code-link\" rel=\"noopener noreferrer\">",
                     escape_html_attr(&href)
                 );
                 vec![
@@ -217,14 +243,13 @@ fn linkify_event<'a>(
                     )));
                 }
                 let display = raw[start..end].to_string();
-                out.push(Event::Start(Tag::Link {
-                    link_type: LinkType::Autolink,
-                    dest_url: CowStr::Boxed(href.into_boxed_str()),
-                    title: CowStr::Borrowed(""),
-                    id: CowStr::Borrowed(""),
-                }));
+                let open_tag = format!(
+                    "<a href=\"{}\" rel=\"noopener noreferrer\">",
+                    escape_html_attr(&href)
+                );
+                out.push(Event::Html(CowStr::Boxed(open_tag.into_boxed_str())));
                 out.push(Event::Text(CowStr::Boxed(display.into_boxed_str())));
-                out.push(Event::End(TagEnd::Link));
+                out.push(Event::Html(CowStr::Borrowed("</a>")));
                 cursor = end;
             }
             if out.is_empty() {
@@ -280,6 +305,7 @@ fn wrap_code_block<'a>(event: Event<'a>) -> impl Iterator<Item = Event<'a>> {
 /// What an opened link or image renders as, so its closing event can match.
 enum Opened {
     Link,
+    HtmlLink,
     Dropped,
 }
 
@@ -300,7 +326,9 @@ fn sanitize<'a>(event: Event<'a>, links: &mut Vec<Opened>) -> Option<Event<'a>> 
             title,
             id,
         }) => {
-            let nested = links.iter().any(|opened| matches!(opened, Opened::Link));
+            let nested = links
+                .iter()
+                .any(|opened| matches!(opened, Opened::Link | Opened::HtmlLink));
             if nested {
                 links.push(Opened::Dropped);
                 return None;
@@ -309,10 +337,21 @@ fn sanitize<'a>(event: Event<'a>, links: &mut Vec<Opened>) -> Option<Event<'a>> 
         }
         Event::End(TagEnd::Link | TagEnd::Image) => match links.pop() {
             Some(Opened::Link) => Some(Event::End(TagEnd::Link)),
+            Some(Opened::HtmlLink) => Some(Event::Html(CowStr::Borrowed("</a>"))),
             Some(Opened::Dropped) | None => None,
         },
         other => Some(other),
     }
+}
+
+fn is_external_http_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    trimmed
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+        || trimmed
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
 }
 
 fn open<'a>(
@@ -325,6 +364,22 @@ fn open<'a>(
     if !is_safe_url(&dest_url) {
         links.push(Opened::Dropped);
         return None;
+    }
+    if is_external_http_url(&dest_url) {
+        links.push(Opened::HtmlLink);
+        let tag = if title.is_empty() {
+            format!(
+                "<a href=\"{}\" rel=\"noopener noreferrer\">",
+                escape_html_attr(&dest_url)
+            )
+        } else {
+            format!(
+                "<a href=\"{}\" title=\"{}\" rel=\"noopener noreferrer\">",
+                escape_html_attr(&dest_url),
+                escape_html_attr(&title)
+            )
+        };
+        return Some(Event::Html(CowStr::Boxed(tag.into_boxed_str())));
     }
     links.push(Opened::Link);
     Some(Event::Start(Tag::Link {
@@ -460,7 +515,9 @@ mod tests {
         let html =
             render_markdown("[docs](https://example.com/a?b) [rel](/x) [mail](mailto:a@b.c)");
         assert!(
-            html.contains("<a href=\"https://example.com/a?b\">docs</a>"),
+            html.contains(
+                "<a href=\"https://example.com/a?b\" rel=\"noopener noreferrer\">docs</a>"
+            ),
             "{html}"
         );
         assert!(html.contains("<a href=\"/x\">rel</a>"), "{html}");
@@ -493,7 +550,9 @@ mod tests {
         let html = render_markdown("![chart](https://example.com/c.png)");
         assert!(!html.contains("<img"), "{html}");
         assert!(
-            html.contains("<a href=\"https://example.com/c.png\">chart</a>"),
+            html.contains(
+                "<a href=\"https://example.com/c.png\" rel=\"noopener noreferrer\">chart</a>"
+            ),
             "{html}"
         );
     }
@@ -501,7 +560,10 @@ mod tests {
     #[test]
     fn image_inside_link_does_not_nest_anchors() {
         let html = render_markdown("[![alt](https://e.com/i.png)](https://e.com)");
-        assert_eq!(html, "<p><a href=\"https://e.com\">alt</a></p>\n");
+        assert_eq!(
+            html,
+            "<p><a href=\"https://e.com\" rel=\"noopener noreferrer\">alt</a></p>\n"
+        );
     }
 
     #[test]
@@ -514,26 +576,28 @@ mod tests {
         );
         assert!(
             html.contains(
-                "<a href=\"http://localhost:8000\" class=\"utterance__code-link\"><code>http://localhost:8000</code></a>"
+                "<a href=\"http://localhost:8000\" class=\"utterance__code-link\" rel=\"noopener noreferrer\"><code>http://localhost:8000</code></a>"
             ),
             "{html}"
         );
         assert!(
             html.contains(
-                "<a href=\"http://127.0.0.1:8000/demo\" class=\"utterance__code-link\"><code>127.0.0.1:8000/demo</code></a>"
+                "<a href=\"http://127.0.0.1:8000/demo\" class=\"utterance__code-link\" rel=\"noopener noreferrer\"><code>127.0.0.1:8000/demo</code></a>"
             ),
             "{html}"
         );
         assert!(
-            html.contains("<a href=\"http://localhost:5173/app\">http://localhost:5173/app</a>,"),
+            html.contains("<a href=\"http://localhost:5173/app\" rel=\"noopener noreferrer\">http://localhost:5173/app</a>,"),
             "{html}"
         );
         assert!(
-            html.contains("(<a href=\"https://docs.rs/axum\">https://docs.rs/axum</a>)"),
+            html.contains("(<a href=\"https://docs.rs/axum\" rel=\"noopener noreferrer\">https://docs.rs/axum</a>)"),
             "{html}"
         );
         assert!(
-            html.contains("<a href=\"http://localhost:4000\">localhost:4000</a>."),
+            html.contains(
+                "<a href=\"http://localhost:4000\" rel=\"noopener noreferrer\">localhost:4000</a>."
+            ),
             "{html}"
         );
         assert!(

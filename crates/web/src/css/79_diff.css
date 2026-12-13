@@ -638,7 +638,7 @@
   background: rgb(14 18 28 / 0.96);
   border-bottom: 1px solid rgb(232 235 247 / 0.12);
   color: var(--ink-dim);
-  font-family: var(--font-sans);
+  font-family: var(--font);
   font-size: 0.71rem;
   font-weight: 600;
   letter-spacing: 0.04em;

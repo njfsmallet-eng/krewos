@@ -143,32 +143,29 @@ fn persona_rays(prefix: &str, traits: &PersonaTraits) -> impl IntoView + use<> {
 fn morphology_controls(prefix: &str, rank: CrewRank, persona: &Persona) -> impl IntoView + use<> {
     let (current_body, current_moons) = orbiter_morphology(persona.seed(), persona.rigor());
     let is_sun = rank == CrewRank::Sun;
-    let body_choices = [
-        (PlanetBody::Ringed, "Ringed"),
-        (PlanetBody::Banded, "Gas Giant"),
-        (PlanetBody::Cratered, "Telluric"),
-    ]
-    .into_iter()
-    .map(|(kind, label)| {
-        let id = format!("{prefix}-body-{}", kind.name());
-        let label_for = id.clone();
-        let checked = kind == current_body;
-        view! {
-            <label class="genesis__pill" for=label_for>
-                <input
-                    id=id
-                    type="radio"
-                    name="body"
-                    value=kind.name()
-                    checked=checked
-                    disabled=is_sun
-                    data-genesis-body=kind.name()
-                />
-                <span>{label}</span>
-            </label>
-        }
-    })
-    .collect_view();
+    let body_choices = PlanetBody::ALL
+        .into_iter()
+        .map(|kind| {
+            let label = kind.short_label();
+            let id = format!("{prefix}-body-{}", kind.name());
+            let label_for = id.clone();
+            let checked = kind == current_body;
+            view! {
+                <label class="genesis__pill" for=label_for>
+                    <input
+                        id=id
+                        type="radio"
+                        name="body"
+                        value=kind.name()
+                        checked=checked
+                        disabled=is_sun
+                        data-genesis-body=kind.name()
+                    />
+                    <span>{label}</span>
+                </label>
+            }
+        })
+        .collect_view();
 
     let moon_choices = (0..=MoonCount::MAX)
         .map(|count| {
@@ -246,11 +243,7 @@ fn genesis_stage_summary(rank: CrewRank, persona: &Persona) -> String {
         return format!("Helios · Primary Star · {}° · {energy}", traits.hue.get());
     }
     let (body, moons) = orbiter_morphology(persona.seed(), persona.rigor());
-    let body_label = match body {
-        PlanetBody::Ringed => "Ringed",
-        PlanetBody::Banded => "Gas Giant",
-        PlanetBody::Cratered => "Telluric",
-    };
+    let body_label = body.short_label();
     match moons.get() {
         0 => format!("{body_label} · {}° · {energy}", traits.hue.get()),
         1 => format!("{body_label} · 1 moon · {}° · {energy}", traits.hue.get()),

@@ -316,7 +316,8 @@
           "[data-routines-dialog][open], " +
           "[data-vault-dialog][open], " +
           "[data-permissions-dialog][open], " +
-          "[data-diff-dialog][open]",
+          "[data-diff-dialog][open], " +
+          "[data-lightbox][open]",
       ),
     );
   }

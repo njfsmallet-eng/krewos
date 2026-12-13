@@ -108,12 +108,16 @@
 
   function composerReadDraftTextFor(threadId, agentId) {
     const bucket = composerBucketForKey(composerConversationKeyFor(threadId, agentId));
+    if (bucket.draftLoaded) {
+      return typeof bucket.draftText === "string" ? bucket.draftText : "";
+    }
     const storageKey = composerDraftStorageKey(threadId, agentId);
     const storage = storageKey && !bucket.draftStorageFailed ? composerDraftStorage() : null;
     if (storage) {
       try {
         const raw = storage.getItem(storageKey);
         bucket.draftText = raw === null || raw === undefined ? "" : String(raw);
+        bucket.draftLoaded = true;
         return bucket.draftText;
       } catch (_) {
         bucket.draftStorageFailed = true;
@@ -125,7 +129,11 @@
   function composerSaveDraftTextFor(threadId, agentId, text) {
     const bucket = composerBucketForKey(composerConversationKeyFor(threadId, agentId));
     const next = String(text ?? "");
+    if (bucket.draftLoaded && bucket.draftText === next && !bucket.draftStorageFailed) {
+      return;
+    }
     bucket.draftText = next;
+    bucket.draftLoaded = true;
     const storageKey = composerDraftStorageKey(threadId, agentId);
     const storage = storageKey ? composerDraftStorage() : null;
     if (!storage) return;
@@ -877,6 +885,14 @@
     for (const form of $$("[data-chat-composer]")) initComposerAttachmentsForm(form);
     if (composerAttachmentsObserverStarted) return;
     composerAttachmentsObserverStarted = true;
+    if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+      window.addEventListener("pagehide", () => {
+        composerFlushOpenDraft();
+        for (const bucket of composerConversations.values()) {
+          revokeObjectUrls(bucket.items);
+        }
+      });
+    }
     document.addEventListener("submit", (event) => {
       const form = event?.target;
       if (

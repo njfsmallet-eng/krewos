@@ -99,12 +99,25 @@ fn trimmed_nonempty_env(name: &str) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
-/// Origin includes `/v1` or `/v1beta`, no trailing slash.
+/// Origin includes `/v1` or `/v1beta`, `http`/`https` without embedded credentials, no trailing slash.
 pub fn llm_base_url_valid(base_url: &str) -> bool {
     let base_url = base_url.trim();
-    !base_url.is_empty()
-        && !base_url.ends_with('/')
-        && (base_url.ends_with("/v1") || base_url.ends_with("/v1beta"))
+    let Ok(parsed) = reqwest::Url::parse(base_url) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    if parsed.host_str().is_none_or(str::is_empty)
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return false;
+    }
+    let path = parsed.path();
+    !base_url.ends_with('/') && (path.ends_with("/v1") || path.ends_with("/v1beta"))
 }
 
 /// Read trimmed LLM base URL from the process environment (never log).
@@ -285,8 +298,7 @@ pub fn load_mcp_transport_client_from_path(
     if !path.exists() {
         return Ok(None);
     }
-    // Same as `main`: load repo-root `.env` before resolving `${env:…}` in `mcp.json`.
-    let _ = dotenvy::dotenv_override();
+    // `.env` is already loaded once in `main()` before multi-threaded startup.
     let text = fs::read_to_string(path).map_err(|e| McpConfigError::ReadFailed(e.to_string()))?;
     let mut servers = parse_mcp_config(&text)?;
     crate::mcp_config::apply_internal_browser_mcp_auth(

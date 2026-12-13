@@ -287,38 +287,6 @@ impl SqliteStore {
             .map_err(map_sqlite_error)
     }
 
-    /// `message_id → attachments` (by position) for every message of `thread_id` that has any.
-    pub fn attachments_by_message_for_thread(
-        &self,
-        thread_id: &str,
-    ) -> Result<HashMap<String, Vec<AttachmentRef>>, StoreError> {
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT a.message_id, a.id, a.mime FROM message_attachments a \
-                 JOIN messages m ON m.id = a.message_id \
-                 WHERE m.thread_id = ?1 ORDER BY a.message_id, a.position ASC, a.id ASC",
-            )
-            .map_err(map_sqlite_error)?;
-        let rows = stmt
-            .query_map([thread_id], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    AttachmentRef {
-                        id: row.get(1)?,
-                        mime: row.get(2)?,
-                    },
-                ))
-            })
-            .map_err(map_sqlite_error)?;
-        let mut out: HashMap<String, Vec<AttachmentRef>> = HashMap::new();
-        for row in rows {
-            let (message_id, attachment) = row.map_err(map_sqlite_error)?;
-            out.entry(message_id).or_default().push(attachment);
-        }
-        Ok(out)
-    }
-
     /// `message_id → attachments` (by position) scoped to `message_ids` only.
     pub fn attachments_by_message_for_ids(
         &self,

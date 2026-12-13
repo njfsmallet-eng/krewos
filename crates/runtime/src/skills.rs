@@ -248,6 +248,37 @@ pub fn validate_workspace_skill_write(rel_path: &str, content: &str) -> Result<(
     Ok(())
 }
 
+fn read_skill_md_bounded(path: &Path) -> Option<String> {
+    use std::io::Read;
+
+    #[cfg(unix)]
+    let open_res = {
+        use nix::libc;
+        use std::os::unix::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+    };
+    #[cfg(not(unix))]
+    let open_res = fs::File::open(path);
+
+    let file = open_res.ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.file_type().is_file() || meta.len() == 0 || meta.len() > MAX_SKILL_MD_BYTES {
+        return None;
+    }
+    let mut raw = String::new();
+    let read_bytes = file
+        .take(MAX_SKILL_MD_BYTES + 1)
+        .read_to_string(&mut raw)
+        .ok()?;
+    if read_bytes == 0 || (read_bytes as u64) > MAX_SKILL_MD_BYTES {
+        return None;
+    }
+    Some(raw)
+}
+
 fn load_single_skill_dir(skill_dir: &Path, slug: &str) -> Option<DiscoveredSkill> {
     if !is_valid_skill_slug(slug) || !is_regular_dir_no_symlink(skill_dir) {
         return None;
@@ -257,7 +288,7 @@ fn load_single_skill_dir(skill_dir: &Path, slug: &str) -> Option<DiscoveredSkill
     if size == 0 || size > MAX_SKILL_MD_BYTES {
         return None;
     }
-    let raw = fs::read_to_string(&skill_md_path).ok()?;
+    let raw = read_skill_md_bounded(&skill_md_path)?;
     let (description, body) = parse_skill_markdown(slug, &raw)?;
 
     let mut companion_files = Vec::new();
@@ -515,19 +546,24 @@ pub async fn get_skills(
     let workspace_root = state.workspace_root().to_path_buf();
     let skills = if let Some(circle_id) = circle {
         if state.has_sqlite_store() {
-            state
+            let members = state
                 .call_store(move |store| {
                     let member_ids = store.list_thread_members(&circle_id).unwrap_or_default();
-                    let mut members = Vec::with_capacity(member_ids.len());
+                    let mut pairs = Vec::with_capacity(member_ids.len());
                     for member_id in member_ids {
                         if let Ok(agent_row) = store.get_agent(&member_id) {
-                            members.push((agent_row.id, agent_row.name));
+                            pairs.push((agent_row.id, agent_row.name));
                         }
                     }
-                    Ok(discover_circle_composer_skills(&workspace_root, &members))
+                    Ok(pairs)
                 })
                 .await
-                .unwrap_or_default()
+                .unwrap_or_default();
+            tokio::task::spawn_blocking(move || {
+                discover_circle_composer_skills(&workspace_root, &members)
+            })
+            .await
+            .unwrap_or_default()
         } else {
             Vec::new()
         }
@@ -542,7 +578,11 @@ pub async fn get_skills(
             true
         };
         if valid_agent {
-            discover_agent_composer_skills(&workspace_root, &agent_id)
+            tokio::task::spawn_blocking(move || {
+                discover_agent_composer_skills(&workspace_root, &agent_id)
+            })
+            .await
+            .unwrap_or_default()
         } else {
             Vec::new()
         }

@@ -145,13 +145,6 @@ fn lock(store: &Mutex<SqliteStore>) -> std::sync::MutexGuard<'_, SqliteStore> {
     store.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// `true` when some lane of `agent_id` has unread rows (cron safety net).
-pub fn agent_has_unread_dream_messages(store: &SqliteStore, agent_id: &str) -> bool {
-    AgentId::parse(agent_id)
-        .map(|agent| store.agent_has_unread_dream_rows(&agent).unwrap_or(false))
-        .unwrap_or(false)
-}
-
 /// Prompt for one pass over `snapshot` (the pass's memory view).
 pub fn build_dream_prompt(snapshot: &MemorySnapshot, pass: &DreamPass) -> DreamPrompt {
     let mut aliases = PromptAliases::default();

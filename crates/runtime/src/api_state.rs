@@ -9,7 +9,6 @@ use crate::agent_loop::{ByokCredentials, StubByokProvider};
 use crate::clock::{Clock, unix_millis};
 use crate::dream_worker::DreamRuntime;
 use crate::gateway::ToolCallRequest;
-use crate::ingress_mcp::IngressMcpStdioFixture;
 use crate::mcp_transport::McpTransportClient;
 use crate::openai_compat::OpenAiCompatConfig;
 use crate::presence_registry::PresenceRegistry;
@@ -34,7 +33,6 @@ pub struct RuntimeApiState {
     /// Offline regression seam: force in-process stub LLM despite configured BYOK.
     ingress_stub_llm: bool,
     ingress_stub_sequential_provider: Option<Arc<StubByokProvider>>,
-    ingress_mcp_stdio: Option<IngressMcpStdioFixture>,
     store: Option<Arc<Mutex<SqliteStore>>>,
     store_service: Arc<OnceLock<Result<SqliteService, crate::store::StoreError>>>,
     group_turn_queues: Arc<GroupTurnQueueHub>,
@@ -372,7 +370,6 @@ impl RuntimeApiState {
             dream_openai_compat: None,
             ingress_stub_llm: false,
             ingress_stub_sequential_provider: None,
-            ingress_mcp_stdio: None,
             store: None,
             store_service: Arc::default(),
             group_turn_queues: Arc::new(GroupTurnQueueHub::new()),
@@ -983,16 +980,6 @@ impl RuntimeApiState {
 
     pub fn ingress_uses_stub_llm(&self) -> bool {
         self.ingress_stub_llm
-    }
-
-    /// Stdio MCP fixture for `POST /api/turns` real-turn smoke (local only).
-    pub fn with_ingress_mcp_stdio_fixture(mut self, fixture: IngressMcpStdioFixture) -> Self {
-        self.ingress_mcp_stdio = Some(fixture);
-        self
-    }
-
-    pub fn ingress_mcp_stdio_fixture(&self) -> Option<&IngressMcpStdioFixture> {
-        self.ingress_mcp_stdio.as_ref()
     }
 
     pub fn with_mcp_transport_client(

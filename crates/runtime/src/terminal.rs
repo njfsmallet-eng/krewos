@@ -49,14 +49,13 @@ use crate::{
     shell_exec::{AgentWorkdir, ShellExecConfig, ShellExecLiveHooks, ShellExecOutcome},
     store::StoreError,
     tool_bus::RuntimeEventBus,
-    vault::{ResolvedVaultSecret, VaultKey, VaultRedactor},
+    vault::{ResolvedVaultSecret, StreamingVaultRedactor, VaultKey, VaultRedactor},
 };
 
 pub const TERMINAL_TOOL_NAME: &str = "terminal";
 pub const TERMINAL_TOOL_AUDIT_TOKEN: &str = "audit-terminal";
 
 pub const MAX_PTY_TABS_PER_AGENT: usize = 6;
-pub const PTY_RINGBUFFER_MAX_BYTES: usize = 64 * 1024;
 pub const PTY_VT100_SCROLLBACK_LINES: usize = 2000;
 const PTY_WS_STREAM_CAPACITY: usize = 4096;
 const PTY_WS_FRAME_TAG_OUTPUT: u8 = 0x00;
@@ -751,6 +750,8 @@ struct ExecRunEntry {
     duration_label: String,
     stdout: String,
     stderr: String,
+    stdout_redactor: Arc<Mutex<StreamingVaultRedactor>>,
+    stderr_redactor: Arc<Mutex<StreamingVaultRedactor>>,
     killed_by_user: bool,
     kill_tx: Option<tokio::sync::watch::Sender<bool>>,
 }
@@ -1473,6 +1474,13 @@ impl TerminalSessionManager {
                 }
             }
         }
+        let (brew_proxy_token, brew_proxy_lease) =
+            crate::shell_exec::acquire_pty_brew_lease(config.identity());
+        env.retain(|(k, _)| k != crate::shell_exec::KREWOS_BREW_PROXY_TOKEN_ENV);
+        env.push((
+            crate::shell_exec::KREWOS_BREW_PROXY_TOKEN_ENV.to_string(),
+            brew_proxy_token,
+        ));
 
         let bootstrap_script = pty_bootstrap_script(SHELL_EXEC_NOFILE_MAX, DEFAULT_PTY_PS1);
 
@@ -1517,6 +1525,7 @@ impl TerminalSessionManager {
             .map_err(|err| OpenTabError::Spawn(format!("spawn bash PTY failed: {err}")))?;
         // Close parent copies of the slave PTY descriptors immediately so only the child holds them.
         drop(command);
+        brew_proxy_lease.bind_pty_root_pid(child.id());
         let child_pid = Some(child.id());
 
         let bus = self.event_bus.clone();
@@ -1531,6 +1540,7 @@ impl TerminalSessionManager {
         std::thread::Builder::new()
             .name(format!("pty-read-{agent_id}-{tab_id}"))
             .spawn(move || {
+                let _brew_lease = brew_proxy_lease;
                 let raw_fd = master_read_fd.as_raw_fd();
                 let mut chunk = [0u8; 4096];
                 let mut stream_redactor = crate::vault::StreamingVaultRedactor::default();
@@ -1953,6 +1963,8 @@ impl TerminalSessionManager {
     ) -> ShellExecLiveHooks {
         let (kill_tx, kill_rx) = tokio::sync::watch::channel(false);
         let scrubbed_cmd = redactor.redact_text(command);
+        let stdout_redactor = Arc::new(Mutex::new(StreamingVaultRedactor::default()));
+        let stderr_redactor = Arc::new(Mutex::new(StreamingVaultRedactor::default()));
 
         {
             let mut guard = lock_ok(&self.by_agent);
@@ -1977,6 +1989,8 @@ impl TerminalSessionManager {
                 duration_label: "running".to_string(),
                 stdout: String::new(),
                 stderr: String::new(),
+                stdout_redactor: Arc::clone(&stdout_redactor),
+                stderr_redactor: Arc::clone(&stderr_redactor),
                 killed_by_user: false,
                 kill_tx: Some(kill_tx),
             });
@@ -1996,16 +2010,32 @@ impl TerminalSessionManager {
         let agent_out = agent_id.to_string();
         let exec_out = exec_id.to_string();
         let redactor_out = redactor.clone();
+        let stream_out = Arc::clone(&stdout_redactor);
         let on_stdout = Arc::new(move |chunk: &[u8]| {
-            mgr_stdout.append_exec_output(&agent_out, &exec_out, chunk, false, &redactor_out);
+            mgr_stdout.append_exec_output(
+                &agent_out,
+                &exec_out,
+                chunk,
+                false,
+                &redactor_out,
+                &stream_out,
+            );
         });
 
         let mgr_stderr = Arc::clone(self);
         let agent_err = agent_id.to_string();
         let exec_err = exec_id.to_string();
         let redactor_err = redactor.clone();
+        let stream_err = Arc::clone(&stderr_redactor);
         let on_stderr = Arc::new(move |chunk: &[u8]| {
-            mgr_stderr.append_exec_output(&agent_err, &exec_err, chunk, true, &redactor_err);
+            mgr_stderr.append_exec_output(
+                &agent_err,
+                &exec_err,
+                chunk,
+                true,
+                &redactor_err,
+                &stream_err,
+            );
         });
 
         ShellExecLiveHooks {
@@ -2022,12 +2052,29 @@ impl TerminalSessionManager {
         chunk: &[u8],
         is_stderr: bool,
         redactor: &VaultRedactor,
+        stream_redactor: &Mutex<StreamingVaultRedactor>,
     ) {
         if chunk.is_empty() {
             return;
         }
-        let text = String::from_utf8_lossy(chunk);
-        let scrubbed = redactor.redact_text(&text);
+        let scrubbed_bytes = lock_ok(stream_redactor).push_chunk(chunk, redactor);
+        if scrubbed_bytes.is_empty() {
+            return;
+        }
+        let scrubbed = String::from_utf8_lossy(&scrubbed_bytes);
+        self.emit_scrubbed_exec_chunk(agent_id, exec_id, scrubbed.as_ref(), is_stderr);
+    }
+
+    fn emit_scrubbed_exec_chunk(
+        &self,
+        agent_id: &str,
+        exec_id: &str,
+        scrubbed: &str,
+        is_stderr: bool,
+    ) {
+        if scrubbed.is_empty() {
+            return;
+        }
         {
             let mut guard = lock_ok(&self.by_agent);
             if let Some(agent_state) = guard.get_mut(agent_id)
@@ -2042,7 +2089,7 @@ impl TerminalSessionManager {
                     &mut run.stdout
                 };
                 if target.len() < 32_768 {
-                    target.push_str(&scrubbed);
+                    target.push_str(scrubbed);
                     if target.len() > 32_768 {
                         target.truncate(target.floor_char_boundary(32_768));
                     }
@@ -2068,8 +2115,10 @@ impl TerminalSessionManager {
         outcome: Result<&ShellExecOutcome, &crate::shell_exec::ShellExecError>,
         redactor: &VaultRedactor,
     ) {
-        {
+        let (flushed_out, flushed_err) = {
             let mut guard = lock_ok(&self.by_agent);
+            let mut flushed_out = Vec::new();
+            let mut flushed_err = Vec::new();
             if let Some(agent_state) = guard.get_mut(agent_id)
                 && let Some(run) = agent_state
                     .exec_runs
@@ -2077,6 +2126,8 @@ impl TerminalSessionManager {
                     .find(|r| r.exec_id == exec_id)
             {
                 run.kill_tx = None;
+                flushed_out = lock_ok(&run.stdout_redactor).flush(redactor);
+                flushed_err = lock_ok(&run.stderr_redactor).flush(redactor);
                 let elapsed = run.started_at.elapsed();
                 run.duration_label = if elapsed.as_millis() < 1000 {
                     format!("{}ms", elapsed.as_millis())
@@ -2099,6 +2150,20 @@ impl TerminalSessionManager {
                         };
                     }
                     Err(err) => {
+                        if !flushed_out.is_empty() && run.stdout.len() < 32_768 {
+                            let s = String::from_utf8_lossy(&flushed_out);
+                            run.stdout.push_str(&s);
+                            if run.stdout.len() > 32_768 {
+                                run.stdout.truncate(run.stdout.floor_char_boundary(32_768));
+                            }
+                        }
+                        if !flushed_err.is_empty() && run.stderr.len() < 32_768 {
+                            let s = String::from_utf8_lossy(&flushed_err);
+                            run.stderr.push_str(&s);
+                            if run.stderr.len() > 32_768 {
+                                run.stderr.truncate(run.stderr.floor_char_boundary(32_768));
+                            }
+                        }
                         run.status = if run.killed_by_user {
                             "killed".to_string()
                         } else {
@@ -2110,6 +2175,31 @@ impl TerminalSessionManager {
                     }
                 }
             }
+            (flushed_out, flushed_err)
+        };
+        if !flushed_out.is_empty() {
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&flushed_out);
+            self.event_bus
+                .publish(RuntimeEvent::TerminalUpdated(TerminalUpdated {
+                    agent_id: agent_id.to_string(),
+                    status: TerminalEventStatus::ExecOutput,
+                    tab_id: None,
+                    exec_id: Some(exec_id.to_string()),
+                    seq: Some(self.global_seq.fetch_add(1, Ordering::Relaxed)),
+                    chunk_b64: Some(b64),
+                }));
+        }
+        if !flushed_err.is_empty() {
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&flushed_err);
+            self.event_bus
+                .publish(RuntimeEvent::TerminalUpdated(TerminalUpdated {
+                    agent_id: agent_id.to_string(),
+                    status: TerminalEventStatus::ExecOutput,
+                    tab_id: None,
+                    exec_id: Some(exec_id.to_string()),
+                    seq: Some(self.global_seq.fetch_add(1, Ordering::Relaxed)),
+                    chunk_b64: Some(b64),
+                }));
         }
         self.event_bus
             .publish(RuntimeEvent::TerminalUpdated(TerminalUpdated {
@@ -3532,6 +3622,7 @@ enum TerminalWsClientMsg {
 pub async fn get_api_terminal_tab_ws(
     State(state): State<RuntimeApiState>,
     ApiPath((agent_id, tab_id)): ApiPath<(String, String)>,
+    session: Option<axum::Extension<crate::auth::VerifiedSessionHandle>>,
     ws: WebSocketUpgrade,
 ) -> Response {
     if let Err(resp) = verify_agent_exists(&state, &agent_id).await {
@@ -3561,10 +3652,11 @@ pub async fn get_api_terminal_tab_ws(
             format!("PTY tab `{tab_id}` does not exist."),
         );
     };
+    let session = session.map(|axum::Extension(handle)| handle);
     ws.max_message_size(MAX_TERMINAL_INPUT_BYTES + 4096)
         .max_frame_size(MAX_TERMINAL_INPUT_BYTES + 4096)
         .on_upgrade(move |socket| {
-            handle_terminal_ws(socket, state, agent_id, tab_id, handle, redactor)
+            handle_terminal_ws(socket, state, agent_id, tab_id, handle, redactor, session)
         })
 }
 
@@ -3575,6 +3667,7 @@ async fn handle_terminal_ws(
     tab_id: String,
     mut handle: TerminalTabStreamHandle,
     caller_redactor: VaultRedactor,
+    session: Option<crate::auth::VerifiedSessionHandle>,
 ) {
     let (snapshot_seq, snap_cols, snap_rows, snapshot_bytes) =
         snapshot_ws_payload(&handle.buffer, &handle.redactor, &caller_redactor);
@@ -3702,6 +3795,12 @@ async fn handle_terminal_ws(
                 }
             }
             _ = keepalive.tick() => {
+                if let Some(ref handle) = session
+                    && !handle.is_valid().await
+                {
+                    let _ = socket.close().await;
+                    break;
+                }
                 if socket.send(Message::Ping(Vec::new())).await.is_err() {
                     break;
                 }
@@ -4518,5 +4617,49 @@ mod tests {
         assert_eq!(exited["type"], "exited");
 
         server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn begin_exec_run_streaming_redacts_secrets_split_across_chunks() {
+        use futures::StreamExt;
+
+        let bus = RuntimeEventBus::new();
+        let mut rx = Box::pin(bus.subscribe_with_loss());
+        let mgr = Arc::new(TerminalSessionManager::new(bus));
+        let redactor = VaultRedactor::new(&[ResolvedVaultSecret {
+            scope: VaultScope::Agent("helios".into()),
+            name: "SPLIT_TOK".into(),
+            label: "Split".into(),
+            target_path: None,
+            value: "secret_split_token_999".into(),
+        }]);
+        let hooks = mgr.begin_exec_run("helios", "exec-1", "echo test", &redactor);
+        let out_cb = hooks.on_stdout.expect("stdout hook");
+        out_cb(b"VAL=secret_split_");
+        out_cb(b"token_999\n");
+
+        let mut captured = String::new();
+        while let Ok(Some(item)) =
+            tokio::time::timeout(std::time::Duration::from_millis(20), rx.next()).await
+        {
+            if let crate::tool_bus::BusRecvItem::Event(env) = item
+                && let RuntimeEvent::TerminalUpdated(ev) = env.event
+                && ev.status == TerminalEventStatus::ExecOutput
+                && let Some(b64) = ev.chunk_b64
+            {
+                let raw = base64::engine::general_purpose::STANDARD
+                    .decode(b64)
+                    .expect("b64");
+                captured.push_str(&String::from_utf8_lossy(&raw));
+            }
+        }
+        assert!(
+            !captured.contains("secret_split_token_999"),
+            "split secret must never appear in ExecOutput SSE chunks: {captured}"
+        );
+        assert!(
+            captured.contains("[REDACTED:SPLIT_TOK]"),
+            "expected redacted marker in ExecOutput chunks: {captured}"
+        );
     }
 }

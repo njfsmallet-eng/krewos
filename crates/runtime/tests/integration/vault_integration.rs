@@ -647,7 +647,6 @@ async fn gateway_redacts_raw_base64_and_urlencoded_secrets_from_tool_outputs_and
             }),
             None,
             None,
-            None,
             &mut None,
         )
         .await;

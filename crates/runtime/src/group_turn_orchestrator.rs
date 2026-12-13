@@ -147,6 +147,7 @@ impl GroupWakeScheduler {
     }
 
     /// Addressed members plus every member woken by a priority PM during this turn.
+    #[cfg(test)]
     pub fn active_members(&self) -> &[String] {
         &self.active
     }

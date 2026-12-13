@@ -43,6 +43,7 @@
     }
     showLightboxImage(dialog, Math.max(0, lightboxState.links.indexOf(link)));
     if (!dialog.open) dialog.showModal();
+    if (typeof syncOrbitPause === "function") syncOrbitPause();
     return true;
   }
 
@@ -80,6 +81,7 @@
       "close",
       (event) => {
         if (!event.target?.matches?.("[data-lightbox]")) return;
+        if (typeof syncOrbitPause === "function") syncOrbitPause();
         if (typeof focusComposerMessage !== "function" || !focusComposerMessage()) {
           lightboxState.opener?.focus();
         }

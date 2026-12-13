@@ -185,12 +185,39 @@ impl SqliteStore {
                     .map_err(map_sqlite_write_error)?;
                 txn.commit().map_err(map_sqlite_write_error)?;
                 if next == LATEST_SCHEMA_VERSION {
+                    self.ensure_performance_indexes()?;
                     return Ok(());
                 }
             }
         })();
         let restored = self.enable_foreign_keys();
         result.and(restored)
+    }
+
+    /// Create hot-path composite indexes idempotently without bumping `LATEST_SCHEMA_VERSION`.
+    fn ensure_performance_indexes(&self) -> Result<(), StoreError> {
+        if self.table_exists("tool_audit_log")? {
+            self.conn
+                .execute_batch(
+                    "CREATE INDEX IF NOT EXISTS idx_tool_audit_thread_agent ON tool_audit_log (thread_id, agent_id, seq);",
+                )
+                .map_err(map_sqlite_write_error)?;
+        }
+        if self.table_exists("tool_archives")? {
+            self.conn
+                .execute_batch(
+                    "CREATE INDEX IF NOT EXISTS idx_tool_archives_thread_agent_seq ON tool_archives (thread_id, agent_id, seq DESC);",
+                )
+                .map_err(map_sqlite_write_error)?;
+        }
+        if self.table_exists("agent_peer_inbox")? {
+            self.conn
+                .execute_batch(
+                    "CREATE INDEX IF NOT EXISTS idx_agent_peer_inbox_to_delivered ON agent_peer_inbox (group_thread_id, to_agent_id, delivered, created_at);",
+                )
+                .map_err(map_sqlite_write_error)?;
+        }
+        Ok(())
     }
 
     #[cfg(test)]

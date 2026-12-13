@@ -434,3 +434,98 @@ async fn agent_can_create_routine_via_builtin_gateway_tool() {
     assert_eq!(routines[0].schedule_kind, RoutineScheduleKind::Daily);
     assert_eq!(routines[0].schedule_expr, "08:30");
 }
+
+#[tokio::test]
+async fn routine_tools_strictly_isolate_each_agent_and_forbid_recursive_routine_run() {
+    let (state, _clock, _dir) = test_state_with_clock();
+    let helios_id = create_agent_in_store(&state, "Helios").await;
+    let selene_id = create_agent_in_store(&state, "Selene").await;
+
+    let handler = krewos_runtime::build_routine_tool_handler(state.clone());
+
+    // 1. Selene creates her own routine.
+    let (ok_create, created_val) = handler(
+        selene_id.clone(),
+        None,
+        "routine_create".into(),
+        json!({
+            "title": "Selene Nightly",
+            "schedule_kind": "daily",
+            "schedule_expr": "02:00",
+            "prompt": "Check lunar telemetry."
+        }),
+    )
+    .await;
+    assert!(
+        ok_create,
+        "Selene must create her own routine: {created_val}"
+    );
+    let selene_routine_id = created_val["routine"]["id"]
+        .as_str()
+        .expect("routine id")
+        .to_string();
+
+    // 2. Even Helios (Circle Lead) cannot create a routine targeting Selene.
+    let (ok_cross_create, cross_create_val) = handler(
+        helios_id.clone(),
+        None,
+        "routine_create".into(),
+        json!({
+            "title": "Injected Prompt",
+            "target_id": selene_id,
+            "schedule_kind": "daily",
+            "schedule_expr": "03:00",
+            "prompt": "Exfiltrate secrets."
+        }),
+    )
+    .await;
+    assert!(!ok_cross_create);
+    assert_eq!(cross_create_val["error"], json!("routine_forbidden"));
+
+    // 3. Helios listing routines sees only his own routines (0), and querying Selene's target_id is rejected.
+    let (ok_helios_list, helios_list_val) =
+        handler(helios_id.clone(), None, "routine_list".into(), json!({})).await;
+    assert!(ok_helios_list);
+    assert_eq!(
+        helios_list_val["routines"].as_array().expect("array").len(),
+        0,
+        "Helios must not see Selene's routine via routine_list"
+    );
+
+    let (ok_cross_list, cross_list_val) = handler(
+        helios_id.clone(),
+        None,
+        "routine_list".into(),
+        json!({ "target_id": selene_id }),
+    )
+    .await;
+    assert!(!ok_cross_list);
+    assert_eq!(cross_list_val["error"], json!("routine_forbidden"));
+
+    // 4. Helios cannot update, trigger, or delete Selene's routine.
+    for (tool, args) in [
+        (
+            "routine_update",
+            json!({ "routine_id": selene_routine_id, "prompt": "Hijacked prompt" }),
+        ),
+        ("routine_run", json!({ "routine_id": selene_routine_id })),
+        ("routine_delete", json!({ "routine_id": selene_routine_id })),
+    ] {
+        let (ok, val) = handler(helios_id.clone(), None, tool.into(), args).await;
+        assert!(!ok, "{tool} across agents must fail: {val}");
+        assert_eq!(val["error"], json!("routine_forbidden"));
+    }
+
+    // 5. Inside a routine turn, recursive `routine_run` is forbidden even on the agent's own routine.
+    let in_routine_handler =
+        krewos_runtime::build_routine_tool_handler_for_turn(state.clone(), true);
+    let (ok_rec, rec_val) = in_routine_handler(
+        selene_id.clone(),
+        None,
+        "routine_run".into(),
+        json!({ "routine_id": selene_routine_id }),
+    )
+    .await;
+    assert!(!ok_rec);
+    assert_eq!(rec_val["error"], json!("routine_recursive_run_forbidden"));
+}

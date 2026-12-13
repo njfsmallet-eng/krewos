@@ -14,7 +14,7 @@ use tokio::sync::broadcast;
 use crate::agent_activity::AgentActivity;
 use crate::presence_registry::{ExecutionPresenceScope, PresenceRegistry};
 
-const BUS_CAPACITY: usize = 256;
+const BUS_CAPACITY: usize = 2048;
 
 /// One event carried on [`RuntimeEventBus`], optionally tagged with its transactional outbox
 /// Sequence number (`seq`).

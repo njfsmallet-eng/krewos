@@ -124,7 +124,18 @@ fn cargo_toml_declares_workspace(dir: &Path) -> bool {
     if !meta.file_type().is_file() {
         return false;
     }
-    let Ok(file) = fs::File::open(&manifest) else {
+    #[cfg(unix)]
+    let open_res = {
+        use nix::libc;
+        use std::os::unix::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&manifest)
+    };
+    #[cfg(not(unix))]
+    let open_res = fs::File::open(&manifest);
+    let Ok(file) = open_res else {
         return false;
     };
     let mut buf = String::new();

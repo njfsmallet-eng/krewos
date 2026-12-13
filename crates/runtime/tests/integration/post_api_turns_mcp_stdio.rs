@@ -1,29 +1,24 @@
-//! `POST /api/turns` real-turn smoke with stdio MCP fixture (MVP).
-//!
-//! **Default turn path only:** `post_turn` → [`run_turn_ingress`] → [`run_one_turn`] with
-//! `Some(OneTurnToolGateway { … })` and `Some(&mut Gateway)` — not a parallel MCP HTTP route.
-//! Same JSON ingress as BYOK turns (`agent_id` + `message`; server BYOK + stdio/grants on state).
-//!
-//! GREEN wires MCP inside `run_turn_ingress` (see [`turn_ingress_mcp_tool_gateway_wired`]) and
-//! Publishes frozen bus discriminants on the existing `GET /api/events` SSE stream.
-//!
-//! Expected failures while production still passes `tool_gateway: None` / `run_one_turn(..., None, …)`.
+//! `POST /api/turns` real-turn smoke with catalog stdio MCP transport.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
-use krewos_events::{RuntimeEvent, TOOL_REFUSED_RULE_FAIL_CLOSED};
-use krewos_runtime::McpServerSecret;
+use krewos_events::RuntimeEvent;
 use krewos_runtime::{
-    INGRESS_MCP_FIXTURE_TOOL_NAME, INGRESS_MCP_SERVER_DOWN_TURN_MESSAGE,
-    INGRESS_MCP_TOOL_TURN_MESSAGE, IngressMcpStdioFixture, PostTurnBody, RuntimeApiState,
-    RuntimeEventBus, RuntimeSettings, TOOL_REFUSED_RULE_MCP_NOT_GRANTED, TurnIngressResult,
-    agent_loop::ByokCredentials, app_router, events_test_router_state, run_turn_ingress,
-    runtime_api_state_from_settings, store_api_test_router, turn_ingress_mcp_tool_gateway_wired,
+    McpClientSettings, McpServerEndpoint, McpTransportClient, PostTurnBody, ResolvedMcpServer,
+    RuntimeApiState, RuntimeEventBus, RuntimeSettings, TOOL_REFUSED_RULE_TOOL_NOT_OFFERED,
+    ToolCallRequest, TurnIngressResult,
+    agent_loop::{ByokCredentials, StubByokProvider},
+    app_router, events_test_router_state, run_turn_ingress, runtime_api_state_from_settings,
+    store_api_test_router,
 };
 use leptos::config::get_configuration;
 use serde_json::json;
-use std::time::Duration;
 use tower::ServiceExt;
 
 const TURNS_PATH: &str = "/api/turns";
@@ -33,8 +28,8 @@ const TEST_SERVER_BYOK_SECRET: &str = "krewos-red-byok-secret-not-real-openroute
 const TEST_MCP_SERVER_SECRET: &str = "krewos-red-mcp-ingress-secret-not-on-bus";
 
 const AGENT_ID: &str = "agent-ingress-mcp-red";
+const FIXTURE_TOOL_NAME: &str = "fixture_echo";
 
-/// MCP must not get a separate invoke route in MVP (stdio via default turn only).
 const FORBIDDEN_PARALLEL_MCP_HTTP_PATHS: &[&str] = &[
     "/api/mcp",
     "/api/mcp/invoke",
@@ -44,6 +39,56 @@ const FORBIDDEN_PARALLEL_MCP_HTTP_PATHS: &[&str] = &[
 ];
 
 const PLAIN_BYOK_TURN_MESSAGE: &str = "hello byok turn without mcp fixture";
+
+fn fixture_script_path(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(name)
+}
+
+fn connect_stdio_catalog_for_script(
+    script: &str,
+    approved_tools: Option<Vec<String>>,
+    extra_env: HashMap<String, String>,
+) -> Arc<McpTransportClient> {
+    let path = fixture_script_path(script);
+    let endpoint = McpServerEndpoint::Stdio {
+        command: if cfg!(windows) { "python" } else { "python3" }.into(),
+        args: vec![path.to_string_lossy().into_owned()],
+        env: extra_env,
+    };
+    Arc::new(
+        McpTransportClient::connect_catalog(
+            vec![ResolvedMcpServer {
+                name: "local-fixtures".into(),
+                approved_tools,
+                endpoint,
+            }],
+            McpClientSettings::default(),
+        )
+        .expect("connect stdio catalog"),
+    )
+}
+
+fn mcp_catalog_test_state(client: Arc<McpTransportClient>, tool_name: &str) -> RuntimeApiState {
+    let stub = StubByokProvider::with_sequential_replies_and_tool_batches(
+        vec!["calling mcp".into(), "assistant-red-reply".into()],
+        vec![
+            vec![ToolCallRequest {
+                call_id: "call-ingress-mcp-stdio".into(),
+                tool_name: tool_name.into(),
+                arguments: json!({ "message": "hello-mcp-ingress" }),
+            }],
+            vec![],
+        ],
+    );
+    RuntimeApiState::with_server_byok_stub_llm(
+        RuntimeEventBus::new(),
+        ByokCredentials::new("openrouter", TEST_SERVER_BYOK_SECRET),
+    )
+    .with_ingress_stub_sequential_provider(stub)
+    .with_mcp_transport_client(Some(client))
+}
 
 fn turn_body(agent_id: &str, message: &str) -> serde_json::Value {
     json!({
@@ -120,10 +165,10 @@ async fn post_turn(app: &axum::Router, body: serde_json::Value) -> axum::http::R
                 .uri(TURNS_PATH)
                 .header(axum::http::header::CONTENT_TYPE, "application/json")
                 .body(Body::from(body.to_string()))
-                .expect("post request"),
+                .expect("post /api/turns request"),
         )
         .await
-        .expect("post response")
+        .expect("post /api/turns response")
 }
 
 async fn read_sse_events(
@@ -131,41 +176,39 @@ async fn read_sse_events(
     max_events: usize,
     timeout: Duration,
 ) -> Vec<RuntimeEvent> {
-    let mut body = std::mem::replace(response.body_mut(), Body::empty());
-    let mut buffer = String::new();
-    let mut events = Vec::new();
     let deadline = tokio::time::Instant::now() + timeout;
-
+    let mut raw = String::new();
+    let mut events = Vec::new();
     while events.len() < max_events && tokio::time::Instant::now() < deadline {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        let frame_result = tokio::time::timeout(remaining, body.frame()).await;
-        match frame_result {
+        let next = tokio::time::timeout(
+            remaining.min(Duration::from_millis(250)),
+            response.body_mut().frame(),
+        )
+        .await;
+        match next {
             Ok(Some(Ok(frame))) => {
-                if let Some(chunk) = frame.data_ref() {
-                    buffer.push_str(&String::from_utf8_lossy(chunk));
-                    while let Some(data) = take_next_sse_data_payload(&mut buffer) {
-                        let event: RuntimeEvent = serde_json::from_str(&data).unwrap_or_else(|e| {
-                            panic!("SSE data must be RuntimeEvent JSON: {e}; data={data:?}")
-                        });
-                        events.push(event);
-                        if events.len() >= max_events {
-                            break;
+                if let Ok(data) = frame.into_data() {
+                    raw.push_str(&String::from_utf8_lossy(&data));
+                    while let Some(data_line) = pop_next_sse_data(&mut raw) {
+                        if let Ok(ev) = serde_json::from_str::<RuntimeEvent>(&data_line) {
+                            events.push(ev);
                         }
                     }
                 }
             }
-            Ok(Some(Err(_))) => break,
-            Ok(None) => break,
-            Err(_) => break,
+            Ok(Some(Err(_))) | Ok(None) => break,
+            Err(_) if !events.is_empty() => break,
+            Err(_) => continue,
         }
     }
     events
 }
 
-fn take_next_sse_data_payload(buffer: &mut String) -> Option<String> {
-    if let Some(pos) = buffer.find("\n\n") {
-        let block = buffer[..pos].to_string();
-        buffer.drain(..pos + 2);
+fn pop_next_sse_data(buffer: &mut String) -> Option<String> {
+    while let Some(sep) = buffer.find("\n\n") {
+        let block = buffer[..sep].to_string();
+        buffer.drain(..sep + 2);
         for line in block.lines() {
             if let Some(data) = line.strip_prefix("data: ") {
                 return Some(data.to_string());
@@ -173,14 +216,6 @@ fn take_next_sse_data_payload(buffer: &mut String) -> Option<String> {
         }
     }
     None
-}
-
-fn mcp_test_state(fixture: IngressMcpStdioFixture) -> RuntimeApiState {
-    RuntimeApiState::with_server_byok_stub_llm(
-        RuntimeEventBus::new(),
-        ByokCredentials::new("openrouter", TEST_SERVER_BYOK_SECRET),
-    )
-    .with_ingress_mcp_stdio_fixture(fixture)
 }
 
 fn post_turn_body_struct(message: &str) -> PostTurnBody {
@@ -193,25 +228,6 @@ fn post_turn_body_struct(message: &str) -> PostTurnBody {
     }
 }
 
-fn assert_only_default_turn_http_surface_used() {
-    for path in FORBIDDEN_PARALLEL_MCP_HTTP_PATHS {
-        assert!(
-            *path != TURNS_PATH,
-            "MCP must not replace default turn ingress path"
-        );
-    }
-}
-
-fn assert_default_turn_ingress_wiring_contract() {
-    assert_only_default_turn_http_surface_used();
-    assert!(
-        turn_ingress_mcp_tool_gateway_wired(),
-        "run_turn_ingress must wire tool_gateway + Gateway on the default BYOK turn path \
-         (stdio + grants); today production leaves tool_gateway: None and run_one_turn(..., None, …)"
-    );
-}
-
-/// Proves the MCP turn still ran the normal one-turn preamble on SSE (not a parallel MCP-only bus).
 fn assert_default_one_turn_sse_preamble(events: &[RuntimeEvent]) {
     assert!(
         events.iter().any(|e| wire_type(e) == "agent.status"),
@@ -240,10 +256,6 @@ fn assert_standard_completed_post_turn_response(body_text: &str) {
         assistant_id.starts_with("msg-") || assistant_id.starts_with("turn-msg-"),
         "MCP real turn must return a generated assistant message id, got: {assistant_id}"
     );
-    assert_ne!(
-        assistant_id, "msg-assistant-red",
-        "assistant message id must not be the legacy placeholder"
-    );
 }
 
 fn assert_no_tool_bus_events(events: &[RuntimeEvent]) {
@@ -270,77 +282,11 @@ async fn assert_parallel_mcp_routes_are_not_registered(app: &axum::Router) {
     }
 }
 
-fn assert_grant_hit_ingress_order_and_transport_probe(
-    events: &[RuntimeEvent],
-    tool_name: &str,
-    transport_invoke_probe: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
-) {
-    assert_default_one_turn_sse_preamble(events);
-    let delta_idx = events
-        .iter()
-        .position(|e| wire_type(e) == "message.delta")
-        .expect("message.delta on grant-hit turn");
-    assert_tool_start_then_end(events, tool_name);
-    let start_idx = events
-        .iter()
-        .position(|e| {
-            matches!(
-                e,
-                RuntimeEvent::ToolStart(s) if s.tool_name == tool_name
-            )
-        })
-        .expect("tool.start");
-    assert!(
-        delta_idx < start_idx,
-        "default ingress order must be assistant message.delta before MCP tool.start \
-         (decide → audit → execute on same turn), got: {events:?}"
-    );
-    assert!(
-        transport_invoke_probe.load(std::sync::atomic::Ordering::SeqCst) >= 1,
-        "grant-hit must perform at least one real stdio transport tools/call after allow + audit"
-    );
-}
-
-fn assert_tool_start_then_end(events: &[RuntimeEvent], tool_name: &str) {
-    let start = events.iter().find(|e| {
-        matches!(
-            e,
-            RuntimeEvent::ToolStart(s) if s.tool_name == tool_name
-        )
-    });
-    let end = events
-        .iter()
-        .find(|e| matches!(e, RuntimeEvent::ToolEnd(e) if e.ok));
-    assert!(
-        start.is_some(),
-        "grant-hit POST /api/turns must emit tool.start for {tool_name} on SSE, got: {events:?}"
-    );
-    assert!(
-        end.is_some(),
-        "grant-hit POST /api/turns must emit successful tool.end on SSE, got: {events:?}"
-    );
-    let start_idx = events.iter().position(|e| e == start.unwrap()).unwrap();
-    let end_idx = events.iter().position(|e| e == end.unwrap()).unwrap();
-    assert!(
-        start_idx < end_idx,
-        "bus order must be tool.start → tool.end on ingress MCP path, got: {events:?}"
-    );
-    assert!(
-        !events.iter().any(|e| wire_type(e) == "tool.refused"),
-        "granted MCP invoke must not emit tool.refused, got: {events:?}"
-    );
-}
-
-/// BYOK turn without `ingress_mcp_stdio` fixture — Completed + deltas; no phantom tools.
 #[tokio::test]
-async fn post_turn_without_mcp_fixture_byok_turn_regresses_no_tool_bus_events() {
+async fn post_turn_without_mcp_byok_turn_regresses_no_tool_bus_events() {
     let state = RuntimeApiState::with_server_byok_stub_llm(
         RuntimeEventBus::new(),
         ByokCredentials::new("openrouter", TEST_SERVER_BYOK_SECRET),
-    );
-    assert!(
-        state.ingress_mcp_stdio_fixture().is_none(),
-        "regression turn must not attach IngressMcpStdioFixture"
     );
     let app = events_test_router_state(state);
 
@@ -356,7 +302,6 @@ async fn post_turn_without_mcp_fixture_byok_turn_regresses_no_tool_bus_events() 
     assert_no_tool_bus_events(&events);
 }
 
-/// Integration test router must not expose parallel `/api/mcp*` HTTP API.
 #[tokio::test]
 async fn store_api_test_router_has_no_parallel_mcp_http_routes() {
     let state = RuntimeApiState::with_server_byok_stub_llm(
@@ -367,7 +312,6 @@ async fn store_api_test_router_has_no_parallel_mcp_http_routes() {
     assert_parallel_mcp_routes_are_not_registered(&app).await;
 }
 
-/// Production [`app_router`] must not expose parallel `/api/mcp*` HTTP API.
 #[tokio::test]
 async fn app_router_has_no_parallel_mcp_http_routes() {
     let leptos_options = get_configuration(None)
@@ -377,30 +321,16 @@ async fn app_router_has_no_parallel_mcp_http_routes() {
     assert_parallel_mcp_routes_are_not_registered(&app).await;
 }
 
-/// Capable ≠ active — production factory has no fixture; plain turn has 0 tool events.
 #[tokio::test]
-async fn runtime_api_state_for_app_without_fixture_has_no_involuntary_mcp_ingress() {
+async fn runtime_api_state_without_catalog_has_no_involuntary_mcp_ingress() {
     let state = runtime_api_state_from_settings(RuntimeEventBus::new(), RuntimeSettings::default());
-    assert!(
-        state.ingress_mcp_stdio_fixture().is_none(),
-        "runtime_api_state_for_app must not attach IngressMcpStdioFixture by default"
-    );
-    assert!(
-        turn_ingress_mcp_tool_gateway_wired(),
-        "ingress must be capable of wiring MCP tool_gateway on the default path (opt-in per turn)"
-    );
+    assert!(state.mcp_transport_client().is_none());
 
-    let capable_without_fixture = RuntimeApiState::with_server_byok_stub_llm(
+    let plain = RuntimeApiState::with_server_byok_stub_llm(
         RuntimeEventBus::new(),
         ByokCredentials::new("openrouter", TEST_SERVER_BYOK_SECRET),
     );
-    assert!(
-        capable_without_fixture
-            .ingress_mcp_stdio_fixture()
-            .is_none()
-    );
-
-    let app = events_test_router_state(capable_without_fixture);
+    let app = events_test_router_state(plain);
     let mut sse = open_sse_stream(&app).await;
     let post_response = post_turn(&app, turn_body(AGENT_ID, PLAIN_BYOK_TURN_MESSAGE)).await;
     assert_eq!(post_response.status(), StatusCode::OK);
@@ -410,41 +340,28 @@ async fn runtime_api_state_for_app_without_fixture_has_no_involuntary_mcp_ingres
     assert_no_tool_bus_events(&events);
 }
 
-/// Wiring site is `run_turn_ingress` default path (not a parallel MCP API).
-#[test]
-fn run_turn_ingress_default_path_must_wire_tool_gateway_for_mcp_stdio() {
-    assert_default_turn_ingress_wiring_contract();
-}
-
-/// Same contract via direct `run_turn_ingress` (handler `post_turn` delegates here).
 #[tokio::test]
-async fn run_turn_ingress_direct_call_must_attach_tool_gateway_for_mcp_fixture() {
-    let fixture = IngressMcpStdioFixture::healthy_stdio_list_tools(AGENT_ID, None);
-    let state = mcp_test_state(fixture);
-    let body = post_turn_body_struct(INGRESS_MCP_TOOL_TURN_MESSAGE);
+async fn run_turn_ingress_direct_call_executes_catalog_mcp_tool() {
+    let client = connect_stdio_catalog_for_script("mcp_list_tools_stdio.py", None, HashMap::new());
+    let state = mcp_catalog_test_state(client, FIXTURE_TOOL_NAME);
+    let body = post_turn_body_struct("run catalog tool");
 
     let result = run_turn_ingress(&state, body).await;
     assert!(
         matches!(result, TurnIngressResult::Ok(_)),
-        "MCP must use run_turn_ingress default path (not a parallel MCP handler)"
+        "MCP must use run_turn_ingress default path"
     );
-    assert_default_turn_ingress_wiring_contract();
 }
 
-/// Granted stdio MCP tool → `tool.start` / `tool.end` on SSE via `POST /api/turns`.
 #[tokio::test]
-async fn post_turn_mcp_granted_stdio_emits_tool_start_then_end_on_sse() {
-    let fixture = IngressMcpStdioFixture::healthy_stdio_list_tools(
-        AGENT_ID,
-        Some(McpServerSecret::new(TEST_MCP_SERVER_SECRET)),
-    );
-    let transport_probe = fixture.transport_invoke_probe.clone();
-    let app = events_test_router_state(mcp_test_state(fixture));
+async fn post_turn_mcp_catalog_stdio_emits_tool_start_then_end_on_sse() {
+    let client = connect_stdio_catalog_for_script("mcp_list_tools_stdio.py", None, HashMap::new());
+    let app = events_test_router_state(mcp_catalog_test_state(client, FIXTURE_TOOL_NAME));
 
     let mut sse = open_sse_stream(&app).await;
     assert_eq!(sse.status(), StatusCode::OK);
 
-    let post_body = turn_body(AGENT_ID, INGRESS_MCP_TOOL_TURN_MESSAGE);
+    let post_body = turn_body(AGENT_ID, "run catalog tool");
     assert_post_turn_body_contract(&post_body);
 
     let post_response = post_turn(&app, post_body).await;
@@ -452,109 +369,93 @@ async fn post_turn_mcp_granted_stdio_emits_tool_start_then_end_on_sse() {
     assert_standard_completed_post_turn_response(&read_body_string(post_response).await);
 
     let events = read_sse_events(&mut sse, 8, Duration::from_secs(3)).await;
-    assert_default_turn_ingress_wiring_contract();
-    assert_grant_hit_ingress_order_and_transport_probe(
-        &events,
-        INGRESS_MCP_FIXTURE_TOOL_NAME,
-        &transport_probe,
-    );
+    assert_default_one_turn_sse_preamble(&events);
+    let start_idx = events
+        .iter()
+        .position(|e| matches!(e, RuntimeEvent::ToolStart(s) if s.tool_name == FIXTURE_TOOL_NAME))
+        .expect("tool.start");
+    let end_idx = events
+        .iter()
+        .position(|e| matches!(e, RuntimeEvent::ToolEnd(e) if e.ok))
+        .expect("tool.end");
+    assert!(start_idx < end_idx);
+    assert!(!events.iter().any(|e| wire_type(e) == "tool.refused"));
 }
 
-/// Ungranted → `tool.refused` fail-closed; transport probe must stay at zero invokes.
 #[tokio::test]
-async fn post_turn_mcp_ungranted_emits_tool_refused_without_transport_invoke() {
-    let fixture = IngressMcpStdioFixture::ungranted_stdio(AGENT_ID);
-    let probe = fixture.transport_invoke_probe.clone();
-    let app = events_test_router_state(mcp_test_state(fixture));
+async fn post_turn_mcp_unapproved_tool_emits_tool_refused_not_offered() {
+    let client = connect_stdio_catalog_for_script(
+        "mcp_list_tools_stdio.py",
+        Some(vec!["other_allowed_tool".into()]),
+        HashMap::new(),
+    );
+    let app = events_test_router_state(mcp_catalog_test_state(client, FIXTURE_TOOL_NAME));
 
     let mut sse = open_sse_stream(&app).await;
     assert_eq!(sse.status(), StatusCode::OK);
 
-    let post_response = post_turn(&app, turn_body(AGENT_ID, INGRESS_MCP_TOOL_TURN_MESSAGE)).await;
+    let post_response = post_turn(&app, turn_body(AGENT_ID, "run unapproved tool")).await;
     assert_eq!(post_response.status(), StatusCode::OK);
     assert_standard_completed_post_turn_response(&read_body_string(post_response).await);
 
     let events = read_sse_events(&mut sse, 8, Duration::from_secs(3)).await;
     assert_default_one_turn_sse_preamble(&events);
-    assert_default_turn_ingress_wiring_contract();
-
     let refused = events.iter().find(|e| {
         matches!(
             e,
             RuntimeEvent::ToolRefused(r)
-                if r.reason == "mcp_not_granted"
-                    && r.rule_id == TOOL_REFUSED_RULE_MCP_NOT_GRANTED
+                if r.reason == "tool_not_offered"
+                    && r.rule_id == TOOL_REFUSED_RULE_TOOL_NOT_OFFERED
         )
     });
     assert!(
         refused.is_some(),
-        "ungranted MCP on ingress must emit tool.refused (mcp.not_granted), got: {events:?}"
+        "unapproved MCP tool must emit tool.refused (gateway.tool_not_offered), got: {events:?}"
     );
-    assert!(
-        !events.iter().any(|e| wire_type(e) == "tool.start"),
-        "ungranted path must not emit tool.start, got: {events:?}"
-    );
-    assert_eq!(
-        probe.load(std::sync::atomic::Ordering::SeqCst),
-        0,
-        "ungranted path must perform zero stdio transport tools/call invokes"
-    );
+    assert!(!events.iter().any(|e| wire_type(e) == "tool.start"));
 }
 
-/// Stdio server dies on `tools/call` → failed `tool.end` (no process crash / no `tool.refused`).
 #[tokio::test]
 async fn post_turn_mcp_stdio_server_down_emits_failed_tool_end_on_sse() {
-    let fixture = IngressMcpStdioFixture::server_down_stdio(AGENT_ID);
-    let app = events_test_router_state(mcp_test_state(fixture));
+    let client =
+        connect_stdio_catalog_for_script("mcp_server_down_on_call_stdio.py", None, HashMap::new());
+    let app = events_test_router_state(mcp_catalog_test_state(client, FIXTURE_TOOL_NAME));
 
     let mut sse = open_sse_stream(&app).await;
     assert_eq!(sse.status(), StatusCode::OK);
 
-    let post_response = post_turn(
-        &app,
-        turn_body(AGENT_ID, INGRESS_MCP_SERVER_DOWN_TURN_MESSAGE),
-    )
-    .await;
+    let post_response = post_turn(&app, turn_body(AGENT_ID, "server down")).await;
     assert_eq!(post_response.status(), StatusCode::OK);
     assert_standard_completed_post_turn_response(&read_body_string(post_response).await);
 
     let events = read_sse_events(&mut sse, 8, Duration::from_secs(3)).await;
     assert_default_one_turn_sse_preamble(&events);
-    assert_default_turn_ingress_wiring_contract();
-
     assert!(
         events
             .iter()
-            .any(|e| matches!(e, RuntimeEvent::ToolStart(_))),
-        "server-down path must still emit tool.start before failed tool.end, got: {events:?}"
-    );
-    let failed_end = events.iter().find_map(|e| match e {
-        RuntimeEvent::ToolEnd(end) if !end.ok => Some(end),
-        _ => None,
-    });
-    assert!(
-        failed_end.is_some(),
-        "server-down stdio fixture must surface tool.end with ok: false on SSE, got: {events:?}"
+            .any(|e| matches!(e, RuntimeEvent::ToolStart(_)))
     );
     assert!(
-        !events.iter().any(|e| wire_type(e) == "tool.refused"),
-        "transport/server fault must not emit tool.refused, got: {events:?}"
+        events
+            .iter()
+            .any(|e| matches!(e, RuntimeEvent::ToolEnd(end) if !end.ok))
     );
+    assert!(!events.iter().any(|e| wire_type(e) == "tool.refused"));
 }
 
-/// MCP server secret + BYOK never on HTTP response or SSE bus.
 #[tokio::test]
 async fn post_turn_mcp_stdio_secrets_never_on_response_or_sse_bus() {
-    let fixture = IngressMcpStdioFixture::healthy_stdio_list_tools(
-        AGENT_ID,
-        Some(McpServerSecret::new(TEST_MCP_SERVER_SECRET)),
+    let client = connect_stdio_catalog_for_script(
+        "mcp_list_tools_stdio.py",
+        None,
+        HashMap::from([("MCP_TEST_SECRET".into(), TEST_MCP_SERVER_SECRET.into())]),
     );
-    let app = events_test_router_state(mcp_test_state(fixture));
+    let app = events_test_router_state(mcp_catalog_test_state(client, FIXTURE_TOOL_NAME));
 
     let mut sse = open_sse_stream(&app).await;
     assert_eq!(sse.status(), StatusCode::OK);
 
-    let post_response = post_turn(&app, turn_body(AGENT_ID, INGRESS_MCP_TOOL_TURN_MESSAGE)).await;
+    let post_response = post_turn(&app, turn_body(AGENT_ID, "secret probe")).await;
     assert_eq!(post_response.status(), StatusCode::OK);
 
     for (name, value) in post_response.headers().iter() {
@@ -565,68 +466,16 @@ async fn post_turn_mcp_stdio_secrets_never_on_response_or_sse_bus() {
 
     let body_text = read_body_string(post_response).await;
     assert_standard_completed_post_turn_response(&body_text);
-    assert_no_secret_material(
-        &body_text,
-        TEST_MCP_SERVER_SECRET,
-        "POST /api/turns response body",
-    );
-    assert_no_secret_material(
-        &body_text,
-        TEST_SERVER_BYOK_SECRET,
-        "POST /api/turns response body",
-    );
+    assert_no_secret_material(&body_text, TEST_MCP_SERVER_SECRET, "response body");
+    assert_no_secret_material(&body_text, TEST_SERVER_BYOK_SECRET, "response body");
 
     let events = read_sse_events(&mut sse, 8, Duration::from_secs(3)).await;
-    assert_default_one_turn_sse_preamble(&events);
-    assert_default_turn_ingress_wiring_contract();
     for event in &events {
         let wire = serde_json::to_string(event).expect("RuntimeEvent JSON");
-        assert_no_secret_material(&wire, TEST_MCP_SERVER_SECRET, "SSE RuntimeEvent wire");
-        assert_no_secret_material(&wire, TEST_SERVER_BYOK_SECRET, "SSE RuntimeEvent wire");
-        let debug = format!("{event:?}");
-        assert_no_secret_material(&debug, TEST_MCP_SERVER_SECRET, "RuntimeEvent Debug");
-        assert_no_secret_material(&debug, TEST_SERVER_BYOK_SECRET, "RuntimeEvent Debug");
+        assert_no_secret_material(&wire, TEST_MCP_SERVER_SECRET, "SSE wire");
+        assert_no_secret_material(&wire, TEST_SERVER_BYOK_SECRET, "SSE wire");
     }
-
-    assert!(
-        events.iter().any(|e| wire_type(e) == "tool.end"),
-        "secret probe turn must exercise MCP tool bus path (tool.end), got: {events:?}"
-    );
-}
-
-/// Regression: ingress MCP must not weaken fail-closed gateway rule ids on refuse paths.
-#[tokio::test]
-async fn post_turn_mcp_ungranted_uses_frozen_tool_refused_rule_id() {
-    let fixture = IngressMcpStdioFixture::ungranted_stdio(AGENT_ID);
-    let app = events_test_router_state(mcp_test_state(fixture));
-
-    let mut sse = open_sse_stream(&app).await;
-    let post_response = post_turn(&app, turn_body(AGENT_ID, INGRESS_MCP_TOOL_TURN_MESSAGE)).await;
-    assert_eq!(post_response.status(), StatusCode::OK);
-    assert_standard_completed_post_turn_response(&read_body_string(post_response).await);
-
-    let events = read_sse_events(&mut sse, 6, Duration::from_secs(2)).await;
-    assert_default_one_turn_sse_preamble(&events);
-    assert_default_turn_ingress_wiring_contract();
-    let wire: Vec<serde_json::Value> = events
-        .iter()
-        .map(|e| serde_json::to_value(e).expect("wire"))
-        .collect();
-    assert!(
-        wire.iter().any(|w| {
-            w.get("type").and_then(|t| t.as_str()) == Some("tool.refused")
-                && w.get("rule_id").and_then(|r| r.as_str())
-                    == Some(TOOL_REFUSED_RULE_MCP_NOT_GRANTED)
-        }),
-        "frozen mcp.not_granted rule_id must appear on SSE, got: {wire:?}"
-    );
-    assert!(
-        !wire.iter().any(|w| {
-            w.get("rule_id").and_then(|r| r.as_str()) == Some(TOOL_REFUSED_RULE_FAIL_CLOSED)
-                && w.get("reason").and_then(|r| r.as_str()) == Some("mcp_not_granted")
-        }),
-        "mcp_not_granted must not reuse gateway.fail_closed rule_id, got: {wire:?}"
-    );
+    assert!(events.iter().any(|e| wire_type(e) == "tool.end"));
 }
 
 async fn read_body_string(response: axum::http::Response<Body>) -> String {

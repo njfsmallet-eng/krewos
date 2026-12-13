@@ -54,6 +54,11 @@ impl ShellQuery {
     }
 }
 
+enum BootstrapSkillTarget {
+    Agent(String),
+    Circle(Vec<(String, String)>),
+}
+
 pub(crate) async fn try_load_shell_bootstrap(
     state: &RuntimeApiState,
     query: &ShellQuery,
@@ -64,20 +69,28 @@ pub(crate) async fn try_load_shell_bootstrap(
     let before = query.before.clone();
     let workspace_root = state.workspace_root().to_path_buf();
     let now_ms = unix_millis(state.clock().now());
-    state
+    let (mut bootstrap, skill_target) = state
         .call_store(move |store| {
-            let mut bootstrap = load_from_store(
-                store,
-                &snapshot,
-                requested,
-                before.as_deref(),
-                &workspace_root,
-                now_ms,
-            )?;
+            let (mut bootstrap, skill_target) =
+                load_from_store(store, &snapshot, requested, before.as_deref(), now_ms)?;
             bootstrap.notice = notice;
-            Ok(bootstrap)
+            Ok((bootstrap, skill_target))
+        })
+        .await?;
+    if let Some(target) = skill_target
+        && let Ok(skills) = tokio::task::spawn_blocking(move || match target {
+            BootstrapSkillTarget::Agent(agent_id) => {
+                crate::skills::discover_agent_composer_skills(&workspace_root, &agent_id)
+            }
+            BootstrapSkillTarget::Circle(member_pairs) => {
+                crate::skills::discover_circle_composer_skills(&workspace_root, &member_pairs)
+            }
         })
         .await
+    {
+        bootstrap.skills = skills;
+    }
+    Ok(bootstrap)
 }
 
 pub(crate) async fn load_shell_bootstrap_async(
@@ -229,9 +242,8 @@ fn load_from_store(
     snapshot: &PresenceSnapshot,
     requested: CosmosView,
     before: Option<&str>,
-    workspace_root: &std::path::Path,
     _now_ms: i64,
-) -> Result<ShellBootstrap, StoreError> {
+) -> Result<(ShellBootstrap, Option<BootstrapSkillTarget>), StoreError> {
     let raw_agents = store.list_agents()?;
     let mut agents = Vec::with_capacity(raw_agents.len());
     for agent in raw_agents {
@@ -271,8 +283,8 @@ fn load_from_store(
         CosmosView::Field | CosmosView::Intimate(_) | CosmosView::Circle(_) => CosmosView::Field,
     };
 
-    let (transcript, older_cursor, whispers, live, skills, active_thread_id) = match &view {
-        CosmosView::Field => (Vec::new(), None, Vec::new(), Vec::new(), Vec::new(), None),
+    let (transcript, older_cursor, whispers, live, skill_target, active_thread_id) = match &view {
+        CosmosView::Field => (Vec::new(), None, Vec::new(), Vec::new(), None, None),
         CosmosView::Intimate(agent_id) => {
             let dm = store.agent_dm_thread(agent_id)?;
             let (transcript, older_cursor) = match &dm {
@@ -283,9 +295,14 @@ fn load_from_store(
             let live = live_turns(&agents, snapshot, |id, thread| {
                 id == agent_id && (thread.is_none() || thread == dm_id.as_deref())
             });
-            let skills =
-                crate::skills::discover_agent_composer_skills(workspace_root, agent_id.as_str());
-            (transcript, older_cursor, Vec::new(), live, skills, dm_id)
+            (
+                transcript,
+                older_cursor,
+                Vec::new(),
+                live,
+                Some(BootstrapSkillTarget::Agent(agent_id.clone())),
+                dm_id,
+            )
         }
         CosmosView::Circle(thread_id) => {
             let (transcript, older_cursor) = transcript_rows(store, thread_id, None, before)?;
@@ -331,14 +348,12 @@ fn load_from_store(
                         .collect()
                 })
                 .unwrap_or_default();
-            let skills =
-                crate::skills::discover_circle_composer_skills(workspace_root, &member_pairs);
             (
                 transcript,
                 older_cursor,
                 whispers,
                 live,
-                skills,
+                Some(BootstrapSkillTarget::Circle(member_pairs)),
                 Some(thread_id.clone()),
             )
         }
@@ -572,32 +587,35 @@ fn load_from_store(
         None => Vec::new(),
     };
 
-    Ok(ShellBootstrap {
-        view,
-        agents,
-        presence,
-        live,
-        circles,
-        transcript,
-        whispers,
-        notice: None,
-        event_cursor,
-        older_cursor,
-        skills,
-        active_routines_count,
-        running_routines_count,
-        routines_hue,
-        pending_secret_requests,
-        vault_secrets_count,
-        pending_vault_requests_count,
-        vault_hue,
-        active_thread_id,
-        pending_approval_requests,
-        pending_approvals_count,
-        permissions_hue,
-        recent_workspace_edits,
-        active_working_plans,
-    })
+    Ok((
+        ShellBootstrap {
+            view,
+            agents,
+            presence,
+            live,
+            circles,
+            transcript,
+            whispers,
+            notice: None,
+            event_cursor,
+            older_cursor,
+            skills: Vec::new(),
+            active_routines_count,
+            running_routines_count,
+            routines_hue,
+            pending_secret_requests,
+            vault_secrets_count,
+            pending_vault_requests_count,
+            vault_hue,
+            active_thread_id,
+            pending_approval_requests,
+            pending_approvals_count,
+            permissions_hue,
+            recent_workspace_edits,
+            active_working_plans,
+        },
+        skill_target,
+    ))
 }
 
 /// Agents at work for the view, one line each, in roster order: thinking, running a tool, or

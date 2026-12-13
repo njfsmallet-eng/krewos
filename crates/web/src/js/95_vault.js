@@ -43,6 +43,25 @@
     }
   }
 
+  function wipeVaultFormSecrets(dialog) {
+    if (!dialog) return;
+    const form = $("[data-vault-form]", dialog);
+    if (!form) return;
+    const idInput = $("[data-vault-form-id]", form);
+    const nameInput = $("[data-vault-input-name]", form);
+    const valueInput = $("[data-vault-input-value]", form);
+    const descInput = $("[data-vault-input-description]", form);
+    if (idInput) idInput.value = "";
+    if (nameInput) nameInput.value = "";
+    if (valueInput) {
+      valueInput.value = "";
+      valueInput.setAttribute("data-vault-masked", "true");
+    }
+    if (descInput) descInput.value = "";
+    const revealBtn = $("[data-vault-toggle-visibility]", form);
+    if (revealBtn) revealBtn.removeAttribute("data-chosen");
+  }
+
   function fillVaultForm(dialog, prefill) {
     const form = $("[data-vault-form]", dialog);
     if (!form) return;
@@ -90,6 +109,7 @@
     const apiPath = consoleEl?.getAttribute("data-vault-api-path") || "/api/vault";
     const reply = await getJson(`${apiPath}/${encodeURIComponent(secretId)}`);
     if (!reply.ok || !reply.json || !reply.json.secret) return;
+    if (!dialog.open) return;
     const form = $("[data-vault-form]", dialog);
     if (!form) return;
     const currentId = $("[data-vault-form-id]", form)?.value || "";
@@ -141,7 +161,9 @@
 
   function closeVaultModal(moveFocus = true) {
     const dialog = vaultDialog();
-    if (!dialog || !dialog.open) return;
+    if (!dialog) return;
+    wipeVaultFormSecrets(dialog);
+    if (!dialog.open) return;
     if (typeof dialog.close === "function") dialog.close();
     else dialog.removeAttribute("open");
     if (typeof syncOrbitPause === "function") syncOrbitPause();
@@ -251,11 +273,28 @@
   }
 
   function wireVault() {
+    if (wireVault.wired) return;
+    wireVault.wired = true;
+
+    const blockMaskedClipboard = (event) => {
+      const target = event.target;
+      if (
+        target instanceof Element &&
+        target.matches('input[data-vault-masked="true"]')
+      ) {
+        event.preventDefault();
+      }
+    };
+    document.addEventListener("copy", blockMaskedClipboard);
+    document.addEventListener("cut", blockMaskedClipboard);
+
     document.addEventListener(
       "close",
       (event) => {
         if (event.target instanceof Element && event.target.matches("[data-vault-dialog]")) {
+          wipeVaultFormSecrets(event.target);
           $("[data-circles-vault]")?.removeAttribute("data-tool-open");
+          if (typeof syncOrbitPause === "function") syncOrbitPause();
           focusComposerMessage();
         }
       },

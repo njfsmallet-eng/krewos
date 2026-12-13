@@ -11,17 +11,35 @@ pub const AGENT_MEMORY_MAX_CHARS: usize = 8_000;
 /// System message prefix when non-empty agent memory is compiled into the turn.
 pub const AGENT_MEMORY_SYSTEM_PREFIX: &str = "Agent memory:\n";
 
+fn is_valid_memory_agent_id(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 128
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 /// On-disk path relative to data dir: `agents/<agent_id>/MEMORY.md`.
 pub fn agent_memory_file_path(agent_id: &str) -> PathBuf {
+    let trimmed = agent_id.trim();
+    let safe_id = if is_valid_memory_agent_id(trimmed) {
+        trimmed
+    } else {
+        "_invalid"
+    };
     app_data_dir_from_env()
         .join("agents")
-        .join(agent_id.trim())
+        .join(safe_id)
         .join("MEMORY.md")
 }
 
 /// Load agent memory from disk; missing/unreadable → empty. Long files are prefix-kept at [`AGENT_MEMORY_MAX_CHARS`].
 pub fn load_agent_memory(agent_id: &str) -> String {
-    let path = agent_memory_file_path(agent_id);
+    let trimmed = agent_id.trim();
+    if !is_valid_memory_agent_id(trimmed) {
+        return String::new();
+    }
+    let path = agent_memory_file_path(trimmed);
     let raw = std::fs::read_to_string(&path).unwrap_or_default();
     truncate_to_max_chars(&raw, AGENT_MEMORY_MAX_CHARS)
 }
@@ -34,7 +52,14 @@ pub fn agent_memory_system_content(memory: &str) -> String {
 /// Atomic full replace of `MEMORY.md` for `agent_id` (write temp → rename).
 /// Used for the generated ledger export (and to seed legacy files in tests).
 pub fn write_agent_memory(agent_id: &str, content: &str) -> std::io::Result<()> {
-    let path = agent_memory_file_path(agent_id);
+    let trimmed = agent_id.trim();
+    if !is_valid_memory_agent_id(trimmed) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid agent id for memory file",
+        ));
+    }
+    let path = agent_memory_file_path(trimmed);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -52,7 +77,7 @@ pub fn write_agent_memory(agent_id: &str, content: &str) -> std::io::Result<()> 
 /// Remove `agents/<agent_id>/` (memory export) once the agent is deleted; missing is fine.
 pub(crate) fn remove_agent_data_dir(agent_id: &str) -> std::io::Result<()> {
     let trimmed = agent_id.trim();
-    if trimmed.is_empty() || trimmed.contains(['/', '\\']) || trimmed.starts_with('.') {
+    if !is_valid_memory_agent_id(trimmed) {
         return Ok(());
     }
     let dir = app_data_dir_from_env().join("agents").join(trimmed);

@@ -172,20 +172,6 @@ impl SqliteStore {
         rows.into_iter().map(job_from_row).collect()
     }
 
-    /// Earliest due time among schedulable pending jobs (worker sleep target).
-    pub fn next_dream_job_due_at_ms(&self) -> Result<Option<i64>, StoreError> {
-        self.conn
-            .query_row(
-                &format!(
-                    "SELECT MIN(due_at_ms) FROM agent_dream_job
-                     WHERE status = 'pending' AND {NO_PENDING_INTERACTIVE_CARD}"
-                ),
-                [],
-                |row| row.get::<_, Option<i64>>(0),
-            )
-            .map_err(map_sqlite_error)
-    }
-
     /// Mark a pending job running; `None` when it is no longer pending (claimed or removed) or its
     /// agent now awaits an interactive card.
     pub fn claim_dream_job(&self, agent: &AgentId) -> Result<Option<ClaimedDreamJob>, StoreError> {

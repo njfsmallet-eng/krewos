@@ -27,7 +27,6 @@ use axum::{
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use hyper_util::rt::TokioIo;
-use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::browser_stream::protocol::{
@@ -177,84 +176,6 @@ pub fn encode_xauthority_wild_cookie(display_number: &str, cookie: &[u8; 16]) ->
     out.extend_from_slice(&16u16.to_be_bytes());
     out.extend_from_slice(cookie);
     out
-}
-
-/// Normalize a Chromium `Default/Preferences` JSON payload for dark mode, download directory,
-/// and clean crash-recovery state (replacing external `jq` shell invocations).
-pub fn normalize_chromium_preferences_json(
-    existing_raw: Option<&str>,
-    download_dir: &str,
-) -> String {
-    let mut obj = existing_raw
-        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-        .and_then(|val| match val {
-            Value::Object(map) => Some(map),
-            _ => None,
-        })
-        .unwrap_or_default();
-    let browser = obj
-        .entry("browser")
-        .or_insert_with(|| json!({}))
-        .as_object_mut();
-    if let Some(browser_obj) = browser {
-        browser_obj.remove("window_placement");
-        browser_obj.insert("custom_chrome_frame".into(), json!(false));
-        let theme = browser_obj
-            .entry("theme")
-            .or_insert_with(|| json!({}))
-            .as_object_mut();
-        if let Some(theme_obj) = theme {
-            theme_obj.insert("color_scheme".into(), json!(2));
-            theme_obj.insert("color_scheme2".into(), json!(2));
-            theme_obj.insert("is_grayscale".into(), json!(true));
-        }
-    }
-
-    if let Some(ext_obj) = obj
-        .entry("extensions")
-        .or_insert_with(|| json!({}))
-        .as_object_mut()
-        && let Some(theme_obj) = ext_obj
-            .entry("theme")
-            .or_insert_with(|| json!({}))
-            .as_object_mut()
-    {
-        theme_obj.insert("system_theme".into(), json!(0));
-    }
-
-    if let Some(dl_obj) = obj
-        .entry("download")
-        .or_insert_with(|| json!({}))
-        .as_object_mut()
-    {
-        dl_obj.insert("default_directory".into(), json!(download_dir));
-        dl_obj.insert("prompt_for_download".into(), json!(false));
-    }
-
-    if let Some(sf_obj) = obj
-        .entry("savefile")
-        .or_insert_with(|| json!({}))
-        .as_object_mut()
-    {
-        sf_obj.insert("default_directory".into(), json!(download_dir));
-    }
-
-    if let Some(prof_obj) = obj
-        .entry("profile")
-        .or_insert_with(|| json!({}))
-        .as_object_mut()
-    {
-        prof_obj.insert("exit_type".into(), json!("Normal"));
-        prof_obj.insert("exited_cleanly".into(), json!(true));
-    }
-
-    obj.insert("exit_type".into(), json!("Normal"));
-    obj.insert("exited_cleanly".into(), json!(true));
-
-    let mut serialized =
-        serde_json::to_string(&Value::Object(obj)).unwrap_or_else(|_| "{}".to_string());
-    serialized.push('\n');
-    serialized
 }
 
 fn is_safe_tls_hostname(candidate: &str) -> bool {
@@ -432,6 +353,8 @@ pub fn websocket_accept_key(sec_websocket_key: &str) -> String {
     BASE64_STANDARD.encode(sha1_digest(&input))
 }
 
+/// Full-duplex WebSocket proxy to the internal browser stream daemon.
+/// Managed Chromium runs with `custom_chrome_frame` disabled so the full viewport aligns with the stage.
 async fn get_browser_stream(mut request: Request) -> Response {
     let is_upgrade = request
         .headers()
@@ -451,6 +374,10 @@ async fn get_browser_stream(mut request: Request) -> Response {
     }
 
     let accept = websocket_accept_key(&ws_key);
+    let session = request
+        .extensions()
+        .get::<crate::auth::VerifiedSessionHandle>()
+        .cloned();
     let on_upgrade = hyper::upgrade::on(&mut request);
 
     tokio::spawn(async move {
@@ -465,7 +392,7 @@ async fn get_browser_stream(mut request: Request) -> Response {
         {
             if let Ok(stream_tcp) = tokio::net::TcpStream::connect(&trimmed).await {
                 let _ = stream_tcp.set_nodelay(true);
-                let _ = bridge_websocket_and_framed_stream(ws_io, stream_tcp).await;
+                bridge_ws_with_session(ws_io, stream_tcp, session).await;
             }
         } else {
             #[cfg(unix)]
@@ -476,11 +403,11 @@ async fn get_browser_stream(mut request: Request) -> Response {
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| DEFAULT_BROWSER_STREAM_SOCKET.to_string());
                 if let Ok(stream_unix) = tokio::net::UnixStream::connect(&sock_path).await {
-                    let _ = bridge_websocket_and_framed_stream(ws_io, stream_unix).await;
+                    bridge_ws_with_session(ws_io, stream_unix, session).await;
                 }
             }
             #[cfg(not(unix))]
-            let _ = ws_io;
+            let _ = (ws_io, session);
         }
     });
 
@@ -491,6 +418,36 @@ async fn get_browser_stream(mut request: Request) -> Response {
         .header(header::SEC_WEBSOCKET_ACCEPT, accept)
         .body(Body::empty())
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+async fn bridge_ws_with_session<W, S>(
+    ws_io: W,
+    ipc_stream: S,
+    session: Option<crate::auth::VerifiedSessionHandle>,
+) where
+    W: AsyncRead + AsyncWrite + Unpin,
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let Some(session) = session else {
+        let _ = bridge_websocket_and_framed_stream(ws_io, ipc_stream).await;
+        return;
+    };
+    let mut interval = tokio::time::interval_at(
+        tokio::time::Instant::now() + std::time::Duration::from_secs(30),
+        std::time::Duration::from_secs(30),
+    );
+    let bridge = bridge_websocket_and_framed_stream(ws_io, ipc_stream);
+    tokio::pin!(bridge);
+    loop {
+        tokio::select! {
+            _ = &mut bridge => break,
+            _ = interval.tick() => {
+                if !session.is_valid().await {
+                    break;
+                }
+            }
+        }
+    }
 }
 
 /// Full-duplex, cancel-safe RFC 6455 binary WebSocket <-> length-prefixed browser stream bridge.
@@ -927,8 +884,10 @@ mod unix_supervisor {
                 "-subj",
                 "/CN=KrewOS Proxy CA/O=KrewOS",
             ])?;
-            let _ = std::fs::set_permissions(&ca_key, std::fs::Permissions::from_mode(0o600));
-            let _ = std::fs::set_permissions(&ca_crt, std::fs::Permissions::from_mode(0o644));
+            std::fs::set_permissions(&ca_key, std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| format!("failed to set permissions on {}: {e}", ca_key.display()))?;
+            std::fs::set_permissions(&ca_crt, std::fs::Permissions::from_mode(0o644))
+                .map_err(|e| format!("failed to set permissions on {}: {e}", ca_crt.display()))?;
         }
 
         let current_san = std::fs::read_to_string(&san_file).unwrap_or_default();
@@ -984,7 +943,8 @@ mod unix_supervisor {
         write_file_owner_mode(&ext, ext_contents.as_bytes(), 0, 0, 0o600)?;
 
         let mut serial_bytes = [0u8; 16];
-        let _ = getrandom::getrandom(&mut serial_bytes);
+        getrandom::getrandom(&mut serial_bytes)
+            .map_err(|e| format!("failed to generate TLS certificate serial number: {e}"))?;
         serial_bytes[0] &= 0x7f;
         serial_bytes[0] |= 0x01;
         let serial_hex: String = serial_bytes.iter().map(|b| format!("{b:02x}")).collect();
@@ -1020,8 +980,10 @@ mod unix_supervisor {
 
         write_file_owner_mode(&fullchain, &chain, 0, 0, 0o644)?;
         write_file_owner_mode(&san_file, expected_san.as_bytes(), 0, 0, 0o600)?;
-        let _ = std::fs::set_permissions(&server_key, std::fs::Permissions::from_mode(0o600));
-        let _ = std::fs::set_permissions(&server_crt, std::fs::Permissions::from_mode(0o644));
+        std::fs::set_permissions(&server_key, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("failed to set permissions on {}: {e}", server_key.display()))?;
+        std::fs::set_permissions(&server_crt, std::fs::Permissions::from_mode(0o644))
+            .map_err(|e| format!("failed to set permissions on {}: {e}", server_crt.display()))?;
         Ok(())
     }
 
@@ -1544,42 +1506,6 @@ mod tests {
         assert_eq!(&encoded[10..28], b"MIT-MAGIC-COOKIE-1");
         assert_eq!(&encoded[28..30], &[0x00, 16]);
         assert_eq!(&encoded[30..46], &cookie);
-    }
-
-    #[test]
-    fn normalize_chromium_preferences_enforces_dark_mode_and_download_dir() {
-        let input = r#"{
-            "browser": {
-                "window_placement": { "top": 10 },
-                "custom_flag": true
-            },
-            "profile": {
-                "exit_type": "Crashed",
-                "exited_cleanly": false
-            }
-        }"#;
-        let out = normalize_chromium_preferences_json(Some(input), "/workspace/downloads");
-        let parsed: Value = serde_json::from_str(&out).expect("valid JSON");
-        assert!(parsed["browser"]["window_placement"].is_null());
-        assert_eq!(parsed["browser"]["custom_flag"], json!(true));
-        assert_eq!(parsed["browser"]["theme"]["color_scheme"], json!(2));
-        assert_eq!(parsed["browser"]["theme"]["color_scheme2"], json!(2));
-        assert_eq!(parsed["browser"]["theme"]["is_grayscale"], json!(true));
-        assert_eq!(parsed["browser"]["custom_chrome_frame"], json!(false));
-        assert_eq!(parsed["extensions"]["theme"]["system_theme"], json!(0));
-        assert_eq!(
-            parsed["download"]["default_directory"],
-            json!("/workspace/downloads")
-        );
-        assert_eq!(parsed["download"]["prompt_for_download"], json!(false));
-        assert_eq!(
-            parsed["savefile"]["default_directory"],
-            json!("/workspace/downloads")
-        );
-        assert_eq!(parsed["profile"]["exit_type"], json!("Normal"));
-        assert_eq!(parsed["profile"]["exited_cleanly"], json!(true));
-        assert_eq!(parsed["exit_type"], json!("Normal"));
-        assert_eq!(parsed["exited_cleanly"], json!(true));
     }
 
     #[test]

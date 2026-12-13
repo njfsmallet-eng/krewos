@@ -59,16 +59,21 @@ impl CronSpec {
         }
         let (minutes, _) = parse_cron_field(fields[0], 0, 59, CronFieldNames::None)?;
         let (hours, _) = parse_cron_field(fields[1], 0, 23, CronFieldNames::None)?;
-        let (doms, dom_unrestricted) = parse_cron_field(fields[2], 1, 31, CronFieldNames::None)?;
+        let (doms, dom_wildcard) = parse_cron_field(fields[2], 1, 31, CronFieldNames::None)?;
         let (months, _) = parse_cron_field(fields[3], 1, 12, CronFieldNames::Months)?;
-        let (raw_dows, dow_unrestricted) =
-            parse_cron_field(fields[4], 0, 7, CronFieldNames::Weekdays)?;
+        let (raw_dows, dow_wildcard) = parse_cron_field(fields[4], 0, 7, CronFieldNames::Weekdays)?;
+
+        // Treat full-range spans (`1-31` and `0-6`) as unrestricted, matching `*`.
+        const ALL_DOM_MASK: u64 = ((1u64 << 32) - 1) ^ 1;
+        const ALL_DOW_MASK: u8 = 0b0111_1111;
+        let dom_unrestricted = dom_wildcard || doms == ALL_DOM_MASK;
 
         // Map 7 (Sunday) to bit 0.
-        let mut dows = (raw_dows & 0b0111_1111) as u8;
+        let mut dows = (raw_dows & u64::from(ALL_DOW_MASK)) as u8;
         if (raw_dows & (1 << 7)) != 0 {
             dows |= 1 << 0;
         }
+        let dow_unrestricted = dow_wildcard || dows == ALL_DOW_MASK;
 
         // Reject impossible calendar combinations like Feb 30/31 or Apr 31 when dom is restricted.
         if !dom_unrestricted
@@ -645,4 +650,18 @@ pub fn format_utc_timestamp_short(ms: i64) -> String {
     let minute = rem_min % 60;
     let (year, month, day) = civil_from_days(days);
     format!("{year:04}-{month:02}-{day:02} · {hour:02}:{minute:02} UTC")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CronSpec;
+
+    #[test]
+    fn cron_rejects_impossible_calendar_dates_even_with_full_weekday_range() {
+        assert!(CronSpec::parse("0 0 30 2 *").is_err());
+        assert!(CronSpec::parse("0 0 31 2 0-6").is_err());
+        assert!(CronSpec::parse("0 0 31 4 0-6").is_err());
+        // Full 1-31 span behaves like `*` and combines via intersection rather than failing.
+        assert!(CronSpec::parse("0 0 1-31 2 1").is_ok());
+    }
 }

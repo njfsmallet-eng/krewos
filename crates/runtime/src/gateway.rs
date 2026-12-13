@@ -1,6 +1,5 @@
 //! Tool gateway: decide → audit → execute (fail-closed).
 
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use krewos_events::{
@@ -19,7 +18,6 @@ use crate::agent_peer_pm::{
 };
 use crate::agent_silence::{STAY_SILENT_TOOL_NAME, stay_silent_reason_from_arguments};
 use crate::group_turn_orchestrator::{HopDepth, PriorityPmSent};
-use crate::mcp_grants::{McpGrantTable, McpToolTarget};
 use crate::mcp_transport::{
     McpInvokeOutcome, McpTransportClient, McpTransportError, StdioWakeToken,
 };
@@ -30,7 +28,6 @@ use crate::shell_exec::{
 use crate::store::{SqliteStore, StoreError};
 use crate::store_service::SqliteService;
 use crate::tool_call_bus::ToolCallEndGuard;
-use crate::tool_worker::{IsolationConfig, run_isolated_tool};
 use crate::turn_limits::PeerPmMaxHopDepth;
 
 /// Incoming tool invocation from the agent loop (no decision attached).
@@ -72,12 +69,6 @@ pub struct GatewayTrace {
     /// `true` only when audit completed before refuse (deny path ordering).
     pub audit_before_refuse: bool,
     pub executed: bool,
-    /// `true` when an isolated worker run was attempted for the last allow-path call.
-    pub worker_isolation_attempted: bool,
-    /// `true` when audit completed before the isolated worker attempt (allow + isolation).
-    pub audit_before_worker_isolation: bool,
-    /// `true` only when the tool body ran in a separate child process.
-    pub child_process_isolated: bool,
 }
 
 /// Async callback that re-compiles the base prompt context from the store before a subsequent
@@ -762,78 +753,6 @@ impl Gateway {
         })
     }
 
-    /// MCP tool path: decide → audit → grant check → execute or refuse (fail-closed).
-    #[allow(clippy::too_many_arguments)]
-    pub async fn handle_mcp_tool_call_with_live(
-        &mut self,
-        request: ToolCallRequest,
-        target: &McpToolTarget,
-        grants: &McpGrantTable,
-        decision: Option<ToolDecision>,
-        isolation: Option<&IsolationConfig>,
-        mcp_transport: Option<&McpTransportClient>,
-        transport_invoke_probe: Option<&AtomicUsize>,
-        call_timeout_max: Option<Duration>,
-        stdio_wake: Option<StdioWakeToken>,
-        live: &mut Option<&mut ToolCallEndGuard>,
-    ) -> GatewayOutcome {
-        let approved = match self.approve_mcp_call(
-            request,
-            decision,
-            Some((target, grants)),
-            McpRoute::Granted,
-        ) {
-            McpApproval::Approved(approved) => approved,
-            McpApproval::Refused(refused) => return refused,
-        };
-        let Some(client) = mcp_transport else {
-            if isolation.is_some() {
-                return self.finish_allow_path(approved.request, isolation, live);
-            }
-            return self.finish_mcp_transport_unavailable(approved.request, live);
-        };
-        self.begin_tool_execution(&approved.request, live);
-        let result = client
-            .invoke_tool_for_agent(
-                Some(target.agent_id.as_str()),
-                &approved.request,
-                call_timeout_max,
-                stdio_wake,
-            )
-            .await;
-        self.finish_mcp_call(approved, result, transport_invoke_probe, live)
-    }
-
-    /// MCP tool path without a live bus guard (unit tests and direct gateway callers).
-    #[allow(clippy::too_many_arguments)]
-    pub async fn handle_mcp_tool_call(
-        &mut self,
-        request: ToolCallRequest,
-        target: &McpToolTarget,
-        grants: &McpGrantTable,
-        decision: Option<ToolDecision>,
-        isolation: Option<&IsolationConfig>,
-        mcp_transport: Option<&McpTransportClient>,
-        transport_invoke_probe: Option<&AtomicUsize>,
-        call_timeout_max: Option<Duration>,
-        stdio_wake: Option<StdioWakeToken>,
-    ) -> GatewayOutcome {
-        let mut live = None;
-        self.handle_mcp_tool_call_with_live(
-            request,
-            target,
-            grants,
-            decision,
-            isolation,
-            mcp_transport,
-            transport_invoke_probe,
-            call_timeout_max,
-            stdio_wake,
-            &mut live,
-        )
-        .await
-    }
-
     /// Shared MCP catalog path (no per-agent grant table).
     #[allow(clippy::too_many_arguments)]
     pub async fn handle_shared_mcp_tool_call_with_live(
@@ -841,7 +760,6 @@ impl Gateway {
         request: ToolCallRequest,
         client: &McpTransportClient,
         decision: Option<ToolDecision>,
-        transport_invoke_probe: Option<&AtomicUsize>,
         call_timeout_max: Option<Duration>,
         stdio_wake: Option<StdioWakeToken>,
         live: &mut Option<&mut ToolCallEndGuard>,
@@ -851,7 +769,6 @@ impl Gateway {
             None,
             client,
             decision,
-            transport_invoke_probe,
             call_timeout_max,
             stdio_wake,
             live,
@@ -867,12 +784,11 @@ impl Gateway {
         acting_agent_id: Option<&str>,
         client: &McpTransportClient,
         decision: Option<ToolDecision>,
-        transport_invoke_probe: Option<&AtomicUsize>,
         call_timeout_max: Option<Duration>,
         stdio_wake: Option<StdioWakeToken>,
         live: &mut Option<&mut ToolCallEndGuard>,
     ) -> GatewayOutcome {
-        let approved = match self.approve_mcp_call(request, decision, None, McpRoute::Shared) {
+        let approved = match self.approve_mcp_call(request, decision) {
             McpApproval::Approved(approved) => approved,
             McpApproval::Refused(refused) => return refused,
         };
@@ -885,29 +801,7 @@ impl Gateway {
                 stdio_wake,
             )
             .await;
-        self.finish_mcp_call(approved, result, transport_invoke_probe, live)
-    }
-
-    pub async fn handle_shared_mcp_tool_call(
-        &mut self,
-        request: ToolCallRequest,
-        client: &McpTransportClient,
-        decision: Option<ToolDecision>,
-        transport_invoke_probe: Option<&AtomicUsize>,
-        call_timeout_max: Option<Duration>,
-        stdio_wake: Option<StdioWakeToken>,
-    ) -> GatewayOutcome {
-        let mut live = None;
-        self.handle_shared_mcp_tool_call_with_live(
-            request,
-            client,
-            decision,
-            transport_invoke_probe,
-            call_timeout_max,
-            stdio_wake,
-            &mut live,
-        )
-        .await
+        self.finish_mcp_call(approved, result, live)
     }
 
     /// Sync policy half of an MCP call; only an approved call may reach the transport.
@@ -915,8 +809,6 @@ impl Gateway {
         &mut self,
         request: ToolCallRequest,
         decision: Option<ToolDecision>,
-        grant: Option<(&McpToolTarget, &McpGrantTable)>,
-        route: McpRoute,
     ) -> McpApproval {
         clear_gateway_call_batch(self);
         self.trace = GatewayTrace::default();
@@ -941,17 +833,7 @@ impl Gateway {
             });
         }
 
-        if let Some((target, grants)) = grant
-            && !grants.is_granted(
-                target.agent_id.as_str(),
-                target.server_id.as_str(),
-                request.tool_name.as_str(),
-            )
-        {
-            return McpApproval::Refused(self.refuse_mcp_not_granted(&request));
-        }
-
-        McpApproval::Approved(McpCallApproved { request, route })
+        McpApproval::Approved(McpCallApproved { request })
     }
 
     fn refuse_mcp_not_granted(&mut self, request: &ToolCallRequest) -> GatewayOutcome {
@@ -969,31 +851,19 @@ impl Gateway {
         &mut self,
         approved: McpCallApproved,
         result: Result<McpInvokeOutcome, McpTransportError>,
-        transport_invoke_probe: Option<&AtomicUsize>,
         live: &mut Option<&mut ToolCallEndGuard>,
     ) -> GatewayOutcome {
-        let McpCallApproved { request, route } = approved;
+        let McpCallApproved { request } = approved;
         self.trace.audit_before_execute = true;
         let transport_failed = match result {
             Ok(outcome) => {
-                if let Some(probe) = transport_invoke_probe {
-                    probe.fetch_add(1, Ordering::SeqCst);
-                }
                 self.record_mcp_invoke_events(outcome.bus_events, live);
                 false
             }
-            Err(McpTransportError::NotGranted) => {
+            Err(McpTransportError::NotGranted) | Err(McpTransportError::ToolNotFound(_)) => {
                 let refused = self.refuse_mcp_not_granted(&request);
                 return self.refuse_after_begin(&request, refused, live);
             }
-            Err(McpTransportError::ToolNotFound(_)) => match route {
-                // Shared catalog: an unknown tool is simply not offered to this agent.
-                McpRoute::Shared => {
-                    let refused = self.refuse_mcp_not_granted(&request);
-                    return self.refuse_after_begin(&request, refused, live);
-                }
-                McpRoute::Granted => true,
-            },
             Err(McpTransportError::ConnectFailed(_)) => true,
         };
         if transport_failed {
@@ -1416,7 +1286,6 @@ impl Gateway {
         request: ToolCallRequest,
         acting_agent_id: &str,
         decision: Option<ToolDecision>,
-        isolation: Option<&IsolationConfig>,
         dm_persist_store: Option<&SqliteService>,
         group_canal_thread_id: Option<&str>,
         live: &mut Option<&mut ToolCallEndGuard>,
@@ -1579,7 +1448,7 @@ impl Gateway {
             };
         }
 
-        self.finish_allow_path(request, isolation, live)
+        self.finish_allow_path(request, live)
     }
 
     pub fn handle_tool_call_for_agent(
@@ -1587,7 +1456,6 @@ impl Gateway {
         request: ToolCallRequest,
         acting_agent_id: &str,
         decision: Option<ToolDecision>,
-        isolation: Option<&IsolationConfig>,
         dm_persist_store: Option<&SqliteService>,
         group_canal_thread_id: Option<&str>,
     ) -> GatewayOutcome {
@@ -1620,7 +1488,7 @@ impl Gateway {
             return self.finish_stay_silent_path(&request);
         }
 
-        self.finish_allow_path(request, isolation, &mut live)
+        self.finish_allow_path(request, &mut live)
     }
 
     fn prepare_agent_tool_call(
@@ -1658,24 +1526,22 @@ impl Gateway {
         &mut self,
         request: ToolCallRequest,
         decision: Option<ToolDecision>,
-        isolation: Option<&IsolationConfig>,
         live: &mut Option<&mut ToolCallEndGuard>,
     ) -> GatewayOutcome {
         if let Some(refused) = self.prepare_agent_tool_call(&request, decision) {
             return refused;
         }
 
-        self.finish_allow_path(request, isolation, live)
+        self.finish_allow_path(request, live)
     }
 
     pub fn handle_tool_call(
         &mut self,
         request: ToolCallRequest,
         decision: Option<ToolDecision>,
-        isolation: Option<&IsolationConfig>,
     ) -> GatewayOutcome {
         let mut live = None;
-        self.handle_tool_call_with_live(request, decision, isolation, &mut live)
+        self.handle_tool_call_with_live(request, decision, &mut live)
     }
 
     fn validate_send_dm_to_user<'a>(
@@ -2140,36 +2006,10 @@ impl Gateway {
     fn finish_allow_path(
         &mut self,
         request: ToolCallRequest,
-        isolation: Option<&IsolationConfig>,
         live: &mut Option<&mut ToolCallEndGuard>,
     ) -> GatewayOutcome {
         self.trace.audit_before_execute = true;
         self.begin_tool_execution(&request, live);
-
-        if let Some(config) = isolation {
-            // Worker child panic/exit → `tool.start` then failed `tool.end` (never `tool.refused`).
-            self.trace.audit_before_worker_isolation = true;
-            self.trace.worker_isolation_attempted = true;
-            let call_id = request.call_id.clone();
-            let isolated = run_isolated_tool(&request, config);
-            for event in isolated.bus_events {
-                if matches!(event, RuntimeEvent::ToolEnd(_)) {
-                    self.record_tool_end(event, live);
-                } else if matches!(event, RuntimeEvent::ToolStart(_)) {
-                    if !self.batch_has_tool_start(&call_id) {
-                        self.buffer_bus_event(event);
-                    }
-                } else {
-                    self.buffer_bus_event(event);
-                }
-            }
-            self.trace.child_process_isolated = isolated.ran_in_child_process;
-            self.trace.executed = true;
-            return GatewayOutcome::Executed {
-                call_id: request.call_id,
-            };
-        }
-
         self.finish_unknown_tool(request, live)
     }
 
@@ -2179,30 +2019,6 @@ impl Gateway {
         live: &mut Option<&mut ToolCallEndGuard>,
     ) -> GatewayOutcome {
         self.record_tool_end(tool_end_unknown_tool(&request), live);
-        self.trace.executed = true;
-        GatewayOutcome::Executed {
-            call_id: request.call_id,
-        }
-    }
-
-    fn finish_mcp_transport_unavailable(
-        &mut self,
-        request: ToolCallRequest,
-        live: &mut Option<&mut ToolCallEndGuard>,
-    ) -> GatewayOutcome {
-        self.trace.audit_before_execute = true;
-        self.begin_tool_execution(&request, live);
-        self.record_tool_end(
-            RuntimeEvent::ToolEnd(ToolEnd {
-                call_id: request.call_id.clone(),
-                ok: false,
-                result: json!({
-                    "error": "mcp_transport_unavailable",
-                }),
-                ..Default::default()
-            }),
-            live,
-        );
         self.trace.executed = true;
         GatewayOutcome::Executed {
             call_id: request.call_id,
@@ -2341,11 +2157,6 @@ impl Gateway {
         }
     }
 
-    pub fn finish_tool_wall_clock_timeout(&mut self, request: ToolCallRequest) -> GatewayOutcome {
-        let mut live = None;
-        self.finish_tool_wall_clock_timeout_with_live(request, true, &mut live)
-    }
-
     /// Finish a tool call that was cancelled mid-execution by user preemption / stop.
     pub fn finish_tool_preempted_with_live(
         &mut self,
@@ -2448,20 +2259,10 @@ pub fn tool_refused_not_offered(request: &ToolCallRequest) -> ToolRefused {
     }
 }
 
-/// Which MCP path approved a call (decides how an unknown tool is reported).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum McpRoute {
-    /// Process-wide catalog: no per-agent grants.
-    Shared,
-    /// Per-agent grant table (ingress fixture path).
-    Granted,
-}
-
-/// Proof that an MCP call passed decision → audit → grant checks. Only
+/// Proof that an MCP call passed decision → audit checks. Only
 /// [`Gateway::approve_mcp_call`] builds it, so the transport cannot be reached otherwise.
 struct McpCallApproved {
     request: ToolCallRequest,
-    route: McpRoute,
 }
 
 /// Outcome of the sync policy half of an MCP call.
@@ -2506,7 +2307,6 @@ pub fn tool_refused_mcp_not_granted(request: &ToolCallRequest) -> ToolRefused {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tool_worker::isolation_bus_contract::assert_gateway_failed_tool_start_then_end;
     use serde_json::json;
 
     fn expected_tool_refused_event(request: &ToolCallRequest) -> RuntimeEvent {
@@ -2548,7 +2348,7 @@ mod tests {
         };
 
         let expected_event = expected_tool_refused_event(&request);
-        let outcome = gateway.handle_tool_call(request.clone(), None, None);
+        let outcome = gateway.handle_tool_call(request.clone(), None);
 
         assert_eq!(
             outcome,
@@ -2589,7 +2389,7 @@ mod tests {
         };
 
         let expected_event = expected_tool_refused_event(&request);
-        let outcome = gateway.handle_tool_call(request.clone(), None, None);
+        let outcome = gateway.handle_tool_call(request.clone(), None);
 
         assert_eq!(
             outcome,
@@ -2667,7 +2467,6 @@ mod tests {
             request,
             &agent.id,
             Some(allowed_decision(SEND_DM_TO_USER_AUDIT_TOKEN)),
-            None,
             Some(&service),
             Some(&group.id),
         );
@@ -2714,7 +2513,6 @@ mod tests {
             request,
             &agent.id,
             Some(allowed_decision(SEND_DM_TO_USER_AUDIT_TOKEN)),
-            None,
             Some(&service),
             None,
         );
@@ -2765,7 +2563,6 @@ mod tests {
                 },
                 &agent.id,
                 Some(allowed_decision(SEND_DM_TO_USER_AUDIT_TOKEN)),
-                None,
                 Some(&service),
                 None,
                 &mut live,
@@ -2791,7 +2588,7 @@ mod tests {
         let audit_token = "audit-tok-allow-1";
         let decision = allowed_decision(audit_token);
 
-        let outcome = gateway.handle_tool_call(request, Some(decision), None);
+        let outcome = gateway.handle_tool_call(request, Some(decision));
 
         assert!(
             matches!(outcome, GatewayOutcome::Executed { .. }),
@@ -2850,11 +2647,8 @@ mod tests {
             tool_name: "tool_name".into(),
             arguments: json!({ "foo": "bar" }),
         };
-        let outcome = gateway.handle_tool_call(
-            request.clone(),
-            Some(allowed_decision("audit-unknown")),
-            None,
-        );
+        let outcome =
+            gateway.handle_tool_call(request.clone(), Some(allowed_decision("audit-unknown")));
         assert!(matches!(outcome, GatewayOutcome::Executed { .. }));
         assert_eq!(gateway.last_tool_end_ok(), Some(false));
         let result = gateway.last_tool_end_result_json();
@@ -2885,7 +2679,6 @@ mod tests {
             Some(allowed_decision(STAY_SILENT_AUDIT_TOKEN)),
             None,
             None,
-            None,
         );
         assert!(matches!(outcome, GatewayOutcome::StaySilent));
         assert!(
@@ -2904,7 +2697,7 @@ mod tests {
         let decision = denied_decision(audit_token);
         let expected_event = expected_tool_refused_policy_denied_event(&request);
 
-        let outcome = gateway.handle_tool_call(request.clone(), Some(decision), None);
+        let outcome = gateway.handle_tool_call(request.clone(), Some(decision));
 
         assert_eq!(
             outcome,
@@ -2948,115 +2741,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
-    fn assert_gateway_parent_survives_isolation_fault(config: IsolationConfig) {
-        let mut gateway = Gateway::new();
-        let request = sample_request("call-isolate-parent");
-        let audit_token = "audit-tok-isolate-parent";
-        let decision = allowed_decision(audit_token);
-
-        let outcome = gateway.handle_tool_call(request, Some(decision), Some(&config));
-        assert!(
-            matches!(outcome, GatewayOutcome::Executed { .. }),
-            "isolated tool child fault must not prevent gateway from returning an outcome, got {outcome:?}"
-        );
-        assert!(
-            gateway.trace().child_process_isolated,
-            "allow path with isolation must run the tool in a child process, not in the Axum parent"
-        );
-        assert_gateway_failed_tool_start_then_end(gateway.bus_events(), "call-isolate-parent");
-
-        let follow_up = gateway.handle_tool_call(
-            sample_request("call-isolate-parent-follow-up"),
-            Some(allowed_decision("audit-tok-follow-up")),
-            None,
-        );
-        assert!(
-            matches!(follow_up, GatewayOutcome::Executed { .. }),
-            "gateway parent must remain usable after an isolated child panic or non-zero exit"
-        );
-    }
-
-    /// Child panic must not take down the gateway (Axum parent surrogate).
-    #[cfg(unix)]
-    #[test]
-    fn child_panic_does_not_kill_gateway_parent() {
-        assert_gateway_parent_survives_isolation_fault(IsolationConfig::child_panics());
-    }
-
-    /// Non-zero child exit must not take down the gateway parent.
-    #[cfg(unix)]
-    #[test]
-    fn child_exit_nonzero_does_not_kill_gateway_parent() {
-        assert_gateway_parent_survives_isolation_fault(IsolationConfig::child_exits_nonzero(42));
-    }
-
-    #[test]
-    fn isolation_failure_emits_tool_end_failure_after_child_panic() {
-        let mut gateway = Gateway::new();
-        let request = sample_request("call-bus-panic");
-        gateway.handle_tool_call(
-            request,
-            Some(allowed_decision("audit-tok-bus-panic")),
-            Some(&IsolationConfig::child_panics()),
-        );
-        assert_gateway_failed_tool_start_then_end(gateway.bus_events(), "call-bus-panic");
-    }
-
-    #[test]
-    fn isolation_failure_emits_tool_end_failure_after_child_exit_nonzero() {
-        let mut gateway = Gateway::new();
-        let request = sample_request("call-bus-exit");
-        gateway.handle_tool_call(
-            request,
-            Some(allowed_decision("audit-tok-bus-exit")),
-            Some(&IsolationConfig::child_exits_nonzero(1)),
-        );
-        assert_gateway_failed_tool_start_then_end(gateway.bus_events(), "call-bus-exit");
-    }
-
-    /// Decide → audit → execute ordering (#3) must hold when isolation is enabled.
-    #[cfg(unix)]
-    #[test]
-    fn audit_recorded_before_isolated_worker_attempt() {
-        let mut gateway = Gateway::new();
-        let audit_token = "audit-tok-before-worker";
-        let request = sample_request("call-audit-order");
-
-        gateway.handle_tool_call(
-            request,
-            Some(allowed_decision(audit_token)),
-            Some(&IsolationConfig::child_panics()),
-        );
-
-        assert!(
-            gateway.trace().audit_recorded,
-            "audit must be recorded on the allow + isolation path"
-        );
-        assert_eq!(
-            gateway.trace().last_audit_token.as_deref(),
-            Some(audit_token),
-            "audit trail must store the decision audit_token before the worker attempt"
-        );
-        assert!(
-            gateway.trace().audit_before_worker_isolation,
-            "audit must complete before spawning or running the isolated worker"
-        );
-        assert!(
-            gateway.trace().worker_isolation_attempted,
-            "gateway must attempt isolated execution after audit on allow path"
-        );
-        assert!(
-            gateway.trace().audit_before_execute,
-            "decide → audit → execute ordering must still mark audit-before-execute"
-        );
-        assert!(
-            gateway.trace().child_process_isolated,
-            "execute attempt must run in an isolated child after audit is recorded"
-        );
-        assert_gateway_failed_tool_start_then_end(gateway.bus_events(), "call-audit-order");
-    }
-
     fn max_depth_three() -> PeerPmMaxHopDepth {
         PeerPmMaxHopDepth::new(3).expect("in range")
     }
@@ -3091,7 +2775,6 @@ mod tests {
             Some(allowed_decision(
                 crate::agent_peer_pm::SEND_TO_AGENT_AUDIT_TOKEN,
             )),
-            None,
             Some(&service),
             Some(&group.id),
         );
@@ -3215,7 +2898,7 @@ mod tests {
             tool_name: SHELL_EXEC_TOOL_NAME.into(),
             arguments: json!({ "command": "sleep 9" }),
         };
-        let _outcome = gateway.finish_tool_wall_clock_timeout(request);
+        let _outcome = gateway.finish_tool_wall_clock_timeout_with_live(request, true, &mut None);
         assert!(
             gateway.bus_events().is_empty(),
             "wall timeout without begin must not emit batch tool events"
@@ -3223,37 +2906,6 @@ mod tests {
         let result = gateway.last_tool_end_result_json();
         assert_eq!(result.get("timed_out"), Some(&json!(true)));
         assert_eq!(gateway.last_tool_end_ok(), Some(false));
-    }
-
-    fn assert_bus_events_each_end_has_prior_start(events: &[RuntimeEvent]) {
-        use std::collections::HashMap;
-        let mut start_idx: HashMap<String, usize> = HashMap::new();
-        let mut end_ids: HashMap<String, usize> = HashMap::new();
-        for (idx, event) in events.iter().enumerate() {
-            match event {
-                RuntimeEvent::ToolStart(start) => {
-                    start_idx.insert(start.call_id.clone(), idx);
-                }
-                RuntimeEvent::ToolEnd(end) => {
-                    end_ids.insert(end.call_id.clone(), idx);
-                    let start = start_idx
-                        .get(&end.call_id)
-                        .expect("tool.end without matching tool.start in batch");
-                    assert!(
-                        *start < idx,
-                        "tool.start must precede tool.end for {}",
-                        end.call_id
-                    );
-                }
-                _ => {}
-            }
-        }
-        for call_id in start_idx.keys() {
-            assert!(
-                end_ids.contains_key(call_id),
-                "tool.start without matching tool.end for {call_id}"
-            );
-        }
     }
 
     /// A refusal after `begin_tool_execution` already published a live `tool.start` must close it.
@@ -3289,7 +2941,6 @@ mod tests {
                     Some(decision),
                     None,
                     None,
-                    None,
                     &mut live,
                 )
                 .await
@@ -3314,89 +2965,5 @@ mod tests {
         assert!(!ends[0].ok);
         assert_eq!(ends[0].result["error"], "mcp_not_granted");
         assert_eq!(gateway.bus_tool_end_count_for_call(&request.call_id), 1);
-    }
-
-    #[tokio::test]
-    async fn granted_mcp_tool_missing_from_catalog_emits_one_start_one_end() {
-        use std::collections::HashMap;
-        use std::path::PathBuf;
-
-        use crate::mcp_config::McpServerEndpoint;
-        use crate::{McpClientSettings, McpTransportClient, ResolvedMcpServer};
-
-        let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/mcp_list_tools_stdio.py");
-        let client = McpTransportClient::connect_catalog(
-            vec![ResolvedMcpServer {
-                approved_tools: None,
-                name: "fixture-server".into(),
-                endpoint: McpServerEndpoint::Stdio {
-                    command: "python3".into(),
-                    args: vec![script.to_string_lossy().into_owned()],
-                    env: HashMap::new(),
-                },
-            }],
-            McpClientSettings::default(),
-        )
-        .expect("stdio MCP catalog");
-
-        let mut gateway = Gateway::new();
-        let request = ToolCallRequest {
-            call_id: "call-mcp-not-in-catalog".into(),
-            tool_name: "fixture_not_advertised".into(),
-            arguments: json!({}),
-        };
-        let target = McpToolTarget {
-            agent_id: "agent-quinn".into(),
-            server_id: "fixture-server".into(),
-        };
-        let mut grants = McpGrantTable::new();
-        grants.grant(
-            target.agent_id.as_str(),
-            target.server_id.as_str(),
-            request.tool_name.as_str(),
-        );
-
-        let outcome = gateway
-            .handle_mcp_tool_call(
-                request.clone(),
-                &target,
-                &grants,
-                Some(allowed_decision("audit-mcp-ghost")),
-                None,
-                Some(&client),
-                None,
-                None,
-                None,
-            )
-            .await;
-
-        assert!(matches!(outcome, GatewayOutcome::Executed { .. }));
-        let starts = gateway
-            .bus_events()
-            .iter()
-            .filter(|e| matches!(e, RuntimeEvent::ToolStart(s) if s.call_id == request.call_id))
-            .count();
-        let ends = gateway
-            .bus_events()
-            .iter()
-            .filter(|e| matches!(e, RuntimeEvent::ToolEnd(e) if e.call_id == request.call_id))
-            .count();
-        assert_eq!(starts, 1, "expected one batch tool.start");
-        assert_eq!(ends, 1, "expected one batch tool.end");
-        assert_bus_events_each_end_has_prior_start(gateway.bus_events());
-        let end = gateway
-            .bus_events()
-            .iter()
-            .find_map(|e| match e {
-                RuntimeEvent::ToolEnd(end) if end.call_id == request.call_id => Some(end),
-                _ => None,
-            })
-            .expect("tool.end");
-        assert!(!end.ok);
-        assert_eq!(
-            end.result.get("error").and_then(|v| v.as_str()),
-            Some("mcp_transport_failed")
-        );
     }
 }

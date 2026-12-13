@@ -419,8 +419,7 @@
   }
 
   function buildTerminalWsUrl(wsPath) {
-    if (!wsPath) return "";
-    if (/^wss?:\/\//i.test(wsPath)) return wsPath;
+    if (!wsPath || typeof wsPath !== "string" || !wsPath.startsWith("/api/")) return "";
     if (typeof window !== "undefined" && window.location && window.location.host) {
       const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
       return `${proto}//${window.location.host}${wsPath}`;
