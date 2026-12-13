@@ -1472,13 +1472,12 @@ pub fn run_browser_stream_daemon() -> i32 {
                 });
 
                 while let Ok(Some(raw)) = read_framed_packet(&mut rd, MAX_C2S_FRAME_BYTES).await {
-                    if let Some(msg) = C2SMessage::decode(&raw) {
-                        if cmd_tx_c
+                    if let Some(msg) = C2SMessage::decode(&raw)
+                        && cmd_tx_c
                             .try_send(DaemonCmd::Message { id: client_id, msg })
                             .is_ok()
-                        {
-                            wake_c.wake();
-                        }
+                    {
+                        wake_c.wake();
                     }
                 }
 
