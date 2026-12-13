@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, BufReader, BufWriter};
 use tokio::process::{Child, ChildStdin};
-use tokio::sync::{Mutex as AsyncMutex, Notify, oneshot};
+use tokio::sync::{Mutex as AsyncMutex, Notify, oneshot, watch};
 
 use crate::lsp::protocol::{
     file_path_to_uri, read_lsp_message, uri_to_file_path, write_lsp_message,
@@ -921,12 +921,43 @@ struct PoolEntry {
     client: Arc<LspClient>,
 }
 
+struct InflightGuard {
+    inner: Arc<LspManagerInner>,
+    key: Option<LspPoolKey>,
+    tx: Option<watch::Sender<bool>>,
+}
+
+impl InflightGuard {
+    fn finish(mut self) {
+        self.cleanup();
+    }
+
+    fn cleanup(&mut self) {
+        if let Some(key) = self.key.take() {
+            let mut inflight = match self.inner.inflight.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            inflight.remove(&key);
+        }
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(true);
+        }
+    }
+}
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        self.cleanup();
+    }
+}
+
 struct LspManagerInner {
     max_servers: usize,
     idle_ttl: Duration,
     provisioner: LspProvisioner,
     entries: AsyncMutex<HashMap<LspPoolKey, PoolEntry>>,
-    inflight: AsyncMutex<HashMap<LspPoolKey, Arc<Notify>>>,
+    inflight: Mutex<HashMap<LspPoolKey, watch::Receiver<bool>>>,
 }
 
 pub struct LspManager {
@@ -950,7 +981,7 @@ impl LspManager {
             idle_ttl,
             provisioner: LspProvisioner::new(),
             entries: AsyncMutex::new(HashMap::new()),
-            inflight: AsyncMutex::new(HashMap::new()),
+            inflight: Mutex::new(HashMap::new()),
         });
 
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -1073,20 +1104,34 @@ impl LspManager {
                 }
             }
 
-            let wait_notify = {
-                let mut inflight = self.inner.inflight.lock().await;
+            let (wait_rx, inflight_guard) = {
+                let mut inflight = match self.inner.inflight.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
                 if let Some(existing) = inflight.get(&key) {
-                    Some(Arc::clone(existing))
+                    (Some(existing.clone()), None)
                 } else {
-                    inflight.insert(key.clone(), Arc::new(Notify::new()));
-                    None
+                    let (tx, rx) = watch::channel(false);
+                    inflight.insert(key.clone(), rx);
+                    (
+                        None,
+                        Some(InflightGuard {
+                            inner: Arc::clone(&self.inner),
+                            key: Some(key.clone()),
+                            tx: Some(tx),
+                        }),
+                    )
                 }
             };
 
-            if let Some(notify) = wait_notify {
-                notify.notified().await;
+            if let Some(mut rx) = wait_rx {
+                let _ = rx.wait_for(|&done| done).await;
                 continue;
             }
+            let Some(inflight_guard) = inflight_guard else {
+                continue;
+            };
 
             // We own initialization for `key`.
             let spawn_res = match self.inner.provisioner.resolve_or_trigger(lang, config) {
@@ -1161,12 +1206,7 @@ impl LspManager {
                 Err(err) => Err(err),
             };
 
-            {
-                let mut inflight = self.inner.inflight.lock().await;
-                if let Some(notify) = inflight.remove(&key) {
-                    notify.notify_waiters();
-                }
-            }
+            inflight_guard.finish();
 
             for old in evicted {
                 old.shutdown_gracefully().await;
@@ -2040,5 +2080,37 @@ mod tests {
             vec![("XDG_CONFIG_HOME", KREWOS_LSP_XDG_CONFIG_DIR.to_string())]
         );
         assert!(lsp_language_extra_env(LspLanguage::Python, true, lookup).is_empty());
+    }
+
+    #[tokio::test]
+    async fn dropping_inflight_guard_clears_key_and_wakes_waiter() {
+        let manager = LspManager::new();
+        let key = LspPoolKey {
+            agent_id: "qa-bot".to_string(),
+            project_root: PathBuf::from("/workspace/qa-bot"),
+            language: LspLanguage::Rust,
+        };
+        let (tx, rx) = watch::channel(false);
+        {
+            let mut inflight = manager.inner.inflight.lock().expect("inflight lock");
+            inflight.insert(key.clone(), rx.clone());
+        }
+        let guard = InflightGuard {
+            inner: Arc::clone(&manager.inner),
+            key: Some(key.clone()),
+            tx: Some(tx),
+        };
+        let mut waiter_rx = rx;
+        let waiter = tokio::spawn(async move { waiter_rx.wait_for(|&done| done).await.is_ok() });
+        tokio::task::yield_now().await;
+        drop(guard);
+
+        let woken = tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("waiter must wake immediately when guard drops")
+            .expect("waiter task ok");
+        assert!(woken);
+        let inflight = manager.inner.inflight.lock().expect("inflight lock");
+        assert!(!inflight.contains_key(&key));
     }
 }

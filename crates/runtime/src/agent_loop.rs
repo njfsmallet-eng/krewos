@@ -2653,9 +2653,7 @@ pub async fn run_one_turn(
                 provider.record_prompt(&request.compiled_chat_messages);
                 let raw = provider.complete_one_turn(byok.api_key(), &request.user_text);
                 let reply = sanitize_group_canal_reply(raw);
-                let tool_call = provider
-                    .sequential_tool_call()
-                    .or_else(|| provider.tool_call.clone());
+                let tool_call = provider.tools_for_current_step().into_iter().next();
                 (reply, tool_call)
             }
             OneTurnLlmBackend::OpenAiCompatible(provider) => {
@@ -2707,12 +2705,9 @@ pub async fn run_one_turn(
             publish_assistant_delta(bus, &request, wire_assistant_message_id.as_str(), &reply);
         }
 
-        if let (false, Some(gateway), Some(tool_gateway), Some(tool_call)) = (
-            is_preempted,
-            gateway.as_mut(),
-            tool_gateway.as_ref(),
-            single_tool,
-        ) {
+        if let (false, Some(gateway), Some(tool_call)) =
+            (is_preempted, gateway.as_mut(), single_tool)
+        {
             if tool_call.tool_name == STAY_SILENT_TOOL_NAME {
                 if request.offer_stay_silent_tool {
                     if let Some(reason) = crate::agent_silence::stay_silent_reason_from_arguments(
@@ -2724,9 +2719,17 @@ pub async fn run_one_turn(
                 }
             } else if shared_budget.try_consume_tool_call() {
                 let mcp_result_max = mcp_tool_result_max_chars(&request);
+                let fallback_gateway = OneTurnToolGateway {
+                    decision: None,
+                    mcp_transport: None,
+                    stdio_wake_token: None,
+                    dm_persist_store: None,
+                    group_canal_thread_id: None,
+                };
+                let effective_tool_gateway = tool_gateway.as_ref().unwrap_or(&fallback_gateway);
                 let outcome = execute_one_agent_tool(
                     gateway,
-                    tool_gateway,
+                    effective_tool_gateway,
                     &tool_policy,
                     tool_call,
                     request.conversation_id.as_str(),

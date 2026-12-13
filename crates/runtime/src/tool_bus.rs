@@ -56,6 +56,8 @@ impl Default for RuntimeEventBus {
 }
 
 impl RuntimeEventBus {
+    pub const CAPACITY: usize = BUS_CAPACITY;
+
     pub fn new() -> Self {
         let (sender, _rx) = broadcast::channel(BUS_CAPACITY);
         Self {

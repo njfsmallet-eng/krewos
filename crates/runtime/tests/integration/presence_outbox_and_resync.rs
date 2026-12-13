@@ -517,7 +517,7 @@ async fn sse_replays_missed_outbox_events_and_emits_resync_required_on_lag_or_in
         other => panic!("expected EventsResyncRequired(CursorExpired), got {other:?}"),
     }
 
-    // 4. Broadcast lag: open SSE stream, overflow the broadcast buffer (>256 events) before reading,
+    // 4. Broadcast lag: open SSE stream, overflow the broadcast buffer (> RuntimeEventBus::CAPACITY events) before reading,
     // and verify the stream emits EventsResyncRequired(BroadcastLagged).
     let lag_resp = app
         .clone()
@@ -530,7 +530,7 @@ async fn sse_replays_missed_outbox_events_and_emits_resync_required_on_lag_or_in
         )
         .await
         .expect("sse response");
-    for i in 0..300 {
+    for i in 0..(RuntimeEventBus::CAPACITY + 64) {
         state
             .event_bus()
             .publish(RuntimeEvent::MessageDelta(MessageDelta {

@@ -3509,13 +3509,26 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn connect_single_stdio_fixture(
+        endpoint: McpServerEndpoint,
+    ) -> Result<McpTransportClient, McpTransportError> {
+        McpTransportClient::connect_catalog(
+            vec![ResolvedMcpServer {
+                name: "fixture".into(),
+                approved_tools: None,
+                endpoint,
+            }],
+            McpClientSettings::default(),
+        )
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn stdio_concurrent_dead_server_triggers_one_restart() {
         let (counter, restart_log) = unique_test_paths("concurrent_restart");
         let _ = std::fs::write(&counter, "0");
-        let client =
-            McpTransportClient::connect(die_first_call_endpoint(&counter, &restart_log), None)
-                .expect("connect die-first-call fixture");
+        let client = connect_single_stdio_fixture(die_first_call_endpoint(&counter, &restart_log))
+            .expect("connect die-first-call fixture");
         assert_eq!(
             restart_spawn_count(&restart_log),
             1,
@@ -3559,9 +3572,8 @@ mod tests {
     async fn stdio_restart_survives_the_caller_runtime_shutting_down() {
         let (counter, restart_log) = unique_test_paths("restart_caller_runtime");
         let _ = std::fs::write(&counter, "0");
-        let client =
-            McpTransportClient::connect(die_first_call_endpoint(&counter, &restart_log), None)
-                .expect("connect");
+        let client = connect_single_stdio_fixture(die_first_call_endpoint(&counter, &restart_log))
+            .expect("connect");
         let first = client
             .invoke_tool(&call("fixture_echo", json!({})), None, None)
             .await
@@ -3659,9 +3671,8 @@ mod tests {
     async fn stdio_restart_failure_counter_resets_after_successful_call() {
         let (counter, restart_log) = unique_test_paths("failure_counter_reset");
         let _ = std::fs::write(&counter, "0");
-        let client =
-            McpTransportClient::connect(die_first_call_endpoint(&counter, &restart_log), None)
-                .expect("connect");
+        let client = connect_single_stdio_fixture(die_first_call_endpoint(&counter, &restart_log))
+            .expect("connect");
 
         let wake1 = client.begin_stdio_wake();
         let _ = client
@@ -4044,7 +4055,7 @@ mod tests {
     #[tokio::test]
     async fn stdio_server_that_exited_between_turns_restarts_before_the_next_call() {
         let client =
-            McpTransportClient::connect(tests_fixture_endpoint("mcp_clock_stdio.py", &[]), None)
+            connect_single_stdio_fixture(tests_fixture_endpoint("mcp_clock_stdio.py", &[]))
                 .expect("connect");
         let first = client
             .invoke_tool(
