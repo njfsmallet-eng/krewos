@@ -1,8 +1,8 @@
-<!-- Updated on 2026-11-19 -->
+<!-- Updated on 2026-12-14 -->
 
 ## Overview
 
-KrewOS is a private, self-hosted, single-user **local-first multi-agent runtime**: one Rust binary (`krewos`) combines an **Axum** HTTP API and multi-agent execution loop with a **Leptos** SSR UI and a vendored **Three.js** 3D observatory. A shared **serde JSON event contract** (`crates/events`) feeds the UI over SSE with transactional outbox replay. Persistence is **SQLite** under `KREWOS_DATA_DIR` (default `data/` in the working directory). Source remote: `https://github.com/njfsmallet-eng/krewos` (private).
+KrewOS is a self-hosted, single-user **local-first multi-agent runtime**: one Rust binary (`krewos`) combines an **Axum** HTTP API and multi-agent execution loop with a **Leptos** SSR UI and a vendored **Three.js** 3D observatory. A shared **serde JSON event contract** (`crates/events`) feeds the UI over SSE with transactional outbox replay. Persistence is **SQLite** under `KREWOS_DATA_DIR` (default `data/` in the working directory). Source remote: `https://github.com/njfsmallet-eng/krewos`.
 
 Rust **edition 2024** workspace (four crates: `domain`, `events`, `runtime`, `web`). No Node/TypeScript build step for the UI (vendored Three.js ES modules and progressive scripts are served directly by `krewos`). Development is **TDD-first** (`red → green → refactor`).
 
@@ -10,24 +10,24 @@ Rust **edition 2024** workspace (four crates: `domain`, `events`, `runtime`, `we
 
 - `.env.example` — documented `KREWOS_*`, authentication, sandbox, loop-guard, MCP, and LLM BYOK variables (copy to gitignored `.env`)
 - `Cargo.toml` & `rust-toolchain.toml` — workspace members, shared dependency versions, stable toolchain (`rustfmt` + `clippy`)
-- `Dockerfile` & `compose.yaml` — 6-stage Builder + Distroless/Hardened (`gcr.io/distroless/cc-debian13`) single-container stack (`krewos` + read-only Rust/WASM/C/C++/`mold` SDK + in-container `nginx` TLS + interactive `browser`)
+- `Dockerfile` & `compose.yaml` — multi-stage Builder + Distroless/Hardened (`gcr.io/distroless/cc-debian13`) single-container stack (`krewos` + read-only Rust/WASM/C/C++/`mold` SDK + in-container `nginx` TLS + interactive `browser`)
 - `crates/domain/` — `Persona`, `PersonaTraits`, planetary morphology (`PlanetBody`, `MoonCount`, `MorphVariant`), sigil SVG geometry (`sigil_shape`), and profile validation (`persona.rs`)
 - `crates/events/` — `RuntimeEvent` contract, wire discriminants (`wire_type`), outbox metadata (`outbox_metadata`), `AgentEventScope`, and JSON round-trip fixtures (`crates/events/tests/`)
 - `crates/runtime/` — `krewos` binary:
   - `lib.rs`, `main.rs`, `api_state.rs`, `server_settings.rs`, `supervision.rs` — composition root, startup config validation, worker supervision, graceful shutdown, health/readiness probes
   - `auth.rs` — Argon2id session authentication, `Origin` verification, rate-limited `/login`, `/logout`, SSE session revalidation
   - `turns.rs`, `agent_loop.rs`, `openai_compat.rs` — DM & group turn admission, idempotency, multi-step tool loop, `SharedTurnBudget`, OpenAI/Responses/Gemini SSE clients
-  - `group_canal.rs`, `group_turn_orchestrator.rs`, `group_turn_queue.rs`, `agent_peer_pm.rs` — Helios Circle Lead routing, wake scheduler, user preemption, `send_to_agent` & `send_dm_to_user`
-  - `memory_ledger.rs`, `dream_jobs.rs`, `thread_context.rs` — Global/Group memory ledger, opportunistic post-turn dream consolidation, `MEMORY.md` export, causal context & compaction
+  - `group_canal_multi_round.rs`, `group_mentions.rs`, `group_turn_orchestrator.rs`, `group_turn_post_helpers.rs`, `thread_turn_queue.rs`, `agent_peer_pm.rs`, `agent_dm.rs` — Helios Circle Lead routing, wake scheduler, user preemption, `send_to_agent` & `send_dm_to_user`
+  - `memory_ledger.rs`, `dream_jobs.rs`, `dream_worker.rs`, `compile_turn_messages.rs`, `thread_compaction.rs`, `peer_inbox_compaction.rs`, `skills.rs`, `workspace_agents_md.rs` — Global/Group memory ledger, opportunistic post-turn dream consolidation, `MEMORY.md` export, causal context & compaction, per-agent workspace skills (`.agents/skills/<SKILL>/SKILL.md`) & `~/AGENTS.md` prompt injection
   - `store/` & `store/sqlite/` (`agents.rs`, `attachments.rs`, `auth.rs`, `dream_cursor.rs`, `dream_jobs.rs`, `memory.rs`, `messages.rs`, `migrations.rs`, `outbox.rs`, `peer_inbox.rs`, `permissions.rs`, `routines.rs`, `thread_history.rs`, `threads.rs`, `tool_archives.rs`, `tool_audit.rs`, `turns.rs`, `vault.rs`, `working_plan.rs`) — bounded `SqliteService` executor and versioned schema (`LATEST_SCHEMA_VERSION = 14`)
-  - `permissions/` (`engine.rs`, `shell_parser.rs`, `http.rs`) — strictly per-agent `cmd *` shell permissions (`* -> Ask` default), silent sandbox/SSRF guardrails, SQLite *Park & Resume* approvals, live simulator, and workspace revert API
+  - `permissions/` (`engine.rs`, `shell_parser.rs`, `impact.rs`, `http.rs`) — strictly per-agent `cmd *` shell permissions (`* -> Ask` default, opt-in `@read-only` impact classifier), silent sandbox/SSRF guardrails, SQLite *Park & Resume* approvals, live simulator, and workspace revert API
   - `vault/` (`crypto.rs`, `redactor.rs`, `http.rs`) — per-agent `ChaCha20-Poly1305` secret vault, HKDF key derivation, secret materialization, and `VaultRedactor` output scrubbing
   - `routines/` (`schedule.rs`, `http.rs`) — scheduled crew routines, cron/interval evaluation, durable execution runs
   - `shell_exec.rs`, `terminal.rs`, `workspace.rs`, `workspace_edit.rs`, `workspace_tools.rs`, `lsp/`, `attachments.rs` — sandboxed `shell_exec`, delegated `brew` worker, persistent PTY terminals, workspace file explorer, native 3-tier cascading file & zero-conf LSP tools (`list_files`, `search_files`, `read_file`, `write_file`, single/multi-file transactional `edit_file`, `lsp`), image upload/normalization pipeline
-  - `mcp_config.rs`, `mcp_grants.rs`, `mcp_transport.rs`, `tool_worker.rs` — `mcp.json` parser/validator, tool approval policy, audited tool gateway (`tool_audit_log`), stdio/Streamable HTTP clients
-  - `container_supervisor.rs`, `browser_tabs.rs`, `vnc_ws.rs` — in-container supervision of `nginx`, `Xtigervnc`, `openbox`, `@playwright/mcp`, X11 window focus locking, and native RFC 6455 noVNC WebSocket bridge
+  - `mcp_config.rs`, `mcp_sandbox.rs`, `mcp_tool_adapter.rs`, `mcp_transport.rs`, `tool_policy.rs`, `tool_call_bus.rs`, `gateway.rs` — `mcp.json` parser/validator, tool approval policy, audited tool gateway (`tool_audit_log`), stdio/Streamable HTTP clients
+  - `container_supervisor.rs`, `browser_tabs.rs`, `browser_stream/` (`x11_daemon.rs`, `protocol.rs`, `diff.rs`, `keymap.rs`, `client_html.rs`) — in-container supervision of `nginx`, rootless `Xorg` (`dummy` driver), `krewos --browser-stream` (pure-Rust lossless `CopyRect` + dirty-rect PNG), `openbox`, `@playwright/mcp`, X11 window focus locking, and native RFC 6455 `/browser/stream` binary WebSocket bridge
 - `crates/web/` — Leptos SSR UI & client assets:
-  - `cosmos.rs`, `login.rs`, `workspace.rs`, `terminal.rs`, `browser.rs`, `routines.rs`, `vault.rs`, `permissions.rs` — SSR views and HTML fragments
+  - `cosmos.rs`, `login.rs`, `workspace.rs`, `terminal.rs`, `browser.rs`, `routines.rs`, `vault.rs`, `permissions.rs`, `diff.rs` — SSR views and HTML fragments
   - `js/` (`62_orrery.js`, `70_stream.js`, …) & `styles.rs` — Three.js 3D Orrery, SSE stream/presence reducer, consoles, Sora typography; contract tests in `crates/web/tests/`
 - `deploy/` — `deploy/nginx/nginx.conf` and Playwright/Chromium multi-agent pool patches (`deploy/browser/`)
 - `mcp.json` — runtime MCP server definitions (`stdio` and Streamable HTTP)
@@ -51,7 +51,7 @@ Rust **edition 2024** workspace (four crates: `domain`, `events`, `runtime`, `we
 - **Container UID/GID & Sandbox Isolation (`Dockerfile`, `compose.yaml`, `shell_exec.rs`):**
   - `0:0` (`root`): `krewos` runtime (`cap_drop: ALL`, `cap_add: [SETUID, SETGID, KILL]`, `no-new-privileges`, read-only rootfs); owns `/var/lib/krewos` (`0700`: SQLite, attachments, `MEMORY.md`, auto-generated TLS certs).
   - `10001:10001` (`mcp`): isolated `stdio` MCP child processes with scrubbed env (`/var/cache/krewos-mcp`, `0700`).
-  - `10002:10002` (`browser`): `Xtigervnc :99` (Unix socket `/var/lib/krewos-browser/run/vnc.sock` only, no TCP 5900), `openbox`, `@playwright/mcp` (`127.0.0.1:8931/mcp` protected by `x-krewos-mcp-token`), and per-agent Chromium profiles (`/var/lib/krewos-browser/profiles/<id>`, `0750`, `--remote-debugging-pipe`).
+  - `10002:10002` (`browser`): rootless `Xorg` (`dummy` driver on `:99` with `0600` `.Xauthority` and dynamic `XRandR` up to 4K), `krewos --browser-stream` (Unix socket `/var/lib/krewos-browser/run/stream.sock` only, pure-Rust lossless `CopyRect` + dirty-rect PNG), `openbox`, `@playwright/mcp` (`127.0.0.1:8931/mcp` protected by `x-krewos-mcp-token`), and per-agent Chromium profiles (`/var/lib/krewos-browser/profiles/<id>`, `0750`, `--remote-debugging-pipe`).
   - `10003:10003` (`linuxbrew`): exclusive owner of `/home/linuxbrew` (`0755`); agents delegate `brew` commands over `/tmp/.krewos-brew.sock` under `BREW_COMMAND_LOCK`.
   - `10004:10004` (`nginx`): unprivileged TLS proxy on `:8080` (`GET /ca.crt` + HTTPS redirect) and `:8443` (TLS → `127.0.0.1:3000`); certificates in `/var/lib/krewos/tls` are auto-generated for `KREWOS_AUTH_ORIGIN` (default `https://krewos.localhost`, supporting DNS and IP SANs and re-signing `server.crt` while preserving `ca.crt` on origin change).
   - `20001+` (`<sandbox_uid>`): monotonic per-agent UID/GID stored in `agents.sandbox_uid` (allocated via `agent_uid_sequence`, never reused after deletion). Agent `shell_exec` and PTY `terminal` processes run as `<uid>:<uid>` (`groups = []`, `umask 0007`, `RLIMIT_NPROC`, `RLIMIT_NOFILE`) inside `/workspace/<agent_id>` (`<uid>:10002`, mode `2770`).

@@ -3,9 +3,9 @@
 use std::fs;
 
 use krewos_runtime::{
-    KREWOS_DATA_DIR_ENV, RuntimeEventBus, RuntimeSettings, open_app_sqlite_store,
-    runtime_api_state_for_app_with_settings, runtime_api_state_with_settings,
-    scoped_data_dir_env_for_test, validate_startup_config,
+    KREWOS_DATA_DIR_ENV, RuntimeEventBus, RuntimeSettings, data_dir_env_test_serial_guard,
+    open_app_sqlite_store, runtime_api_state_for_app_with_settings,
+    runtime_api_state_with_settings, scoped_data_dir_env_for_test, validate_startup_config,
 };
 
 #[test]
@@ -78,11 +78,16 @@ fn runtime_api_state_for_app_returns_error_instead_of_panicking_on_bad_data_dir(
 
 #[test]
 fn scoped_data_dir_env_restores_the_previous_value_on_drop() {
+    let before = {
+        let _guard = data_dir_env_test_serial_guard();
+        std::env::var_os(KREWOS_DATA_DIR_ENV)
+    };
     let scoped = scoped_data_dir_env_for_test(std::path::Path::new("/tmp/krewos-scoped-test"));
     assert_eq!(
         std::env::var(KREWOS_DATA_DIR_ENV).ok().as_deref(),
         Some("/tmp/krewos-scoped-test")
     );
     drop(scoped);
-    assert!(std::env::var(KREWOS_DATA_DIR_ENV).is_err());
+    let _guard = data_dir_env_test_serial_guard();
+    assert_eq!(std::env::var_os(KREWOS_DATA_DIR_ENV), before);
 }
