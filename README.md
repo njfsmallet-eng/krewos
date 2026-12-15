@@ -104,6 +104,7 @@ services:
       - no-new-privileges:true
       - seccomp:./deploy/seccomp/krewos.json
       - apparmor:unconfined
+      - systempaths=unconfined
     read_only: true
     shm_size: 2g
     tmpfs:

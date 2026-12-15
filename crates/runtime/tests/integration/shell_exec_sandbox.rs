@@ -1240,6 +1240,12 @@ mod container_seccomp_contract {
                 .any(|item| item == "apparmor:unconfined"),
             "security_opt must include apparmor:unconfined; got {security_opt:?}"
         );
+        assert!(
+            security_opt
+                .iter()
+                .any(|item| item == "systempaths=unconfined"),
+            "security_opt must include systempaths=unconfined; got {security_opt:?}"
+        );
 
         let cap_drop = yaml_list_items_under(&compose, "cap_drop");
         assert!(

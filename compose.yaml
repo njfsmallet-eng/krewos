@@ -58,9 +58,14 @@ services:
       # CAP_SYS_ADMIN.
       - seccomp:./deploy/seccomp/krewos.json
       # Required on AppArmor hosts (Debian/Ubuntu) because `docker-default` denies `mount` even
-      # inside unprivileged user namespaces; `runc` readonly/masked paths, cap_drop, and seccomp
-      # remain enforced.
+      # inside unprivileged user namespaces; cap_drop and seccomp remain enforced.
       - apparmor:unconfined
+      # Clears Docker's `/proc/*` overmounts (`MaskedPaths`/`ReadonlyPaths`) so the Linux kernel's
+      # `mount_too_revealing()` check permits `mount("proc", ...)` inside unprivileged user+PID
+      # namespaces (`agy --mode=auto`, `bwrap`); non-root agent UIDs (20001+, CapEff=0, no_new_privs)
+      # still cannot read `/proc/kcore` or write `/proc/sysrq-trigger` and `/proc/sys/*` (even in
+      # nested user namespaces), and container root still lacks CAP_SYS_RAWIO for `/proc/kcore`.
+      - systempaths=unconfined
     read_only: true
     shm_size: 2g
     tmpfs:

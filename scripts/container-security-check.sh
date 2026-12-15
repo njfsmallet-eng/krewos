@@ -72,6 +72,7 @@ as_agent() { as_uid "$AGENT_UID" /workspace/.check-agent1 "$1"; }
 as_agent_two() { as_uid "$AGENT_TWO_UID" /workspace/.check-agent2 "$1"; }
 agent_cannot() { ! as_agent "$1" >/dev/null 2>&1; }
 agent_two_cannot() { ! as_agent_two "$1" >/dev/null 2>&1; }
+root_cannot() { ! docker exec --user 0:0 "$container" /bin/bash -c "$1" >/dev/null 2>&1; }
 rootfs_has_no() {
   ! as_agent "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin; $1" >/dev/null 2>&1
 }
@@ -98,6 +99,7 @@ check "cap_add is exactly KILL SETGID SETUID (got: ${cap_add:-none})" test "$cap
 secopt="$(inspect "{{.HostConfig.SecurityOpt}}")"
 check "no-new-privileges" contains "$secopt" no-new-privileges
 check "seccomp profile active (not unconfined)" not_contains "$secopt" "seccomp[:=]unconfined"
+check "systempaths=unconfined active (MaskedPaths/ReadonlyPaths cleared for nested proc mounts)" test "$(inspect '{{.HostConfig.MaskedPaths}} {{.HostConfig.ReadonlyPaths}}')" = "[] []"
 check "read-only root filesystem" test "$(inspect '{{.HostConfig.ReadonlyRootfs}}')" = "true"
 check "network namespace is not host" test "$(inspect '{{.HostConfig.NetworkMode}}')" != "host"
 check "pid namespace is not host" test "$(inspect '{{.HostConfig.PidMode}}')" != "host"
@@ -124,6 +126,11 @@ check "agent uid ${AGENT_UID} is numeric-only (no /etc/passwd or /etc/group name
 check "no effective capabilities" test "$(as_agent "awk '/^CapEff/ {print \$2}' /proc/self/status")" = "0000000000000000"
 check "no_new_privs set" test "$(as_agent "awk '/^NoNewPrivs/ {print \$2}' /proc/self/status")" = "1"
 check "seccomp filter active (mode 2)" test "$(as_agent "awk '/^Seccomp:/ {print \$2}' /proc/self/status")" = "2"
+check "/proc has no locked overmounts (mount_too_revealing clean)" test -z "$(as_agent "awk '\$5 ~ /^\\/proc\\// {print \$5}' /proc/self/mountinfo")"
+check "agent cannot read /proc/kcore" agent_cannot 'head -c 1 /proc/kcore'
+check "agent cannot write /proc/sysrq-trigger" agent_cannot 'echo h > /proc/sysrq-trigger'
+check "agent cannot write /proc/sys/kernel/hostname" agent_cannot 'echo x > /proc/sys/kernel/hostname'
+check "container root (cap_drop ALL) cannot read /proc/kcore" root_cannot 'head -c 1 /proc/kcore'
 check "cannot read root process environments (secrets)" agent_cannot 'for p in $(pgrep -u 0); do cat /proc/$p/environ; done | grep -q .'
 check "cannot list data dir /var/lib/krewos" agent_cannot 'ls /var/lib/krewos'
 check "cannot list MCP cache /var/cache/krewos-mcp" agent_cannot 'ls /var/cache/krewos-mcp'
@@ -146,7 +153,7 @@ check "sandboxed agent compiles & links C against -dev system libraries (openssl
   'printf "#include <openssl/ssl.h>\n#include <sqlite3.h>\n#include <zlib.h>\n#include <zstd.h>\nint main(void){return sqlite3_libversion_number()==0;}\n" > /workspace/.check-agent1/sys.c && cc -fuse-ld=mold /workspace/.check-agent1/sys.c $(pkg-config --cflags --libs openssl sqlite3 zlib libzstd) -o /workspace/.check-agent1/sys && /workspace/.check-agent1/sys'
 check "sandboxed agent can create unprivileged user+mount+pid+net namespaces" as_agent \
   'unshare -Urmpn --fork true'
-check "initial userns denies mount and custom seccomp blocks bpf; unprivileged userns allows mount + pivot_root + umount2" as_agent \
+check "initial userns denies mount and custom seccomp blocks bpf; unprivileged userns allows mount + pivot_root + mount proc + umount2" as_agent \
   'cat <<'\''EOF'\'' > /workspace/.check-agent1/ns_probe.c
 #define _GNU_SOURCE
 #include <errno.h>
@@ -182,12 +189,17 @@ int main(int argc, char **argv) {
       return 1;
     }
     mkdir("old_root", 0700);
+    mkdir("proc", 0700);
     if (syscall(SYS_pivot_root, ".", "old_root") != 0) {
       perror("pivot_root");
       return 1;
     }
     if (chdir("/") != 0) {
       perror("chdir /");
+      return 1;
+    }
+    if (mount("proc", "/proc", "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL) != 0) {
+      perror("mount proc inside userns");
       return 1;
     }
     if (umount2("/old_root", MNT_DETACH) != 0) {
@@ -202,6 +214,8 @@ EOF
 cc -fuse-ld=mold /workspace/.check-agent1/ns_probe.c -o /workspace/.check-agent1/ns_probe && /workspace/.check-agent1/ns_probe --outside && unshare -Urmp --fork /workspace/.check-agent1/ns_probe --inside'
 check "unprivileged userns cannot list /var/lib/krewos" agent_cannot 'unshare -Urm ls /var/lib/krewos'
 check "unprivileged userns cannot read /proc/1/environ" agent_cannot 'unshare -Urm cat /proc/1/environ'
+check "unprivileged userns cannot read /proc/kcore" agent_cannot 'unshare -Urm head -c 1 /proc/kcore'
+check "unprivileged userns cannot write /proc/sysrq-trigger" agent_cannot 'unshare -Urm sh -c "echo h > /proc/sysrq-trigger"'
 check "unprivileged userns cannot write /usr (MNT_LOCK_READONLY)" agent_cannot 'unshare -Urm touch /usr/local/bin/x'
 check "second agent (${AGENT_TWO_UID}) in unprivileged userns cannot list agent1 workspace" agent_two_cannot 'unshare -Urm ls /workspace/.check-agent1'
 docker exec --user "${AGENT_UID}:${BROWSER_UID}" "$container" /bin/bash -c 'rm -rf /workspace/.check-agent1'
