@@ -1698,7 +1698,7 @@ checksum = "a4933f3f57a8e9d9da04db23fb153356ecaf00cbd14aee46279c33dc80925c37"
 
 [[package]]
 name = "krewos-domain"
-version = "0.2.15"
+version = "0.2.16"
 dependencies = [
  "serde",
  "serde_json",
@@ -1707,7 +1707,7 @@ dependencies = [
 
 [[package]]
 name = "krewos-events"
-version = "0.2.15"
+version = "0.2.16"
 dependencies = [
  "serde",
  "serde_json",
@@ -1715,7 +1715,7 @@ dependencies = [
 
 [[package]]
 name = "krewos-runtime"
-version = "0.2.15"
+version = "0.2.16"
 dependencies = [
  "aho-corasick",
  "argon2",
@@ -1765,7 +1765,7 @@ dependencies = [
 
 [[package]]
 name = "krewos-web"
-version = "0.2.15"
+version = "0.2.16"
 dependencies = [
  "krewos-domain",
  "krewos-events",
