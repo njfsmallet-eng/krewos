@@ -1033,3 +1033,235 @@ async fn workspace_cleanup_spec_removes_0700_and_0500_subdirs() {
         .await
         .expect("idempotent when missing");
 }
+
+mod container_seccomp_contract {
+    use std::path::PathBuf;
+
+    use serde_json::Value;
+
+    fn repo_root() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()
+            .expect("canonical repo root")
+    }
+
+    fn load_seccomp_profile() -> Value {
+        let path = repo_root().join("deploy/seccomp/krewos.json");
+        let raw = std::fs::read_to_string(&path)
+            .unwrap_or_else(|err| panic!("failed to read {}: {err}", path.display()));
+        serde_json::from_str(&raw)
+            .unwrap_or_else(|err| panic!("invalid JSON in {}: {err}", path.display()))
+    }
+
+    fn is_unconditional_allow_rule(rule: &Value) -> bool {
+        if rule.get("action").and_then(Value::as_str) != Some("SCMP_ACT_ALLOW") {
+            return false;
+        }
+        let has_args = rule
+            .get("args")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty());
+        let has_includes = rule
+            .get("includes")
+            .and_then(Value::as_object)
+            .is_some_and(|m| !m.is_empty());
+        !has_args && !has_includes
+    }
+
+    fn rule_names(rule: &Value) -> impl Iterator<Item = &str> {
+        rule.get("names")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+    }
+
+    #[test]
+    fn krewos_seccomp_profile_allows_userns_sandbox_syscalls_and_blocks_dangerous_ones() {
+        let profile = load_seccomp_profile();
+
+        assert_eq!(
+            profile.get("defaultAction").and_then(Value::as_str),
+            Some("SCMP_ACT_ERRNO")
+        );
+        assert_eq!(
+            profile.get("defaultErrnoRet").and_then(Value::as_u64),
+            Some(1)
+        );
+        assert!(
+            profile
+                .get("archMap")
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty()),
+            "archMap must be a non-empty array"
+        );
+        let syscalls = profile
+            .get("syscalls")
+            .and_then(Value::as_array)
+            .expect("syscalls must be an array");
+        assert!(!syscalls.is_empty(), "syscalls must not be empty");
+
+        let required_userns_syscalls = [
+            "chroot",
+            "clone",
+            "clone3",
+            "fsconfig",
+            "fsmount",
+            "fsopen",
+            "fspick",
+            "mount",
+            "mount_setattr",
+            "move_mount",
+            "open_tree",
+            "pivot_root",
+            "setdomainname",
+            "sethostname",
+            "setns",
+            "umount",
+            "umount2",
+            "unshare",
+        ];
+
+        for name in required_userns_syscalls {
+            let allowed_unconditionally = syscalls
+                .iter()
+                .filter(|rule| is_unconditional_allow_rule(rule))
+                .any(|rule| rule_names(rule).any(|n| n == name));
+            assert!(
+                allowed_unconditionally,
+                "syscall `{name}` must have an unconditional SCMP_ACT_ALLOW rule (no args mask, no includes.caps)"
+            );
+        }
+
+        let dangerous_syscalls = [
+            "bpf",
+            "kcmp",
+            "pidfd_getfd",
+            "io_uring_setup",
+            "io_uring_enter",
+            "io_uring_register",
+            "keyctl",
+            "add_key",
+            "request_key",
+            "init_module",
+            "finit_module",
+            "delete_module",
+            "kexec_load",
+            "kexec_file_load",
+            "reboot",
+            "perf_event_open",
+            "fanotify_init",
+            "open_by_handle_at",
+            "quotactl",
+            "quotactl_fd",
+            "syslog",
+            "iopl",
+            "ioperm",
+            "swapon",
+            "swapoff",
+            "acct",
+        ];
+
+        for name in dangerous_syscalls {
+            let exposed_without_caps = syscalls
+                .iter()
+                .filter(|rule| rule.get("action").and_then(Value::as_str) == Some("SCMP_ACT_ALLOW"))
+                .filter(|rule| {
+                    rule.pointer("/includes/caps")
+                        .and_then(Value::as_array)
+                        .is_none_or(Vec::is_empty)
+                })
+                .any(|rule| rule_names(rule).any(|n| n == name));
+            assert!(
+                !exposed_without_caps,
+                "dangerous syscall `{name}` must NEVER be allowed without includes.caps"
+            );
+        }
+    }
+
+    fn yaml_list_items_under(compose: &str, key: &str) -> Vec<String> {
+        let mut items = Vec::new();
+        let mut in_section = false;
+        let mut section_indent = 0usize;
+        for line in compose.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let indent = line.len() - line.trim_start().len();
+            if in_section {
+                if indent <= section_indent && !trimmed.starts_with('-') {
+                    break;
+                }
+                if let Some(rest) = trimmed.strip_prefix('-') {
+                    let val = rest
+                        .split('#')
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                        .trim_matches('"')
+                        .trim_matches('\'')
+                        .to_string();
+                    if !val.is_empty() {
+                        items.push(val);
+                    }
+                }
+            } else if trimmed == format!("{key}:") {
+                in_section = true;
+                section_indent = indent;
+            }
+        }
+        items
+    }
+
+    #[test]
+    fn compose_yaml_enforces_krewos_seccomp_and_minimal_caps() {
+        let path = repo_root().join("compose.yaml");
+        let compose = std::fs::read_to_string(&path)
+            .unwrap_or_else(|err| panic!("failed to read {}: {err}", path.display()));
+
+        let security_opt = yaml_list_items_under(&compose, "security_opt");
+        assert!(
+            security_opt
+                .iter()
+                .any(|item| item == "seccomp:./deploy/seccomp/krewos.json"),
+            "security_opt must include seccomp:./deploy/seccomp/krewos.json; got {security_opt:?}"
+        );
+        assert!(
+            security_opt
+                .iter()
+                .any(|item| item == "no-new-privileges:true"),
+            "security_opt must include no-new-privileges:true; got {security_opt:?}"
+        );
+        assert!(
+            security_opt
+                .iter()
+                .any(|item| item == "apparmor:unconfined"),
+            "security_opt must include apparmor:unconfined; got {security_opt:?}"
+        );
+
+        let cap_drop = yaml_list_items_under(&compose, "cap_drop");
+        assert!(
+            cap_drop.iter().any(|c| c == "ALL"),
+            "cap_drop must include ALL; got {cap_drop:?}"
+        );
+
+        let mut cap_add = yaml_list_items_under(&compose, "cap_add");
+        cap_add.sort();
+        assert_eq!(
+            cap_add,
+            vec!["KILL", "SETGID", "SETUID"],
+            "cap_add must contain only SETUID, SETGID, KILL"
+        );
+
+        assert!(
+            !compose.contains("seccomp:unconfined") && !compose.contains("seccomp=unconfined"),
+            "compose.yaml must never disable seccomp"
+        );
+        assert!(
+            !compose.contains("privileged: true") && !compose.contains("privileged:true"),
+            "compose.yaml must never enable privileged mode"
+        );
+    }
+}

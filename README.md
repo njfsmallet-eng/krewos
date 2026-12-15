@@ -62,6 +62,14 @@ KREWOS_LLM_REASONING_EFFORT=medium
 
 ### 3. Create `compose.yaml`
 
+Download the KrewOS seccomp profile (required so sandboxes like `agy --mode=auto` or `bwrap` can create unprivileged user namespaces without `CAP_SYS_ADMIN`):
+
+```bash
+mkdir -p deploy/seccomp && curl -fsSL https://raw.githubusercontent.com/njfsmallet-eng/krewos/main/deploy/seccomp/krewos.json -o deploy/seccomp/krewos.json
+```
+
+Then create `compose.yaml`:
+
 ```yaml
 services:
   krewos:
@@ -94,6 +102,8 @@ services:
       - KILL
     security_opt:
       - no-new-privileges:true
+      - seccomp:./deploy/seccomp/krewos.json
+      - apparmor:unconfined
     read_only: true
     shm_size: 2g
     tmpfs:

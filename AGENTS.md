@@ -29,7 +29,7 @@ Rust **edition 2024** workspace (four crates: `domain`, `events`, `runtime`, `we
 - `crates/web/` — Leptos SSR UI & client assets:
   - `cosmos.rs`, `login.rs`, `workspace.rs`, `terminal.rs`, `browser.rs`, `routines.rs`, `vault.rs`, `permissions.rs`, `diff.rs` — SSR views and HTML fragments
   - `js/` (`62_orrery.js`, `70_stream.js`, …) & `styles.rs` — Three.js 3D Orrery, SSE stream/presence reducer, consoles, Sora typography; contract tests in `crates/web/tests/`
-- `deploy/` — `deploy/nginx/nginx.conf` and Playwright/Chromium multi-agent pool patches (`deploy/browser/`)
+- `deploy/` — `deploy/nginx/nginx.conf`, custom `seccomp` profile (`deploy/seccomp/krewos.json`), and Playwright/Chromium multi-agent pool patches (`deploy/browser/`)
 - `mcp.json` — runtime MCP server definitions (`stdio` and Streamable HTTP)
 - `scripts/` — `check-secrets.sh`, `container-security-check.sh`; shell tests in `scripts/tests/check-secrets.sh`
 
@@ -42,14 +42,14 @@ Rust **edition 2024** workspace (four crates: `domain`, `events`, `runtime`, `we
 - **HTTP API, turns, agent loop, authentication, or SQLite store** → `crates/runtime/src/`; integration tests in `crates/runtime/tests/`
 - **UI, 3D Orrery, SSR fragments, or client JS/CSS** → `crates/web/src/`; SSR and Node harness tests in `crates/web/tests/`
 - **Environment variables & startup validation** → `.env.example` and `crates/runtime/src/server_settings.rs` (`dotenvy::dotenv_override()` loads `.env` from the working directory at startup)
-- **Container image, sandbox, or proxy config** → `Dockerfile`, `compose.yaml`, `deploy/nginx/nginx.conf`, `deploy/browser/`, `crates/runtime/src/container_supervisor.rs`, `crates/runtime/src/shell_exec.rs`
+- **Container image, sandbox, or proxy config** → `Dockerfile`, `compose.yaml`, `deploy/nginx/nginx.conf`, `deploy/seccomp/krewos.json`, `deploy/browser/`, `crates/runtime/src/container_supervisor.rs`, `crates/runtime/src/shell_exec.rs`
 
 ## Architectural & Security Invariants
 
 - **Mandatory Authentication & Startup Fail-Closed:** `KREWOS_AUTH_PASSWORD_HASH` (Argon2id PHC string, single-quoted in `.env`, generated via `cargo run -p krewos-runtime -- --hash-password`) and `KREWOS_AUTH_ORIGIN` (exact origin) are required at startup. Invalid auth, loop-guard, MCP, or SQLite settings exit at startup (`validate_startup_config`) rather than failing mid-turn. Session cookies are `HttpOnly; SameSite=Strict` (`Secure` on HTTPS); state-changing requests enforce exact `Origin`; only `GET /api/health` and `GET /api/health/live` are public.
 - **LLM BYOK & Per-Agent Secret Vault:** LLM credentials (`KREWOS_LLM_*`) are server-env only (never accepted in `POST /api/turns` or exposed on SSE/UI). Agent secrets live in SQLite (`vault/`), encrypted at rest with `ChaCha20-Poly1305` (key derived via HKDF-SHA256 from `KREWOS_VAULT_KEY` or auth settings), injected only into authorized executions, and scrubbed across tool results, PTY terminal outputs (`terminal.rs`), and workspace previews (`workspace.rs`) via `VaultRedactor`.
 - **Container UID/GID & Sandbox Isolation (`Dockerfile`, `compose.yaml`, `shell_exec.rs`):**
-  - `0:0` (`root`): `krewos` runtime (`cap_drop: ALL`, `cap_add: [SETUID, SETGID, KILL]`, `no-new-privileges`, read-only rootfs); owns `/var/lib/krewos` (`0700`: SQLite, attachments, `MEMORY.md`, auto-generated TLS certs).
+  - `0:0` (`root`): `krewos` runtime (`cap_drop: ALL`, `cap_add: [SETUID, SETGID, KILL]`, `no-new-privileges`, custom seccomp `deploy/seccomp/krewos.json` derived from Moby default without `CAP_SYS_ADMIN`, `apparmor:unconfined`, read-only rootfs); owns `/var/lib/krewos` (`0700`: SQLite, attachments, `MEMORY.md`, auto-generated TLS certs).
   - `10001:10001` (`mcp`): isolated `stdio` MCP child processes with scrubbed env (`/var/cache/krewos-mcp`, `0700`).
   - `10002:10002` (`browser`): rootless `Xorg` (`dummy` driver on `:99` with `0600` `.Xauthority` and dynamic `XRandR` up to 4K), `krewos --browser-stream` (Unix socket `/var/lib/krewos-browser/run/stream.sock` only, pure-Rust lossless `CopyRect` + dirty-rect PNG), `openbox`, `@playwright/mcp` (`127.0.0.1:8931/mcp` protected by `x-krewos-mcp-token`), and per-agent Chromium profiles (`/var/lib/krewos-browser/profiles/<id>`, `0750`, `--remote-debugging-pipe`).
   - `10003:10003` (`linuxbrew`): exclusive owner of `/home/linuxbrew` (`0755`); agents delegate `brew` commands over `/tmp/.krewos-brew.sock` under `BREW_COMMAND_LOCK`.

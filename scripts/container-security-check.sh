@@ -97,7 +97,7 @@ cap_add="$(inspect '{{range .HostConfig.CapAdd}}{{println .}}{{end}}' | sed 's/^
 check "cap_add is exactly KILL SETGID SETUID (got: ${cap_add:-none})" test "$cap_add" = "KILL SETGID SETUID"
 secopt="$(inspect "{{.HostConfig.SecurityOpt}}")"
 check "no-new-privileges" contains "$secopt" no-new-privileges
-check "default seccomp profile (not unconfined)" not_contains "$secopt" "seccomp[:=]unconfined"
+check "seccomp profile active (not unconfined)" not_contains "$secopt" "seccomp[:=]unconfined"
 check "read-only root filesystem" test "$(inspect '{{.HostConfig.ReadonlyRootfs}}')" = "true"
 check "network namespace is not host" test "$(inspect '{{.HostConfig.NetworkMode}}')" != "host"
 check "pid namespace is not host" test "$(inspect '{{.HostConfig.PidMode}}')" != "host"
@@ -123,6 +123,7 @@ check "runs as uid ${AGENT_UID}" test "$(as_agent 'id -u')" = "$AGENT_UID"
 check "agent uid ${AGENT_UID} is numeric-only (no /etc/passwd or /etc/group name)" test "$(as_agent 'id')" = "uid=${AGENT_UID} gid=${AGENT_UID} groups=${AGENT_UID}"
 check "no effective capabilities" test "$(as_agent "awk '/^CapEff/ {print \$2}' /proc/self/status")" = "0000000000000000"
 check "no_new_privs set" test "$(as_agent "awk '/^NoNewPrivs/ {print \$2}' /proc/self/status")" = "1"
+check "seccomp filter active (mode 2)" test "$(as_agent "awk '/^Seccomp:/ {print \$2}' /proc/self/status")" = "2"
 check "cannot read root process environments (secrets)" agent_cannot 'for p in $(pgrep -u 0); do cat /proc/$p/environ; done | grep -q .'
 check "cannot list data dir /var/lib/krewos" agent_cannot 'ls /var/lib/krewos'
 check "cannot list MCP cache /var/cache/krewos-mcp" agent_cannot 'ls /var/cache/krewos-mcp'
@@ -143,6 +144,66 @@ check "sandboxed agent compiles & links native Rust binary (via mold) and wasm32
   'printf "fn main() { println!(\"ok\"); }\n" > /workspace/.check-agent1/main.rs && rustc -C linker=/usr/local/bin/krewos-cc-mold /workspace/.check-agent1/main.rs -o /workspace/.check-agent1/main && test "$(/workspace/.check-agent1/main)" = "ok" && printf "#[unsafe(no_mangle)] pub extern \"C\" fn add(a: i32, b: i32) -> i32 { a + b }\n" > /workspace/.check-agent1/lib.rs && rustc --edition=2024 --target wasm32-unknown-unknown --crate-type cdylib /workspace/.check-agent1/lib.rs -o /workspace/.check-agent1/lib.wasm && test -s /workspace/.check-agent1/lib.wasm'
 check "sandboxed agent compiles & links C against -dev system libraries (openssl/sqlite3/zlib/zstd)" as_agent \
   'printf "#include <openssl/ssl.h>\n#include <sqlite3.h>\n#include <zlib.h>\n#include <zstd.h>\nint main(void){return sqlite3_libversion_number()==0;}\n" > /workspace/.check-agent1/sys.c && cc -fuse-ld=mold /workspace/.check-agent1/sys.c $(pkg-config --cflags --libs openssl sqlite3 zlib libzstd) -o /workspace/.check-agent1/sys && /workspace/.check-agent1/sys'
+check "sandboxed agent can create unprivileged user+mount+pid+net namespaces" as_agent \
+  'unshare -Urmpn --fork true'
+check "initial userns denies mount and custom seccomp blocks bpf; unprivileged userns allows mount + pivot_root + umount2" as_agent \
+  'cat <<'\''EOF'\'' > /workspace/.check-agent1/ns_probe.c
+#define _GNU_SOURCE
+#include <errno.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/mount.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+int main(int argc, char **argv) {
+  if (argc != 2) return 2;
+  if (strcmp(argv[1], "--outside") == 0) {
+    mkdir("/workspace/.check-agent1/mnt-out", 0700);
+    if (mount("tmpfs", "/workspace/.check-agent1/mnt-out", "tmpfs", 0, NULL) == 0 || errno != EPERM) {
+      fprintf(stderr, "outside mount unexpected result: errno=%d\n", errno);
+      return 1;
+    }
+    if (syscall(SYS_bpf, 0, NULL, 0) == 0 || errno != EPERM) {
+      fprintf(stderr, "outside bpf unexpected result: errno=%d\n", errno);
+      return 1;
+    }
+    return 0;
+  }
+  if (strcmp(argv[1], "--inside") == 0) {
+    mkdir("/workspace/.check-agent1/nsroot", 0700);
+    if (mount("tmpfs", "/workspace/.check-agent1/nsroot", "tmpfs", 0, "size=1m") != 0) {
+      perror("mount tmpfs inside userns");
+      return 1;
+    }
+    if (chdir("/workspace/.check-agent1/nsroot") != 0) {
+      perror("chdir nsroot");
+      return 1;
+    }
+    mkdir("old_root", 0700);
+    if (syscall(SYS_pivot_root, ".", "old_root") != 0) {
+      perror("pivot_root");
+      return 1;
+    }
+    if (chdir("/") != 0) {
+      perror("chdir /");
+      return 1;
+    }
+    if (umount2("/old_root", MNT_DETACH) != 0) {
+      perror("umount2");
+      return 1;
+    }
+    return 0;
+  }
+  return 2;
+}
+EOF
+cc -fuse-ld=mold /workspace/.check-agent1/ns_probe.c -o /workspace/.check-agent1/ns_probe && /workspace/.check-agent1/ns_probe --outside && unshare -Urmp --fork /workspace/.check-agent1/ns_probe --inside'
+check "unprivileged userns cannot list /var/lib/krewos" agent_cannot 'unshare -Urm ls /var/lib/krewos'
+check "unprivileged userns cannot read /proc/1/environ" agent_cannot 'unshare -Urm cat /proc/1/environ'
+check "unprivileged userns cannot write /usr (MNT_LOCK_READONLY)" agent_cannot 'unshare -Urm touch /usr/local/bin/x'
+check "second agent (${AGENT_TWO_UID}) in unprivileged userns cannot list agent1 workspace" agent_two_cannot 'unshare -Urm ls /workspace/.check-agent1'
 docker exec --user "${AGENT_UID}:${BROWSER_UID}" "$container" /bin/bash -c 'rm -rf /workspace/.check-agent1'
 check "prlimit available" as_agent 'command -v prlimit >/dev/null'
 check "bash-completion available" as_agent 'test -r /usr/share/bash-completion/bash_completion && . /usr/share/bash-completion/bash_completion && declare -F _get_comp_words_by_ref >/dev/null'

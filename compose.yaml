@@ -52,7 +52,15 @@ services:
       - KILL
     security_opt:
       - no-new-privileges:true
-    # Default Docker seccomp profile stays active (no `seccomp=unconfined`).
+      # Custom seccomp profile derived from Docker's default: keeps dangerous syscalls (bpf,
+      # io_uring, keyctl, perf_event_open, kexec, module loading, etc.) blocked while allowing
+      # unprivileged user-namespace sandboxes (e.g. `agy --mode=auto`, `bwrap`) without granting
+      # CAP_SYS_ADMIN.
+      - seccomp:./deploy/seccomp/krewos.json
+      # Required on AppArmor hosts (Debian/Ubuntu) because `docker-default` denies `mount` even
+      # inside unprivileged user namespaces; `runc` readonly/masked paths, cap_drop, and seccomp
+      # remain enforced.
+      - apparmor:unconfined
     read_only: true
     shm_size: 2g
     tmpfs:
