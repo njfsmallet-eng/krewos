@@ -902,6 +902,9 @@ fn sigil_presence_uses_astrophysical_raymarching_without_2d_dashed_ring_or_verti
         "pulseWhisper",
         "bodiesMoving",
         "ringsMoving",
+        "toolImpulse",
+        "toolSustain",
+        "speakBase",
     ] {
         assert!(
             !orrery.contains(forbidden),
@@ -923,10 +926,11 @@ fn sigil_presence_uses_astrophysical_raymarching_without_2d_dashed_ring_or_verti
         );
     }
     assert!(
-        sigil.contains("onEvent(\"message.delta\", beat)")
+        !sigil.contains("message.delta")
+            && sigil.contains("onEvent(\"dm.sent\"")
             && !sigil.contains("pulseWhisper")
             && !stream.contains("pulseWhisper"),
-        "50_sigil.js and 70_stream.js must contain zero dead pulseWhisper calls"
+        "50_sigil.js must not pulse on message.delta and 50_sigil.js/70_stream.js must contain zero dead pulseWhisper calls"
     );
 }
 

@@ -317,15 +317,13 @@
   /**
    * Map a server presence string to a numeric shader state `0..7` by character codes alone,
    * so the script never spells presence state literals.
-   * 0=idle('i'), 1=queued('q'), 2=thinking('th'), 3=speaking('s'), 4=tool('to'), 5=dreaming('d'), 6=error('e'), 7=awaiting_approval('a')
+   * 0=idle('i'), 1=queued('q'), 2=active('th'/'to'/'s'), 5=dreaming('d'), 6=error('e'), 7=awaiting_approval('a')
    */
   function stateCodeOf(raw) {
     if (!raw || typeof raw !== "string") return 0;
     const c0 = raw.charCodeAt(0);
-    const c1 = raw.charCodeAt(1) || 0;
     if (c0 === 113) return 1;
-    if (c0 === 116) return c1 === 111 ? 4 : 2;
-    if (c0 === 115) return 3;
+    if (c0 === 116 || c0 === 115) return 2;
     if (c0 === 100) return 5;
     if (c0 === 101) return 6;
     if (c0 === 97) return 7;
@@ -1890,21 +1888,41 @@
       return splashRad * pCon.w;
     }
 
-    /* Exospheric Vocal & Active Airglow modulated by presence carrier, tool swells, and message.delta beats */
+    /* Calm, organic exospheric airglow breathing during unified active presence */
     vec4 evalVocalAirglow(
+      vec2 p,
+      float r2d,
       float dPerp,
+      vec3 cu,
+      vec3 cv,
+      vec3 L_atmo,
       vec3 vividHue,
       vec3 sunSpectral,
       float airglowMix,
       float time
     ) {
       if (airglowMix <= 0.002) return vec4(0.0);
-      float hExo = max(0.0, dPerp - 0.985);
-      float wave = 0.64 + 0.36 * sin(hExo * 26.0 - time * 4.2);
-      float exoShell = exp(-hExo * 9.0) * smoothstep(0.84, 1.00, dPerp) * (1.0 - smoothstep(1.18, 1.32, dPerp));
-      vec3 glowCol = mix(vividHue, mix(vec3(1.0), sunSpectral, 0.35), 0.28);
-      vec3 hdr = glowCol * exoShell * wave * airglowMix * 1.38;
-      return vec4(hdr, clamp(exoShell * airglowMix * 0.52, 0.0, 0.74));
+      float dLimb = dPerp - 1.0;
+      float hExo = 0.5 * (dLimb + sqrt(dLimb * dLimb + 0.0009));
+      float breath = 0.5 + 0.5 * sin(time * 1.85);
+      float decayRate = mix(10.8, 7.6, breath);
+      float breathAmp = mix(0.76, 1.06, breath);
+      float exoShell =
+        exp(-hExo * decayRate) *
+        smoothstep(0.91, 1.005, dPerp) *
+        (1.0 - smoothstep(1.16, 1.33, dPerp));
+      vec2 dir2 = p / max(r2d, 1e-4);
+      float nA = noise3(vec3(dir2 * 2.1, time * 0.16));
+      float nB = noise3(vec3(dir2 * 3.5 + vec2(-time * 0.08, time * 0.06), 2.7));
+      float shimmer = 0.86 + 0.14 * (0.62 * nA + 0.38 * nB);
+      vec2 sun2d = vec2(dot(L_atmo, cu), dot(L_atmo, cv));
+      float sunLen = length(sun2d);
+      float limbSun = sunLen > 1e-3 ? dot(dir2, sun2d / sunLen) : 0.0;
+      float dayBias = mix(0.60, 1.08, 0.5 + 0.5 * limbSun);
+      float intensity = exoShell * breathAmp * shimmer * dayBias * airglowMix;
+      vec3 glowCol = mix(vividHue, mix(vec3(1.0), sunSpectral, 0.35), 0.26);
+      vec3 hdr = glowCol * intensity * 1.12;
+      return vec4(hdr, clamp(intensity * 0.46, 0.0, 0.70));
     }
 
     /* Nocturnal Bioluminescence & Iridescent Noctilucent Mesospheric Clouds (dreamMix) */
@@ -1975,14 +1993,9 @@
       out float errorMix
     ) {
       float activeMix = clamp(uStateMix.x, 0.0, 1.0);
-      float toolPulse = clamp(uStateMix.y, 0.0, 1.0);
-      float speakGlow = clamp(uStateMix.z, 0.0, 1.0);
+      float uiPulse = clamp(uStateMix.z, 0.0, 1.0);
       holdMix = clamp(uStateMix.w, 0.0, 1.0);
-      airglowMix = clamp(
-        max(speakGlow, activeMix * 0.62 + max(toolPulse * 0.38, speakGlow * 0.42)),
-        0.0,
-        1.0
-      );
+      airglowMix = clamp(max(activeMix, uiPulse * 0.72), 0.0, 1.0);
       queuedMix = clamp(uAuxMix.x, 0.0, 1.0);
       dreamMix = clamp(uAuxMix.y, 0.0, 1.0);
       errorMix = clamp(uAuxMix.z, 0.0, 1.0);
@@ -2060,7 +2073,7 @@
 
       vec3 atmosphereColor = mix(vividPlanetHue, mix(vec3(1.0), sunSpectral, 0.25), 0.22);
       float subSolarLimb = pow(max(1.0 - ndotv, 1e-4), 4.2) * pow(clamp(ndotl + 0.12, 1e-4, 1.0), 1.2);
-      float rimStateBoost = 1.0 + 0.46 * airglowMix;
+      float rimStateBoost = 1.0 + 0.30 * airglowMix;
       vec3 atmosphere = (atmosphereColor * fresnel * daySide * atmoRimWeight * rimStateBoost +
         mix(atmosphereColor, vec3(1.0, 0.95, 0.82), 0.45) * subSolarLimb * 1.45) * ringShadow;
       float atmoDayMask = smoothstep(-0.14, 0.34, ndotl);
@@ -2075,6 +2088,9 @@
       float dPerp,
       float limbAa,
       float detailLod,
+      vec3 cu,
+      vec3 cv,
+      vec3 L_atmo,
       bool hitSphere,
       vec3 sphereCol,
       float sphereAlpha,
@@ -2091,7 +2107,9 @@
          evalPetrovaPlanetSplash(p, r2d, uPetrovaContactB, uTime + 3.7)) *
         atmoEdgeMask;
 
-      vec4 vocalGlow = evalVocalAirglow(dPerp, vividPlanetHue, sunSpectral, airglowMix, uTime);
+      vec4 vocalGlow = evalVocalAirglow(
+        p, r2d, dPerp, cu, cv, L_atmo, vividPlanetHue, sunSpectral, airglowMix, uTime
+      );
       vec4 eclipseDiamond = evalDiamondEclipse(
         p, r2d, dPerp, limbAa, detailLod, holdMix, uTime, vividPlanetHue, false
       );
@@ -2106,7 +2124,7 @@
       if (hitSphere) {
         vec3 exoBg = atmoHalo + stormState.rgb * 0.72 * atmoEdgeMask;
         vec3 diskCol = mix(exoBg, sphereCol, sphereAlpha);
-        diskCol += petrovaSplashHdr * 1.32 + (vocalGlow.rgb * mix(1.0, 0.52, sphereAlpha) + eclipseDiamond.rgb) * atmoEdgeMask;
+        diskCol += petrovaSplashHdr * 1.32 + (vocalGlow.rgb + eclipseDiamond.rgb) * atmoEdgeMask;
         vec3 diskTone = aces(diskCol * 0.96);
         float diskLuma = max(diskTone.r, max(diskTone.g, diskTone.b));
         float haloAlpha = clamp(max(diskLuma * 0.95, stateExoAlpha), 0.0, 0.95);
@@ -2140,14 +2158,9 @@
       if (r2d > 1.58) discard;
 
       float activeMix = clamp(uStateMix.x, 0.0, 1.0);
-      float toolPulse = clamp(uStateMix.y, 0.0, 1.0);
-      float speakGlow = clamp(uStateMix.z, 0.0, 1.0);
+      float uiPulse = clamp(uStateMix.z, 0.0, 1.0);
       float holdMix = clamp(uStateMix.w, 0.0, 1.0);
-      float airglowMix = clamp(
-        max(speakGlow, activeMix * 0.62 + max(toolPulse * 0.38, speakGlow * 0.42)),
-        0.0,
-        1.0
-      );
+      float airglowMix = clamp(max(activeMix, uiPulse * 0.72), 0.0, 1.0);
       float queuedMix = clamp(uAuxMix.x, 0.0, 1.0);
       float dreamMix = clamp(uAuxMix.y, 0.0, 1.0);
       float errorMix = clamp(uAuxMix.z, 0.0, 1.0);
@@ -2353,7 +2366,7 @@
             float archNoise = clamp(turb * 0.68 + (0.5 + 0.5 * max(archWaveA, archWaveB)) * 0.32, 0.0, 1.0);
             float promArch = (archNoise * archNoise * archNoise) * (archTubeA * 3.45 + archTubeB * 2.60 + archLegs * 2.35) * smoothstep(0.94, 0.14, abs(viewZ));
             float chromoShell = exp(-h * 10.5);
-            float vocalBreath = 1.0 + 0.52 * airglowMix * (0.55 + 0.45 * sin(h * 14.0 - uTime * 4.0));
+            float vocalBreath = 1.0 + 0.42 * airglowMix * (0.55 + 0.45 * sin(uTime * 1.85 - h * 5.0));
             float coronaShell = exp(-h * mix(4.0, 2.35, coronaCalm)) * smoothstep(coronaOuter, 1.05, dist) * vocalBreath;
 
             float rho = chromoShell * (0.85 + 1.65 * dipoleArch + 1.05 * streamer + 1.45 * promFilament + 1.95 * promArch) +
@@ -2642,7 +2655,9 @@
          evalPetrovaPlanetSplash(p, r2d, uPetrovaContactB, uTime + 3.7)) *
         atmoEdgeMask;
 
-      vec4 vocalGlow = evalVocalAirglow(dPerp, vividPlanetHue, sunSpectral, airglowMix, uTime);
+      vec4 vocalGlow = evalVocalAirglow(
+        p, r2d, dPerp, cu, cv, L_atmo, vividPlanetHue, sunSpectral, airglowMix, uTime
+      );
       vec4 eclipseDiamond = evalDiamondEclipse(
         p, r2d, dPerp, limbAa, detailLod, holdMix, uTime, vividPlanetHue, false
       );
@@ -2664,7 +2679,7 @@
           vec3 frontRingHdr = mix(ringCol * 0.38, ringCol, ringPattern);
           diskCol = mix(diskCol, frontRingHdr, ringOcc * sphereAlpha);
         }
-        diskCol += petrovaSplashHdr * 1.32 + (vocalGlow.rgb * mix(1.0, 0.52, sphereAlpha) + eclipseDiamond.rgb) * atmoEdgeMask;
+        diskCol += petrovaSplashHdr * 1.32 + (vocalGlow.rgb + eclipseDiamond.rgb) * atmoEdgeMask;
         vec3 diskTone = aces(diskCol * 0.96);
         float diskLuma = max(diskTone.r, max(diskTone.g, diskTone.b));
         float haloAlpha = clamp(max(max(diskLuma * 0.95, ringAlpha), stateExoAlpha), 0.0, 0.95);
@@ -2732,7 +2747,7 @@
     void main() {
       vec2 p = (vUv * 2.0 - 1.0) * 1.6;
       float r2d = length(p);
-      float stateHaloMix = max(max(uStateMix.x, uStateMix.y), max(max(uStateMix.z, uStateMix.w), uAuxMix.z));
+      float stateHaloMix = max(max(uStateMix.x, uStateMix.z), max(uStateMix.w, uAuxMix.z));
       float maxPlanetR = (max(uPetrovaContactA.w, uPetrovaContactB.w) > 0.002 || stateHaloMix > 0.002) ? 1.38 : 1.15;
       if (r2d > maxPlanetR) discard;
 
@@ -3002,7 +3017,7 @@
       }
 
       vec4 outPix = finalizePlanetNoRing(
-        p, r2d, dPerp, limbAa, detailLod, hitSphere, sphereCol, sphereAlpha,
+        p, r2d, dPerp, limbAa, detailLod, cu, cv, L_atmo, hitSphere, sphereCol, sphereAlpha,
         atmo, stormState, vividPlanetHue, sunSpectral, airglowMix, holdMix
       );
       float a = outPix.a * uFade;
@@ -3035,7 +3050,7 @@
     void main() {
       vec2 p = (vUv * 2.0 - 1.0) * 1.6;
       float r2d = length(p);
-      float stateHaloMix = max(max(uStateMix.x, uStateMix.y), max(max(uStateMix.z, uStateMix.w), uAuxMix.z));
+      float stateHaloMix = max(max(uStateMix.x, uStateMix.z), max(uStateMix.w, uAuxMix.z));
       float maxPlanetR = (max(uPetrovaContactA.w, uPetrovaContactB.w) > 0.002 || stateHaloMix > 0.002) ? 1.38 : 1.15;
       if (r2d > maxPlanetR) discard;
 
@@ -3247,7 +3262,7 @@
       }
 
       vec4 outPix = finalizePlanetNoRing(
-        p, r2d, dPerp, limbAa, detailLod, hitSphere, sphereCol, sphereAlpha,
+        p, r2d, dPerp, limbAa, detailLod, cu, cv, L_atmo, hitSphere, sphereCol, sphereAlpha,
         atmo, stormState, vividPlanetHue, sunSpectral, airglowMix, holdMix
       );
       float a = outPix.a * uFade;
@@ -3933,9 +3948,7 @@
       const hasRing = shape.bodyType === 1;
       const baseMaxR = shape.bodyType === 0 ? 1.58 : hasRing ? 1.68 : 1.16;
       const initCode = stateCodeOf(agent.state);
-      const initActive = initCode === 2 || initCode === 3 || initCode === 4 ? 1 : 0;
-      const initTool = initCode === 4 ? 1 : 0;
-      const initSpeak = initCode === 3 ? 0.56 : 0;
+      const initActive = initCode === 2 ? 1 : 0;
       const initHold = initCode === 7 ? 1 : 0;
       const initQueued = initCode === 1 ? 1 : 0;
       const initDream = initCode === 5 ? 1 : 0;
@@ -3963,7 +3976,7 @@
         uShade: { value: shape.shade },
         uTilt: { value: tiltRad },
         uStateMix: {
-          value: new THREE.Vector4(initActive, initTool * 0.68, initSpeak, initHold),
+          value: new THREE.Vector4(initActive, 0, 0, initHold),
         },
         uAuxMix: {
           value: new THREE.Vector4(initQueued, initDream, initError, 0),
@@ -4032,16 +4045,10 @@
         orbitalPos: new THREE.Vector3(),
         spinPhase: 0.001,
         stateCode: initCode,
-        prevStateCode: initCode,
         activeMix: initActive,
         activeHold: initActive > 0 ? 0.32 : 0,
-        toolImpulse: 0,
-        toolSustain: initTool,
-        toolPulse: initTool * 0.68,
-        speakBase: initSpeak,
-        speakPulseTarget: 0,
-        speakPulse: 0,
-        speakGlow: initSpeak,
+        uiPulseTarget: 0,
+        uiPulse: 0,
         holdMix: initHold,
         queuedMix: initQueued,
         dreamMix: initDream,
@@ -4965,21 +4972,16 @@
         }
         if (!b.group.visible) return;
         const sc = b.stateCode;
-        const rawAct = sc === 2 || sc === 3 || sc === 4;
+        const rawAct = sc === 2;
         const actGoal = rawAct || (sc === 1 && b.activeHold > 0) ? 1 : 0;
-        const toolSusGoal = sc === 4 ? 1 : 0;
-        const speakBaseGoal = sc === 3 ? 0.56 : 0;
         const holdGoal = sc === 7 ? 1 : 0;
         const queuedGoal = sc === 1 ? 1 : 0;
         const dreamGoal = sc === 5 ? 1 : 0;
         const errorGoal = sc === 6 ? 1 : 0;
         if (
           !settled(b.activeMix, actGoal) ||
-          !settled(b.toolSustain, toolSusGoal) ||
-          b.toolImpulse > 0.002 ||
-          !settled(b.speakBase, speakBaseGoal) ||
-          b.speakPulse > 0.002 ||
-          b.speakPulseTarget > 0.002 ||
+          b.uiPulse > 0.002 ||
+          b.uiPulseTarget > 0.002 ||
           !settled(b.holdMix, holdGoal) ||
           !settled(b.queuedMix, queuedGoal) ||
           !settled(b.dreamMix, dreamGoal) ||
@@ -5145,7 +5147,7 @@
           const cb = bodiesById.get(id);
           if (!cb) return false;
           const csc = cb.stateCode;
-          return csc === 2 || csc === 3 || csc === 4 || csc === 7;
+          return csc === 2 || csc === 7;
         });
 
       bodiesById.forEach((body) => {
@@ -5160,13 +5162,9 @@
 
         const snapNear = (v, g) => (Math.abs(v - g) < 0.0008 ? g : v);
         const sc = body.stateCode;
-        if (sc === 4 && body.prevStateCode !== 4) {
-          body.toolImpulse = 1.0;
-        }
-        body.prevStateCode = sc;
 
-        /* 1. Anti-strobe active presence carrier (never dips on fast thinking <-> tool <-> speaking chains) */
-        const rawAct = sc === 2 || sc === 3 || sc === 4;
+        /* 1. Unified active presence carrier (anti-strobe hold across transient queued phases) */
+        const rawAct = sc === 2;
         if (rawAct) {
           body.activeHold = 0.32;
         } else if (sc === 1 && body.activeHold > 0) {
@@ -5175,36 +5173,18 @@
           body.activeHold = 0;
         }
         const actGoal = rawAct || (sc === 1 && body.activeHold > 0) ? 1 : 0;
-        const actRate = actGoal > body.activeMix ? ease(6.8) : ease(5.2);
+        const actRate = actGoal > body.activeMix ? ease(5.6) : ease(4.6);
         body.activeMix = snapNear(lerp(body.activeMix, actGoal, actRate), actGoal);
 
-        /* 2. Ballistic tool airglow swell (~750ms physical decay) + sustained cadence */
-        if (sc !== 4 && body.toolImpulse > 0) {
-          body.toolImpulse *= Math.exp(-dt * 4.4);
-          if (body.toolImpulse < 0.002) body.toolImpulse = 0;
+        /* 2. Gentle one-shot UI acknowledgement (Genesis / Circle pick / idle DM send) */
+        if (body.uiPulseTarget > 0) {
+          body.uiPulseTarget *= Math.exp(-dt * 4.8);
+          if (body.uiPulseTarget < 0.002) body.uiPulseTarget = 0;
         }
-        const toolSusGoal = sc === 4 ? 1 : 0;
-        const toolSusRate = toolSusGoal > body.toolSustain ? ease(3.6) : ease(5.6);
-        body.toolSustain = snapNear(lerp(body.toolSustain, toolSusGoal, toolSusRate), toolSusGoal);
-        body.toolPulse = Math.max(body.toolImpulse, body.toolSustain * 0.68);
+        const uiPulseRate = body.uiPulseTarget > body.uiPulse ? ease(10.0) : ease(4.8);
+        body.uiPulse = snapNear(lerp(body.uiPulse, body.uiPulseTarget, uiPulseRate), body.uiPulseTarget);
 
-        /* 3. Vocal exospheric airglow / coronal breath driven by speaking + streaming message.delta beats */
-        const speakBaseGoal = sc === 3 ? 0.56 : 0;
-        const speakBaseRate = speakBaseGoal > body.speakBase ? ease(6.6) : ease(5.2);
-        body.speakBase = snapNear(lerp(body.speakBase, speakBaseGoal, speakBaseRate), speakBaseGoal);
-        if (body.speakPulseTarget > 0) {
-          body.speakPulseTarget *= Math.exp(-dt * 5.4);
-          if (body.speakPulseTarget < 0.002) body.speakPulseTarget = 0;
-        }
-        const pulseRate =
-          body.speakPulseTarget > body.speakPulse ? ease(15.0) : ease(5.4);
-        body.speakPulse = snapNear(
-          lerp(body.speakPulse, body.speakPulseTarget, pulseRate),
-          body.speakPulseTarget,
-        );
-        body.speakGlow = Math.min(1, body.speakBase + body.speakPulse * 0.44);
-
-        /* 4. Eclipse stasis (awaiting_approval) & secondary astrophysical states */
+        /* 3. Eclipse stasis (awaiting_approval) & secondary astrophysical states */
         const holdGoal = sc === 7 ? 1 : 0;
         const queuedGoal = sc === 1 ? 1 : 0;
         const dreamGoal = sc === 5 ? 1 : 0;
@@ -5215,7 +5195,7 @@
         body.errorMix = snapNear(lerp(body.errorMix, errorGoal, ease(6.0)), errorGoal);
 
         const memberIdx = mode === "circle" ? circleMembers.indexOf(body.id) : -1;
-        const isSpotlight = sc === 2 || sc === 3 || sc === 4 || sc === 7;
+        const isSpotlight = sc === 2 || sc === 7;
         body.peerDimGoal =
           memberIdx >= 0 && anyCouncilSpotlight && !isSpotlight ? 0.55 : 0;
         body.peerDim = snapNear(
@@ -5225,8 +5205,8 @@
 
         body.bodyUniforms.uStateMix.value.set(
           body.activeMix,
-          body.toolPulse,
-          body.speakGlow,
+          0,
+          body.uiPulse,
           body.holdMix,
         );
         body.bodyUniforms.uAuxMix.value.set(
@@ -6132,8 +6112,7 @@
           b.bodyUniforms.uPetrovaContactB.value.w > 0.001;
         const hasStateHalo =
           b.activeMix > 0.002 ||
-          b.toolPulse > 0.002 ||
-          b.speakGlow > 0.002 ||
+          b.uiPulse > 0.002 ||
           b.holdMix > 0.002 ||
           b.errorMix > 0.002;
         const needMaxR = hasPetrova ? 1.39 : hasStateHalo ? 1.38 : b.baseMaxR;
@@ -6619,20 +6598,16 @@
       setPresence(agentId, presenceStr) {
         const body = bodiesById.get(agentId);
         if (!body) return;
-        const nextCode = stateCodeOf(presenceStr);
-        if (nextCode === 4 && body.stateCode !== 4) {
-          body.toolImpulse = 1.0;
-        }
-        body.stateCode = nextCode;
+        body.stateCode = stateCodeOf(presenceStr);
         followOrbit();
       },
       pulseBody(agentId, strength = 1) {
         const body = bodiesById.get(agentId);
         if (body) {
           const boost = Math.min(1, Math.max(0.2, Number(strength) || 1) * 0.45);
-          body.speakPulseTarget = Math.min(
+          body.uiPulseTarget = Math.min(
             1,
-            Math.max(body.speakPulseTarget || 0, 0.42 + boost * 0.58),
+            Math.max(body.uiPulseTarget || 0, 0.42 + boost * 0.58),
           );
         }
         followOrbit();

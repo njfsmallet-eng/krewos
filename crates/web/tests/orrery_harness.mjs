@@ -662,25 +662,41 @@ if (!(agent2Impostor.material.uniforms.uAuxMix.value.w > 0.35)) {
     `circle: idle peer agent-2 should receive subtle council penumbra (peerDim > 0.35) while agent-1 speaks, got ${agent2Impostor.material.uniforms.uAuxMix.value.w}`,
   );
 }
-// pulseBody on streaming message.delta boosts vocal airglow (uStateMix.z) smoothly; dead pulseWhisper hook is gone.
-const baseSpeakGlow = agent1Impostor.material.uniforms.uStateMix.value.z;
-sky.pulseBody("agent-1", 1.0);
-for (let i = 0; i < 6; i += 1) frame(20);
-const pulsedSpeakGlow = agent1Impostor.material.uniforms.uStateMix.value.z;
-if (!(pulsedSpeakGlow > baseSpeakGlow + 0.08)) {
-  fail(`speaking: sky.pulseBody() must boost vocal airglow uStateMix.z (before=${baseSpeakGlow}, after=${pulsedSpeakGlow})`);
-}
 if ("pulseWhisper" in sky) {
   fail("orrery: dead pulseWhisper no-op method must be removed from orreryView");
 }
 for (let i = 0; i < 95; i += 1) frame(20);
 if (sky.isActive()) {
-  fail("circle: sky.isActive() must return false once steady-state speaking envelope and pulse have settled");
+  fail("circle: sky.isActive() must return false once steady-state active envelope has settled");
 }
 
-// Anti-strobe carrier + ballistic tool impulse contract:
-// A 1-frame (16ms) flash `tool` call between `thinking` phases must NEVER dip `activeMix` (`uStateMix.x`),
-// and must fire a ballistic `toolPulse` (`uStateMix.y`) that decays smoothly over ~750ms instead of popping off.
+// Unified active state contract (`thinking` / `tool` / `speaking` must produce the exact same
+// visual uniform state with zero single-frame tool flash or speaking delta spikes) + idle pulseBody.
+const steadyByActivePhase = {};
+for (const activePhase of ["thinking", "tool", "speaking"]) {
+  sky.setPresence("agent-1", activePhase);
+  for (let i = 0; i < 45; i += 1) frame(20);
+  const st = agent1Impostor.material.uniforms.uStateMix.value;
+  steadyByActivePhase[activePhase] = { x: st.x, y: st.y, z: st.z, w: st.w };
+  if (!(st.x > 0.95 && st.y === 0 && st.z === 0 && st.w === 0)) {
+    fail(
+      `unified active: '${activePhase}' must converge to activeMix>0.95 with y=0,z=0,w=0, got (${st.x}, ${st.y}, ${st.z}, ${st.w})`,
+    );
+  }
+}
+for (const [a, b] of [
+  ["thinking", "tool"],
+  ["tool", "speaking"],
+]) {
+  const sa = steadyByActivePhase[a];
+  const sb = steadyByActivePhase[b];
+  if (Math.abs(sa.x - sb.x) > 1e-4 || sa.y !== sb.y || sa.z !== sb.z) {
+    fail(
+      `unified active: '${a}' and '${b}' must render identically (${JSON.stringify(sa)} vs ${JSON.stringify(sb)})`,
+    );
+  }
+}
+
 sky.setPresence("agent-1", "thinking");
 for (let i = 0; i < 40; i += 1) frame(20);
 const carrierBeforeTool = agent1Impostor.material.uniforms.uStateMix.value.x;
@@ -688,25 +704,42 @@ if (!(carrierBeforeTool > 0.85)) {
   fail(`anti-strobe: expected carrier activeMix > 0.85 in thinking, got ${carrierBeforeTool}`);
 }
 sky.setPresence("agent-1", "tool");
-frame(20); // Only 16ms in `tool` (like a fast read_file / lsp call)!
-const peakToolPulse = agent1Impostor.material.uniforms.uStateMix.value.y;
-sky.setPresence("agent-1", "thinking");
+frame(20); // 16ms tool phase transition must cause zero flash or dip
+const atToolFrame = agent1Impostor.material.uniforms.uStateMix.value;
+if (
+  atToolFrame.y !== 0 ||
+  atToolFrame.z !== 0 ||
+  Math.abs(atToolFrame.x - carrierBeforeTool) >= 0.01
+) {
+  fail(
+    `unified active: 16ms tool transition must not flash or jump (before=${carrierBeforeTool}, atTool=(${atToolFrame.x}, ${atToolFrame.y}, ${atToolFrame.z}))`,
+  );
+}
+sky.setPresence("agent-1", "speaking");
 let minCarrierDuringChain = 1.0;
 for (let i = 0; i < 15; i += 1) {
   frame(20);
-  minCarrierDuringChain = Math.min(
-    minCarrierDuringChain,
-    agent1Impostor.material.uniforms.uStateMix.value.x,
-  );
-}
-const midDecayToolPulse = agent1Impostor.material.uniforms.uStateMix.value.y;
-if (!(peakToolPulse > 0.85 && midDecayToolPulse > 0.25 && midDecayToolPulse < peakToolPulse)) {
-  fail(
-    `anti-strobe: 16ms tool call must fire ballistic toolPulse with >=750ms physical decay (peak=${peakToolPulse}, at +240ms=${midDecayToolPulse})`,
-  );
+  const v = agent1Impostor.material.uniforms.uStateMix.value;
+  if (v.y !== 0 || v.z !== 0) {
+    fail(`unified active: tool/speak channels must stay zero during speaking, got y=${v.y}, z=${v.z}`);
+  }
+  minCarrierDuringChain = Math.min(minCarrierDuringChain, v.x);
 }
 if (!(minCarrierDuringChain > 0.85)) {
-  fail(`anti-strobe: carrier activeMix dipped during thinking->tool->thinking chain (min=${minCarrierDuringChain})`);
+  fail(`anti-strobe: carrier activeMix dipped during thinking->tool->speaking chain (min=${minCarrierDuringChain})`);
+}
+
+sky.setPresence("agent-1", "idle");
+for (let i = 0; i < 95; i += 1) frame(20);
+sky.pulseBody("agent-1", 1.0);
+for (let i = 0; i < 6; i += 1) frame(20);
+const idlePulseZ = agent1Impostor.material.uniforms.uStateMix.value.z;
+if (!(idlePulseZ > 0.2)) {
+  fail(`idle pulseBody: sky.pulseBody() while idle must smoothly drive uStateMix.z > 0.2, got ${idlePulseZ}`);
+}
+for (let i = 0; i < 95; i += 1) frame(20);
+if (sky.isActive()) {
+  fail("idle pulseBody: sky.isActive() must settle back to false once pulseBody decays");
 }
 
 // awaiting_approval: Annular Eclipse & Amber Diamond Ring + relativistic time-dilation stasis (~0.08x spin & moons).
@@ -807,9 +840,12 @@ for (const forbiddenToken of [
   "polarMagnetoHood",
   "auroraCurtain",
   "spokeWave",
+  "sin(hExo * 26.0 - time * 4.2)",
+  "max(0.0, dPerp - 0.985)",
+  "mix(1.0, 0.52, sphereAlpha)",
 ]) {
   if (agent1Impostor.material.fragmentShader.includes(forbiddenToken)) {
-    fail(`shader: BODY_FRAGMENT must not include removed polar aurora or storm shader token '${forbiddenToken}'`);
+    fail(`shader: BODY_FRAGMENT must not include removed polar aurora, storm, or radar-halo artifact '${forbiddenToken}'`);
   }
 }
 
