@@ -692,6 +692,70 @@ fn is_prompt_expansion_env_key(upper: &str) -> bool {
     matches!(upper, "PS0" | "PS1" | "PS2" | "PS4")
 }
 
+fn is_read_target_word_unsafe(word: &AnalyzedWord) -> bool {
+    if word.has_unresolved_dynamic {
+        return true;
+    }
+    word.resolved_texts().into_iter().any(|t| {
+        let base_var = t.split('[').next().unwrap_or(t.as_str());
+        is_unsafe_env_key(base_var)
+    })
+}
+
+/// Returns `true` when any target variable/array operand of Bash `read` resolves to (or could
+/// dynamically expand to) an unsafe shell/process environment variable (`PATH`, `IFS`, `LD_PRELOAD`, …).
+fn read_targets_unsafe_env_var(args: &[AnalyzedWord]) -> bool {
+    let mut after_options = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        let word = &args[i];
+        if !after_options && !word.has_unresolved_dynamic && word.text == "--" {
+            after_options = true;
+            i += 1;
+            continue;
+        }
+        if !after_options && word.text.starts_with('-') && word.text.len() > 1 {
+            if word.has_unresolved_dynamic {
+                return true;
+            }
+            let mut consumed_next = false;
+            for (idx, ch) in word.text[1..].char_indices() {
+                let rest = &word.text[1 + idx + ch.len_utf8()..];
+                match ch {
+                    'a' => {
+                        if !rest.is_empty() {
+                            let base_var = rest.split('[').next().unwrap_or(rest);
+                            if is_unsafe_env_key(base_var) {
+                                return true;
+                            }
+                        } else if let Some(next_word) = args.get(i + 1) {
+                            if is_read_target_word_unsafe(next_word) {
+                                return true;
+                            }
+                            consumed_next = true;
+                        }
+                        break;
+                    }
+                    'd' | 'i' | 'n' | 'N' | 'p' | 't' | 'u' => {
+                        if rest.is_empty() && i + 1 < args.len() {
+                            consumed_next = true;
+                        }
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            i += if consumed_next { 2 } else { 1 };
+            continue;
+        }
+        if is_read_target_word_unsafe(word) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Pure in-shell flow-control / option builtins that have no external side effects when free of
 /// file redirections and unsafe env overrides.
 const PURE_PLUMBING_BUILTINS: &[&str] = &[
@@ -1811,11 +1875,20 @@ impl ParseWalker {
         }
 
         let is_bare_assignment_cmd = simple.word_or_name.is_none();
+        // `IFS=... read ...` scopes `IFS` strictly to that builtin `read` call in POSIX/Bash,
+        // so it does not alter word splitting elsewhere in the shell (unless `read` is shadowed).
+        let is_direct_read_builtin = simple
+            .word_or_name
+            .as_ref()
+            .is_some_and(|head| head.value == "read" && !functions.contains_key("read"));
 
         for assign in prefix_assignments {
             let var_name = assignment_var_name(&assign.name);
             let upper = var_name.to_ascii_uppercase();
-            if is_unsafe_env_key(var_name) {
+            let is_scoped_read_ifs = is_direct_read_builtin
+                && !assign.append
+                && matches!(&assign.name, AssignmentName::VariableName(v) if v == "IFS");
+            if is_unsafe_env_key(var_name) && !is_scoped_read_ifs {
                 has_unsafe_env_or_config = true;
             }
             let rhs_values = self.inspect_assignment_value(
@@ -2992,6 +3065,9 @@ impl ParseWalker {
                 }
             }
         } else if base_prog == "read" && argv.len() > 1 {
+            if read_targets_unsafe_env_var(&rem_words[1..]) {
+                has_unsafe_env_or_config = true;
+            }
             // Bash `read 'a[$(cmd)]'` evaluates target array subscripts in arithmetic context,
             // AND `declare -i x; read x <<< 'a[$(cmd)]'` evaluates input lines as arithmetic!
             let mut targets_integer_var = false;

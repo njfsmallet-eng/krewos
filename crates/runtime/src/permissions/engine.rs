@@ -3728,4 +3728,105 @@ mod tests {
         assert_eq!(run_code_escape.effect, PermissionEffect::Deny);
         assert!(run_code_escape.locked_system_rule);
     }
+
+    #[test]
+    fn scoped_ifs_read_allows_standard_idioms_while_keeping_unsafe_ifs_and_targets_gated() {
+        let rules = vec![
+            rule(
+                "r-ro",
+                PermissionScope::Agent("atlas".into()),
+                PermissionVector::Shell,
+                "@read-only",
+                PermissionEffect::Allow,
+            ),
+            rule(
+                "r-chat-list",
+                PermissionScope::Agent("atlas".into()),
+                PermissionVector::Shell,
+                "m365 teams chat list *",
+                PermissionEffect::Allow,
+            ),
+            rule(
+                "r-chat-msg",
+                PermissionScope::Agent("atlas".into()),
+                PermissionVector::Shell,
+                "m365 teams chat message list *",
+                PermissionEffect::Allow,
+            ),
+            rule(
+                "r-jq",
+                PermissionScope::Agent("atlas".into()),
+                PermissionVector::Shell,
+                "jq *",
+                PermissionEffect::Allow,
+            ),
+        ];
+
+        for allowed in [
+            r#"m365 teams chat list --query "[?lastUpdatedDateTime >= '2026-12-13T23:00:00Z'].id" -o json | jq -r '.[]' | while IFS= read -r id; do printf '\nCHAT %s\n' "$id"; m365 teams chat message list --chatId "$id" --query "[?createdDateTime >= '2026-12-13T23:00:00Z'].{created:createdDateTime,from:from.user.displayName,type:messageType,body:body.content}" -o json; done"#,
+            "printf 'a\\nb\\n' | while IFS= read -r line; do echo \"$line\"; done",
+            "IFS=$'\\t' read -r col1 col2 <<< 'foo\tbar'",
+            "IFS=: read -ra parts <<< 'a:b:c'",
+            "IFS= read -r -p \"PATH: \" line <<< 'ok'",
+        ] {
+            let ev = evaluate_tool_call(&base_input(
+                "shell_exec",
+                &json!({ "command": allowed }),
+                &rules,
+            ));
+            assert_eq!(
+                ev.effect,
+                PermissionEffect::Allow,
+                "expected Allow for `{allowed}`, got {ev:?}"
+            );
+        }
+
+        for must_ask in [
+            "IFS=/; echo hi",
+            "export IFS=/",
+            "local IFS=/",
+            "IFS=/ ls",
+            "IFS=: echo hi",
+            "IFS+=: read -r id",
+            "LD_PRELOAD=/tmp/x.so IFS= read -r id",
+            "read() { echo hi; }; IFS= read -r id",
+            "IFS= read -r PATH <<< /tmp/evil",
+            "IFS= read -r LD_PRELOAD <<< /tmp/evil.so",
+            "IFS= read -r IFS <<< /",
+            "IFS= read -ra PATH <<< /tmp/evil",
+            "IFS= read -r -aPATH <<< /tmp/evil",
+            "read -r PATH <<< /tmp/evil",
+        ] {
+            let ev = evaluate_tool_call(&base_input(
+                "shell_exec",
+                &json!({ "command": must_ask }),
+                &rules,
+            ));
+            assert_eq!(
+                ev.effect,
+                PermissionEffect::Ask,
+                "expected Ask for `{must_ask}`, got {ev:?}"
+            );
+        }
+
+        for must_deny in [
+            "IFS=$(rm -rf /var/lib/krewos) read -r id",
+            "IFS= read 'a[$(rm -rf /var/lib/krewos)]' <<< 1",
+        ] {
+            let ev = evaluate_tool_call(&base_input(
+                "shell_exec",
+                &json!({ "command": must_deny }),
+                &rules,
+            ));
+            assert_eq!(
+                ev.effect,
+                PermissionEffect::Deny,
+                "expected Deny for `{must_deny}`, got {ev:?}"
+            );
+            assert!(
+                ev.locked_system_rule,
+                "expected locked system Deny for `{must_deny}`"
+            );
+        }
+    }
 }
