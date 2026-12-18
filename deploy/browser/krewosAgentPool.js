@@ -295,6 +295,190 @@ function isBlockedBrowserRequest(req) {
   return false;
 }
 
+const PROTECTED_WORKSPACE_DIRS = new Set([".ssh", ".gnupg", ".aws", ".kube"]);
+const PROTECTED_WORKSPACE_ROOT_FILES = new Set([
+  ".env",
+  ".bashrc",
+  ".bash_profile",
+  ".bash_login",
+  ".bash_logout",
+  ".profile",
+  ".zshrc",
+  ".zshenv",
+  ".zprofile",
+  ".zlogin",
+]);
+
+function isProtectedWorkspaceRelPath(relPath) {
+  const segs = String(relPath || "")
+    .split(/[\\/]+/)
+    .filter((s) => s && s !== ".");
+  if (segs.length === 0) return false;
+  const firstLower = segs[0].toLowerCase();
+  if (PROTECTED_WORKSPACE_DIRS.has(firstLower)) return true;
+  if (segs.length === 1 && PROTECTED_WORKSPACE_ROOT_FILES.has(firstLower)) return true;
+  if (segs.length === 1 && firstLower === ".git") return true;
+  for (let i = 0; i + 1 < segs.length; i++) {
+    const a = segs[i].toLowerCase();
+    const b = segs[i + 1].toLowerCase();
+    if (a === ".git" && (b === "config" || b === "hooks")) return true;
+    if (a === ".cargo" && (b === "config" || b === "config.toml")) return true;
+  }
+  if (
+    segs.length === 3 &&
+    segs[0].toLowerCase() === ".config" &&
+    segs[1].toLowerCase() === "git" &&
+    segs[2].toLowerCase() === "config"
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function validateWorkspaceFilePath(rawPath, cwd, opts) {
+  const mustExist = Boolean(opts && opts.mustExist);
+  if (typeof rawPath !== "string") {
+    return "Workspace file path must be a string.";
+  }
+  const trimmed = rawPath.trim();
+  if (!trimmed || /[\x00-\x1f\x7f]/.test(trimmed)) {
+    return "Workspace file path is empty or contains invalid control characters.";
+  }
+  if (typeof cwd !== "string" || !cwd.trim()) {
+    return "Agent workspace directory is unavailable.";
+  }
+
+  let wsRoot;
+  let wsStat;
+  try {
+    wsStat = fs.lstatSync(cwd);
+    if (wsStat.isSymbolicLink() || !wsStat.isDirectory()) {
+      return "Agent workspace directory must be a non-symlink directory.";
+    }
+    wsRoot = fs.realpathSync(cwd);
+  } catch (_) {
+    return "Agent workspace directory cannot be resolved.";
+  }
+
+  const candidate =
+    path.isAbsolute(trimmed) || trimmed.startsWith("/") || trimmed.startsWith("\\")
+      ? path.resolve(wsRoot, trimmed)
+      : path.resolve(wsRoot, trimmed);
+
+  if (candidate === wsRoot) {
+    return "Path must reference a file inside the agent workspace, not the workspace root.";
+  }
+  if (!candidate.startsWith(wsRoot + path.sep)) {
+    return "Accessing paths outside the agent workspace sandbox is blocked.";
+  }
+
+  const rel = path.relative(wsRoot, candidate);
+  if (!rel || rel === ".." || rel.startsWith(".." + path.sep) || path.isAbsolute(rel)) {
+    return "Accessing paths outside the agent workspace sandbox is blocked.";
+  }
+  if (isProtectedWorkspaceRelPath(rel)) {
+    return "Accessing protected workspace configuration or credential files is blocked.";
+  }
+
+  const segments = rel.split(path.sep).filter(Boolean);
+  let cur = wsRoot;
+  let deepestExisting = wsRoot;
+  let leafExists = false;
+
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i];
+    if (seg === "." || seg === "..") {
+      return "Path traversal segments are blocked.";
+    }
+    cur = path.join(cur, seg);
+    let st;
+    try {
+      st = fs.lstatSync(cur);
+    } catch (err) {
+      if (err && err.code === "ENOENT") {
+        if (mustExist) {
+          return "Target file does not exist inside the agent workspace.";
+        }
+        break;
+      }
+      return "Workspace path validation failed (stat error).";
+    }
+    if (st.isSymbolicLink()) {
+      return "Accessing files through symbolic links is blocked.";
+    }
+    deepestExisting = cur;
+    if (i === segments.length - 1) {
+      leafExists = true;
+      if (mustExist && !st.isFile()) {
+        return "Upload target must be a regular file inside the agent workspace.";
+      }
+    }
+  }
+
+  let realDeepest;
+  try {
+    realDeepest = fs.realpathSync(deepestExisting);
+  } catch (_) {
+    return "Workspace path canonicalization failed.";
+  }
+  if (realDeepest !== wsRoot && !realDeepest.startsWith(wsRoot + path.sep)) {
+    return "Resolved path escapes the agent workspace sandbox.";
+  }
+  if (leafExists && !realDeepest.startsWith(wsRoot + path.sep)) {
+    return "Resolved file escapes the agent workspace sandbox.";
+  }
+  return null;
+}
+
+function validateBrowserToolArguments(name, rawArguments, cwd) {
+  if (name === "browser_tabs") return null;
+  if (!rawArguments || typeof rawArguments !== "object") return null;
+
+  if (rawArguments.url !== undefined && rawArguments.url !== null) {
+    if (typeof rawArguments.url !== "string" || isBlockedBrowserTargetUrl(rawArguments.url)) {
+      return "Navigation to local files, reserved internal services, or cloud metadata endpoints is blocked.";
+    }
+  }
+
+  if (rawArguments.paths !== undefined && rawArguments.paths !== null) {
+    if (!Array.isArray(rawArguments.paths)) {
+      return "Browser `paths` argument must be an array of workspace file paths.";
+    }
+    for (const p of rawArguments.paths) {
+      const err = validateWorkspaceFilePath(p, cwd, { mustExist: name === "browser_file_upload" });
+      if (err) return err;
+    }
+  }
+
+  for (const key of ["path", "filename", "outputPath", "filePath"]) {
+    if (rawArguments[key] !== undefined && rawArguments[key] !== null) {
+      const err = validateWorkspaceFilePath(rawArguments[key], cwd, { mustExist: false });
+      if (err) return err;
+    }
+  }
+
+  return null;
+}
+
+function attachFrameNavigationGuard(page) {
+  if (!page || typeof page.on !== "function") return;
+  if (page.__krewosNavGuardAttached) return;
+  page.__krewosNavGuardAttached = true;
+  page.on("framenavigated", (frame) => {
+    try {
+      const url = frame && typeof frame.url === "function" ? String(frame.url() || "") : "";
+      if (url && isBlockedBrowserTargetUrl(url)) {
+        const isMain = typeof page.mainFrame === "function" && frame === page.mainFrame();
+        if (isMain && typeof page.goto === "function") {
+          void Promise.resolve(page.goto("about:blank")).catch(() => {});
+        } else if (frame && typeof frame.goto === "function") {
+          void Promise.resolve(frame.goto("about:blank")).catch(() => {});
+        }
+      }
+    } catch (_) {}
+  });
+}
+
 function withAgentLock(agentId, fn) {
   const prev = agentLocks.get(agentId) || Promise.resolve();
   const next = prev.then(fn, fn);
@@ -654,6 +838,14 @@ async function spawnAgentEntry(agentId, profileDir, cwd, config, clientInfo, pwD
     });
     const browserContext =
       browser.contexts()[0] ?? (await browser.newContext(config.browser?.contextOptions));
+    if (typeof browserContext.on === "function") {
+      browserContext.on("page", (page) => attachFrameNavigationGuard(page));
+    }
+    if (typeof browserContext.pages === "function") {
+      for (const page of browserContext.pages()) {
+        attachFrameNavigationGuard(page);
+      }
+    }
     await browserContext.route("**/*", async (route) => {
       if (isBlockedBrowserRequest(route.request())) {
         try {
@@ -712,6 +904,21 @@ async function resolveCall(name, rawArguments, config, clientInfo, pwDeps) {
         : "/workspace/downloads";
   const focus = Boolean(meta.focus);
   const profileOp = typeof meta.profile_op === "string" ? meta.profile_op : null;
+
+  const argValidationErr = validateBrowserToolArguments(name, rawArguments, cwd);
+  if (argValidationErr) {
+    return {
+      earlyResponse: {
+        isError: true,
+        content: [
+          {
+            type: "text",
+            text: argValidationErr,
+          },
+        ],
+      },
+    };
+  }
 
   return await withAgentLock(agentId, async () => {
     if (profileOp === "purge") {
@@ -789,4 +996,7 @@ module.exports = {
   isAllowedLocalDevUrl,
   isBlockedBrowserTargetUrl,
   isBlockedBrowserRequest,
+  validateWorkspaceFilePath,
+  validateBrowserToolArguments,
+  attachFrameNavigationGuard,
 };

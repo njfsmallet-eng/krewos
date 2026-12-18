@@ -322,30 +322,54 @@ fn evaluate_browser_tool_call(input: &PolicyEvalInput<'_>) -> PolicyEvaluation {
             }
         }
     }
-    if input.tool_name == "browser_file_upload"
-        && let Some(paths) = input.arguments.get("paths").and_then(Value::as_array)
+    let base_ws = format!("/workspace/{}", input.agent_id);
+    let ws_prefix = format!("{base_ws}/");
+    if let Some(paths_val) = input.arguments.get("paths")
+        && !paths_val.is_null()
     {
-        let base_ws = format!("/workspace/{}", input.agent_id);
-        let ws_prefix = format!("{base_ws}/");
-        for p in paths.iter().filter_map(Value::as_str) {
-            let Some(resolved) = normalize_lexical_sandbox_path(p, input.agent_id, &base_ws) else {
+        let Some(paths) = paths_val.as_array() else {
+            return locked_deny(
+                PermissionVector::Browser,
+                "hard_deny.browser_upload_escape",
+                "Browser `paths` argument must be an array of workspace file paths.",
+            );
+        };
+        for item in paths {
+            let Some(p) = item.as_str() else {
                 return locked_deny(
                     PermissionVector::Browser,
                     "hard_deny.browser_upload_escape",
-                    "Uploading files outside the agent workspace sandbox is blocked.",
+                    "Browser `paths` entries must be workspace file path strings.",
                 );
             };
-            if !resolved.starts_with(&ws_prefix)
-                || is_protected_workspace_target_in_cwd(p, input.agent_id, &base_ws)
-                || path_has_existing_symlink_component(&resolved)
+            if let Some(denial) =
+                validate_browser_workspace_path(p, input.agent_id, &base_ws, &ws_prefix)
             {
+                return denial;
+            }
+        }
+    }
+    for path_key in ["path", "filename", "outputPath", "filePath"] {
+        if let Some(raw_val) = input.arguments.get(path_key)
+            && !raw_val.is_null()
+        {
+            let Some(p) = raw_val.as_str() else {
                 return locked_deny(
                     PermissionVector::Browser,
                     "hard_deny.browser_upload_escape",
-                    "Uploading files outside the agent workspace sandbox or via symlinks is blocked.",
+                    "Browser file path arguments must be strings inside the agent workspace sandbox.",
                 );
+            };
+            if let Some(denial) =
+                validate_browser_workspace_path(p, input.agent_id, &base_ws, &ws_prefix)
+            {
+                return denial;
             }
         }
+    }
+
+    if let Some(rule_eval) = evaluate_browser_permission_rules(input) {
+        return rule_eval;
     }
 
     allow_core_tool(
@@ -354,6 +378,127 @@ fn evaluate_browser_tool_call(input: &PolicyEvalInput<'_>) -> PolicyEvaluation {
         "core.browser.allow",
         "Core browser tool.",
     )
+}
+
+fn is_protected_browser_rel_path(rel_inside: &str) -> bool {
+    let segs: Vec<&str> = rel_inside
+        .trim_matches('/')
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect();
+    let Some(first) = segs.first() else {
+        return false;
+    };
+    let first_lower = first.to_ascii_lowercase();
+    matches!(first_lower.as_str(), ".ssh" | ".gnupg" | ".aws" | ".kube")
+        || (segs.len() == 1 && first_lower == ".env")
+}
+
+fn validate_browser_workspace_path(
+    p: &str,
+    agent_id: &str,
+    base_ws: &str,
+    ws_prefix: &str,
+) -> Option<PolicyEvaluation> {
+    let Some(resolved) = normalize_lexical_sandbox_path(p, agent_id, base_ws) else {
+        return Some(locked_deny(
+            PermissionVector::Browser,
+            "hard_deny.browser_upload_escape",
+            "Accessing or uploading files outside the agent workspace sandbox is blocked.",
+        ));
+    };
+    let rel_protected = resolved
+        .strip_prefix(ws_prefix)
+        .is_some_and(is_protected_browser_rel_path);
+    if !resolved.starts_with(ws_prefix)
+        || rel_protected
+        || is_protected_workspace_target_in_cwd(p, agent_id, base_ws)
+        || path_has_existing_symlink_component(&resolved)
+    {
+        return Some(locked_deny(
+            PermissionVector::Browser,
+            "hard_deny.browser_upload_escape",
+            "Accessing or uploading files outside the agent workspace sandbox or via symlinks is blocked.",
+        ));
+    }
+    None
+}
+
+fn evaluate_browser_permission_rules(input: &PolicyEvalInput<'_>) -> Option<PolicyEvaluation> {
+    let active_rules: Vec<&PermissionRuleRow> = input
+        .rules
+        .iter()
+        .filter(|r| {
+            r.vector == PermissionVector::Browser
+                && r.scope.agent_id() == Some(input.agent_id)
+                && r.is_active_at(input.thread_id, input.now_ms)
+        })
+        .collect();
+    if active_rules.is_empty() {
+        return None;
+    }
+
+    let exact: Vec<&PermissionRuleRow> = active_rules
+        .iter()
+        .copied()
+        .filter(|r| r.matcher.trim() == input.tool_name)
+        .collect();
+    let matched = if !exact.is_empty() {
+        exact
+    } else {
+        active_rules
+            .into_iter()
+            .filter(|r| r.matcher.trim() == "*")
+            .collect()
+    };
+
+    let winner = matched.into_iter().max_by_key(|r| r.effect.strictness())?;
+    let risk_tier = if matches!(
+        input.tool_name,
+        "browser_snapshot"
+            | "browser_tabs"
+            | "browser_console_messages"
+            | "browser_network_requests"
+            | "browser_take_screenshot"
+    ) {
+        RiskTier::Tier0Read
+    } else {
+        RiskTier::Tier1LocalWrite
+    };
+    let (reason, suggested_matcher, suggested_matchers) = match winner.effect {
+        PermissionEffect::Allow => (
+            format!("Allowed by browser rule `{}`.", winner.matcher),
+            None,
+            Vec::new(),
+        ),
+        PermissionEffect::Ask => (
+            format!(
+                "Browser tool `{}` requires approval (rule `{}`).",
+                input.tool_name, winner.matcher
+            ),
+            Some(input.tool_name.to_string()),
+            vec![input.tool_name.to_string()],
+        ),
+        PermissionEffect::Deny => (
+            format!(
+                "Browser tool `{}` denied by rule `{}`.",
+                input.tool_name, winner.matcher
+            ),
+            None,
+            Vec::new(),
+        ),
+    };
+    Some(PolicyEvaluation {
+        vector: PermissionVector::Browser,
+        effect: winner.effect,
+        risk_tier,
+        winning_rule_id: winner.id.clone(),
+        reason,
+        locked_system_rule: false,
+        suggested_matcher,
+        suggested_matchers,
+        subcommand_breakdown: Vec::new(),
+    })
 }
 
 fn script_contains_browser_escape_gadget(script: &str) -> bool {
@@ -370,6 +515,11 @@ fn script_contains_browser_escape_gadget(script: &str) -> bool {
 }
 
 fn path_has_existing_symlink_component(abs_path: &str) -> bool {
+    // Note: in container mode, `krewos` runs as `0:0` without `CAP_DAC_OVERRIDE` /
+    // `CAP_DAC_READ_SEARCH`, so `symlink_metadata()` returns `EACCES` for legitimate files inside
+    // `2770 <uid>:10002` agent workspaces. Do NOT fail closed on `EACCES` here; fail-closed
+    // component-by-component `lstatSync` + `realpathSync` runs under `10002` inside
+    // `deploy/browser/krewosAgentPool.js::resolveCall`.
     let mut cur = std::path::PathBuf::from("/");
     for comp in std::path::Path::new(abs_path).components() {
         let std::path::Component::Normal(seg) = comp else {
@@ -3727,6 +3877,117 @@ mod tests {
         ));
         assert_eq!(run_code_escape.effect, PermissionEffect::Deny);
         assert!(run_code_escape.locked_system_rule);
+
+        // `filename` / `path` / `paths` guard applies across all `browser_*` tools.
+        for (tool, args) in [
+            (
+                "browser_take_screenshot",
+                json!({ "filename": "../other/shot.png" }),
+            ),
+            ("browser_snapshot", json!({ "filename": "/tmp/snap.yml" })),
+            (
+                "browser_console_messages",
+                json!({ "filename": "/workspace/other/console.log" }),
+            ),
+            (
+                "browser_network_requests",
+                json!({ "filename": ".ssh/id_rsa" }),
+            ),
+            ("browser_pdf_save", json!({ "path": "../leak.pdf" })),
+            (
+                "browser_file_upload",
+                json!({ "paths": ["not-escaping.txt", "../escape.txt"] }),
+            ),
+        ] {
+            let ev = evaluate_tool_call(&base_input(tool, &args, &[]));
+            assert_eq!(ev.effect, PermissionEffect::Deny, "tool={tool} args={args}");
+            assert!(ev.locked_system_rule);
+        }
+
+        for (tool, args) in [
+            (
+                "browser_take_screenshot",
+                json!({ "filename": "shots/home.png" }),
+            ),
+            (
+                "browser_console_messages",
+                json!({ "filename": "logs/console.txt" }),
+            ),
+            (
+                "browser_pdf_save",
+                json!({ "filename": "/workspace/atlas/report.pdf" }),
+            ),
+        ] {
+            let ev = evaluate_tool_call(&base_input(tool, &args, &[]));
+            assert_eq!(
+                ev.effect,
+                PermissionEffect::Allow,
+                "tool={tool} args={args}"
+            );
+        }
+    }
+
+    #[test]
+    fn browser_permission_rules_govern_allow_ask_and_deny_with_exact_precedence() {
+        let rules = vec![
+            rule(
+                "r-browser-wild-ask",
+                PermissionScope::Agent("atlas".into()),
+                PermissionVector::Browser,
+                "*",
+                PermissionEffect::Ask,
+            ),
+            rule(
+                "r-browser-nav-allow",
+                PermissionScope::Agent("atlas".into()),
+                PermissionVector::Browser,
+                "browser_navigate",
+                PermissionEffect::Allow,
+            ),
+            rule(
+                "r-browser-eval-deny",
+                PermissionScope::Agent("atlas".into()),
+                PermissionVector::Browser,
+                "browser_evaluate",
+                PermissionEffect::Deny,
+            ),
+        ];
+
+        // Exact Allow overrides wildcard Ask.
+        let nav = evaluate_tool_call(&base_input(
+            "browser_navigate",
+            &json!({ "url": "https://example.com" }),
+            &rules,
+        ));
+        assert_eq!(nav.effect, PermissionEffect::Allow);
+        assert_eq!(nav.winning_rule_id, "r-browser-nav-allow");
+
+        // Unmatched browser tool falls back to wildcard Ask with suggested_matcher.
+        let click = evaluate_tool_call(&base_input(
+            "browser_click",
+            &json!({ "ref": "e1" }),
+            &rules,
+        ));
+        assert_eq!(click.effect, PermissionEffect::Ask);
+        assert_eq!(click.suggested_matcher.as_deref(), Some("browser_click"));
+
+        // Exact Deny wins.
+        let eval = evaluate_tool_call(&base_input(
+            "browser_evaluate",
+            &json!({ "expression": "1+1" }),
+            &rules,
+        ));
+        assert_eq!(eval.effect, PermissionEffect::Deny);
+        assert_eq!(eval.winning_rule_id, "r-browser-eval-deny");
+
+        // Locked hard-deny still beats an explicit Browser Allow rule.
+        let ssrf = evaluate_tool_call(&base_input(
+            "browser_navigate",
+            &json!({ "url": "file:///etc/passwd" }),
+            &rules,
+        ));
+        assert_eq!(ssrf.effect, PermissionEffect::Deny);
+        assert!(ssrf.locked_system_rule);
     }
 
     #[test]

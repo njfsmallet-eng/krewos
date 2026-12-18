@@ -772,14 +772,26 @@ pub async fn post_api_approval_approve(
                 "grant matcher is invalid",
             );
         }
-        let matcher = super::shell_parser::normalize_cmd_matcher(raw_matcher);
-        if !super::shell_parser::is_safe_one_click_grant_matcher(&matcher) {
-            return api_error(
-                StatusCode::BAD_REQUEST,
-                "unsafe_grant_matcher",
-                "broad wildcard or generic interpreter grants must be configured explicitly in the Permissions console",
-            );
-        }
+        let matcher = if req.vector == PermissionVector::Browser {
+            if !is_safe_browser_grant_matcher(raw_matcher) {
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    "unsafe_grant_matcher",
+                    "browser approval grants must target an explicit `browser_*` tool name",
+                );
+            }
+            raw_matcher.to_string()
+        } else {
+            let m = super::shell_parser::normalize_cmd_matcher(raw_matcher);
+            if !super::shell_parser::is_safe_one_click_grant_matcher(&m) {
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    "unsafe_grant_matcher",
+                    "broad wildcard or generic interpreter grants must be configured explicitly in the Permissions console",
+                );
+            }
+            m
+        };
         if !redactor.is_empty() && redactor.redact_text(&matcher) != matcher {
             return api_error(
                 StatusCode::BAD_REQUEST,
@@ -802,9 +814,14 @@ pub async fn post_api_approval_approve(
             Some("24h") => (None, Some(now_ms.saturating_add(86_400_000))),
             _ => (None, None),
         };
+        let grant_vector = if req.vector == PermissionVector::Browser {
+            PermissionVector::Browser
+        } else {
+            PermissionVector::Shell
+        };
         grant_rules.push(NewPermissionRule {
             scope: PermissionScope::Agent(req.agent_id.clone()),
-            vector: PermissionVector::Shell,
+            vector: grant_vector,
             matcher,
             effect: PermissionEffect::Allow,
             thread_id: grant_tid,
@@ -862,6 +879,18 @@ pub async fn post_api_approval_approve(
     }
     state.routine_runtime().notify_wake();
     state.dream_runtime().notify_wake();
+
+    if is_browser_mcp_bridge_checkpoint(&updated_req.checkpoint_json) {
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "approval": updated_req,
+                "queued_execution": false,
+            })),
+        )
+            .into_response();
+    }
 
     let (prior_batch_tools, skipped_batch_tools) =
         parse_checkpoint_batch_context(&updated_req.checkpoint_json);
@@ -1085,7 +1114,14 @@ pub async fn post_api_approval_reject(
             });
             let optional_deny_rule = match raw_deny_matcher {
                 Some(raw_m) => {
-                    let matcher = super::shell_parser::normalize_cmd_matcher(&raw_m);
+                    let (rule_vector, matcher) = if existing.vector == PermissionVector::Browser {
+                        (PermissionVector::Browser, raw_m)
+                    } else {
+                        (
+                            PermissionVector::Shell,
+                            super::shell_parser::normalize_cmd_matcher(&raw_m),
+                        )
+                    };
                     if !redactor.is_empty() && redactor.redact_text(&matcher) != matcher {
                         return Err(crate::store::StoreError::BadRequest {
                             detail: "permission matcher must not contain raw Vault secret material"
@@ -1094,7 +1130,7 @@ pub async fn post_api_approval_reject(
                     }
                     Some(NewPermissionRule {
                         scope: PermissionScope::Agent(existing.agent_id.clone()),
-                        vector: PermissionVector::Shell,
+                        vector: rule_vector,
                         matcher,
                         effect: PermissionEffect::Deny,
                         thread_id: None,
@@ -1149,6 +1185,17 @@ pub async fn post_api_approval_reject(
     }
     state.routine_runtime().notify_wake();
     state.dream_runtime().notify_wake();
+
+    if is_browser_mcp_bridge_checkpoint(&updated_req.checkpoint_json) {
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "approval": updated_req,
+            })),
+        )
+            .into_response();
+    }
 
     let (prior_batch_tools, skipped_batch_tools) =
         parse_checkpoint_batch_context(&updated_req.checkpoint_json);
@@ -1352,6 +1399,23 @@ async fn execute_approved_tool_call(
         entry
     });
     (ok, bounded, audit_summary, archive_entry)
+}
+
+fn is_browser_mcp_bridge_checkpoint(checkpoint_json: &str) -> bool {
+    serde_json::from_str::<Value>(checkpoint_json)
+        .ok()
+        .and_then(|v| v.get("browser_mcp_bridge").and_then(Value::as_bool))
+        == Some(true)
+}
+
+fn is_safe_browser_grant_matcher(matcher: &str) -> bool {
+    let trimmed = matcher.trim();
+    trimmed.starts_with("browser_")
+        && trimmed != "browser_tabs"
+        && trimmed.len() <= 64
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
 #[derive(Debug, Clone)]

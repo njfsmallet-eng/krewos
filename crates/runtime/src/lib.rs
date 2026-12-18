@@ -18,6 +18,7 @@ mod application_services;
 mod attachment_image;
 pub mod attachments;
 pub mod auth;
+pub mod browser_mcp_bridge;
 pub mod browser_stream;
 pub mod browser_tabs;
 pub mod clock;

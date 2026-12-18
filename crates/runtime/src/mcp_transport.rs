@@ -769,6 +769,22 @@ impl McpTransportClient {
             .collect()
     }
 
+    /// Cached agent-scoped browser tools advertised by the `browser` MCP server (excluding
+    /// runtime-internal `browser_tabs` and non-browser MCP servers).
+    pub fn list_browser_tools(&self) -> Vec<McpToolDescriptor> {
+        self.list_tools()
+            .into_iter()
+            .filter(|tool| {
+                crate::browser_tabs::is_agent_scoped_browser_tool(&tool.name)
+                    && self.servers.iter().any(|s| {
+                        s.name == tool.server_name
+                            && (s.name == "browser"
+                                || server_advertises_tool(s, BROWSER_TABS_TOOL_NAME))
+                    })
+            })
+            .collect()
+    }
+
     /// Look up one cached MCP tool descriptor (including server name and `ToolAnnotations`) by offered tool name.
     pub fn tool_descriptor(&self, tool_name: &str) -> Option<McpToolDescriptor> {
         let (entries, _) = self.catalog();
@@ -917,6 +933,66 @@ impl McpTransportClient {
         Ok(McpInvokeOutcome {
             bus_events: vec![end],
         })
+    }
+
+    /// Invoke an agent-scoped `browser_*` tool for `agent_id` and return the raw MCP
+    /// `CallToolResult` JSON (preserving both text and image content blocks).
+    ///
+    /// Always strips any caller-supplied `_meta` before injecting server-trusted `_meta` with
+    /// `focus = false`.
+    pub async fn invoke_browser_tool_raw_for_agent(
+        &self,
+        agent_id: &str,
+        request: &ToolCallRequest,
+        call_timeout_max: Option<Duration>,
+    ) -> Result<Value, String> {
+        let agent_id = agent_id.trim();
+        if agent_id.is_empty() {
+            return Err("acting agent_id is required".to_string());
+        }
+        if !is_agent_scoped_browser_tool(&request.tool_name) {
+            return Err(format!(
+                "tool `{}` is not an agent-scoped browser tool",
+                request.tool_name
+            ));
+        }
+        let server = self
+            .route(&request.tool_name)
+            .ok_or_else(|| format!("browser tool `{}` is not available", request.tool_name))?;
+        if server.name != "browser" && !server_advertises_tool(server, BROWSER_TABS_TOOL_NAME) {
+            return Err(format!(
+                "tool `{}` is not hosted on the browser MCP server",
+                request.tool_name
+            ));
+        }
+
+        let mut clean_request = request.clone();
+        crate::browser_tabs::sanitize_client_browser_arguments(&mut clean_request.arguments);
+
+        let outcome = if server_advertises_tool(server, BROWSER_TABS_TOOL_NAME) {
+            self.call_browser_tool_for_agent(
+                server,
+                agent_id,
+                &clean_request,
+                call_timeout_max,
+                None,
+            )
+            .await
+        } else {
+            crate::browser_tabs::inject_agent_workspace_meta(
+                &mut clean_request.arguments,
+                agent_id,
+            );
+            let mut val = self
+                .call_on_server(server, &clean_request, call_timeout_max, None)
+                .await;
+            if let Ok(ref mut v) = val {
+                crate::browser_tabs::strip_open_tabs_section_from_mcp_value(v);
+            }
+            val
+        };
+
+        outcome.map_err(|(failure, message)| format!("{}: {message}", failure.detail()))
     }
 
     async fn call_internal_tool(
@@ -3380,6 +3456,108 @@ pub mod scripted_fixture_for_tests {
 
     pub fn connect_scripted_mcp_transport_default_timeout(max_chars: usize) -> McpTransportClient {
         connect_scripted_mcp_transport(max_chars, Duration::from_secs(60))
+    }
+
+    pub fn connect_mock_browser_mcp_transport(
+        tools: Value,
+        replies: Vec<Value>,
+    ) -> (
+        McpTransportClient,
+        std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
+    ) {
+        let recorded = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded_srv = std::sync::Arc::clone(&recorded);
+        let reply_queue = std::sync::Arc::new(std::sync::Mutex::new(
+            std::collections::VecDeque::from(replies),
+        ));
+        let settings = McpClientSettings {
+            call_timeout: McpCallTimeout::new(Duration::from_secs(30)),
+            tool_result_max_chars: 48_000,
+            ..McpClientSettings::default()
+        };
+        let client = McpTransportClient::build(settings, move || async move {
+            let (client_io, server_io) = tokio::io::duplex(8 * 1024 * 1024);
+            tokio::spawn(async move {
+                let (read, mut write) = tokio::io::split(server_io);
+                let mut lines = BufReader::new(read).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let Ok(msg) = serde_json::from_str::<Value>(&line) else {
+                        continue;
+                    };
+                    let Some(method) = msg.get("method").and_then(|m| m.as_str()) else {
+                        continue;
+                    };
+                    let id = msg.get("id").cloned();
+                    let reply = match method {
+                        "initialize" => Some(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "protocolVersion": "2025-03-26",
+                                "capabilities": { "tools": {} },
+                                "serverInfo": { "name": "browser", "version": "0" }
+                            }
+                        })),
+                        "tools/list" => Some(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "tools": tools }
+                        })),
+                        "tools/call" => {
+                            let name = msg.pointer("/params/name").and_then(|v| v.as_str());
+                            if name == Some("browser_tabs") {
+                                Some(json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "content": [{ "type": "text", "text": "### Result\n- 0: (current) [Blank](about:blank)" }]
+                                    }
+                                }))
+                            } else {
+                                if let Some(params) = msg.get("params").cloned()
+                                    && let Ok(mut guard) = recorded_srv.lock()
+                                {
+                                    guard.push(params);
+                                }
+                                let next_res = reply_queue
+                                    .lock()
+                                    .ok()
+                                    .and_then(|mut q| q.pop_front())
+                                    .unwrap_or_else(|| json!({
+                                        "content": [{ "type": "text", "text": "ok" }]
+                                    }));
+                                Some(json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": next_res
+                                }))
+                            }
+                        }
+                        "ping" => Some(json!({ "jsonrpc": "2.0", "id": id, "result": {} })),
+                        _ => None,
+                    };
+                    if let Some(resp) = reply
+                        && let Ok(mut bytes) = serde_json::to_vec(&resp)
+                    {
+                        bytes.push(b'\n');
+                        if write.write_all(&bytes).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            });
+            let (read, write) = tokio::io::split(client_io);
+            (
+                vec![
+                    serve_transport("browser".into(), (read, write), None, None, None)
+                        .await
+                        .expect("mock browser transport"),
+                ],
+                Vec::new(),
+            )
+        })
+        .expect("build mock browser client");
+        (client, recorded)
     }
 }
 

@@ -155,6 +155,35 @@ docker compose down -v                       # Stop and delete all volumes
 
 The image ships with [`mcp.json`](mcp.json) (`browser` + optional `brave_search` when `BRAVE_API_KEY` is set). To add `stdio` or `streamable-http` servers, copy `mcp.json`, edit it (`${env:VAR}` resolves from `.env`), uncomment `- ./mcp.json:/app/mcp.json:ro` in `compose.yaml`, and run `docker compose up -d`.
 
+### Using the agent browser from terminal CLIs (`agy`, Claude Code, OpenCode, Codex)
+
+External CLI agents running inside an agent's workspace terminal can share that agent's isolated Chromium browser profile (visible live in the KrewOS **Browser** view) with zero tokens or secrets on disk via the `krewos --browser-mcp` stdio bridge:
+
+- **`agy` / Claude Code / Codex** (`mcp_config.json` / `.mcp.json`):
+  ```json
+  {
+    "mcpServers": {
+      "browser": {
+        "command": "krewos",
+        "args": ["--browser-mcp"]
+      }
+    }
+  }
+  ```
+- **OpenCode** (`opencode.json`):
+  ```json
+  {
+    "mcp": {
+      "browser": {
+        "type": "local",
+        "command": ["krewos", "--browser-mcp"]
+      }
+    }
+  }
+  ```
+
+`krewos --browser-mcp` connects over `/tmp/krewos-ipc/browser-mcp.sock`. The runtime authenticates the calling agent via kernel `SO_PEERCRED` (`uid` → `agents.sandbox_uid`), ignores any client-supplied `_meta`, audits all calls in `tool_audit_log`, scrubs Vault secrets from results, and applies KrewOS `Browser` permissions automatically for non-PTY (`shell_exec` / background) invocations.
+
 <details>
 <summary>Environment variables reference</summary>
 

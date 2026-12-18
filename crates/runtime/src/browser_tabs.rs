@@ -84,14 +84,25 @@ impl BrowserProfileOp {
     }
 }
 
+/// Strip any caller-supplied `_meta` object from a `browser_*` tool call's arguments.
+pub fn sanitize_client_browser_arguments(arguments: &mut Value) {
+    if let Some(obj) = arguments.as_object_mut() {
+        obj.remove("_meta");
+    }
+}
+
 /// Inject `_meta` (`agent_id`, `cwd`, `profile_dir`, and optional `focus` / `profile_op`) into a
 /// `browser_*` or `browser_tabs` tool call's arguments object.
+///
+/// Always strips any pre-existing caller-supplied `_meta` first so untrusted clients cannot
+/// spoof `agent_id`, `focus`, `profile_op`, `cwd`, or `profile_dir`.
 pub fn inject_agent_browser_meta(
     arguments: &mut Value,
     agent_id: &str,
     focus: bool,
     profile_op: Option<BrowserProfileOp>,
 ) {
+    sanitize_client_browser_arguments(arguments);
     let Some(workdir) = crate::shell_exec::AgentWorkdir::parse(agent_id) else {
         return;
     };
@@ -104,12 +115,7 @@ pub fn inject_agent_browser_meta(
     let Some(obj) = arguments.as_object_mut() else {
         return;
     };
-    if !matches!(obj.get("_meta"), Some(Value::Object(_))) {
-        obj.insert("_meta".to_string(), Value::Object(serde_json::Map::new()));
-    }
-    let Some(Value::Object(meta)) = obj.get_mut("_meta") else {
-        return;
-    };
+    let mut meta = serde_json::Map::new();
     meta.insert(
         "agent_id".to_string(),
         Value::String(workdir.as_str().to_string()),
@@ -125,6 +131,7 @@ pub fn inject_agent_browser_meta(
             Value::String(op.as_str().to_string()),
         );
     }
+    obj.insert("_meta".to_string(), Value::Object(meta));
 }
 
 /// Inject `_meta.agent_id`, `_meta.cwd`, and `_meta.profile_dir` into a model-facing `browser_*` tool call.
@@ -1005,10 +1012,35 @@ mod tests {
             Some(&Value::String("reset".to_string()))
         );
 
-        // Invalid traversal agent_id is ignored safely.
-        let mut unsafe_args = serde_json::json!({ "url": "https://example.com" });
+        // Invalid traversal agent_id strips any spoofed _meta and leaves none behind.
+        let mut unsafe_args = serde_json::json!({
+            "url": "https://example.com",
+            "_meta": { "agent_id": "victim", "focus": true, "profile_op": "purge" }
+        });
         inject_agent_workspace_meta(&mut unsafe_args, "../etc");
         assert!(unsafe_args.get("_meta").is_none());
+
+        // Caller-supplied _meta fields are wiped and overwritten with server-trusted fields.
+        let mut spoofed_args = serde_json::json!({
+            "url": "https://example.com",
+            "_meta": {
+                "agent_id": "victim",
+                "cwd": "/workspace/victim",
+                "profile_dir": "/var/lib/krewos-browser/profiles/victim",
+                "focus": true,
+                "profile_op": "purge",
+                "extra": "bad"
+            }
+        });
+        inject_agent_workspace_meta(&mut spoofed_args, "morgan");
+        assert_eq!(
+            spoofed_args.get("_meta"),
+            Some(&json!({
+                "agent_id": "morgan",
+                "cwd": "/workspace/morgan",
+                "profile_dir": "/var/lib/krewos-browser/profiles/morgan"
+            }))
+        );
     }
 
     #[test]

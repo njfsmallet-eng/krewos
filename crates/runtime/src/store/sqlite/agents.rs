@@ -486,6 +486,21 @@ impl SqliteStore {
             })
     }
 
+    /// Resolve an agent by its allocated Linux sandbox UID (`20001+`), if any.
+    pub fn get_agent_by_sandbox_uid(&self, sandbox_uid: u32) -> Result<Option<Agent>, StoreError> {
+        if sandbox_uid < DEFAULT_AGENT_SANDBOX_UID_BASE {
+            return Ok(None);
+        }
+        self.conn
+            .query_row(
+                &format!("SELECT {AGENT_COLUMNS} FROM agents WHERE sandbox_uid = ?1 LIMIT 1"),
+                [i64::from(sandbox_uid)],
+                agent_from_row,
+            )
+            .optional()
+            .map_err(map_sqlite_error)
+    }
+
     /// Resolve an agent roster id or display name to a canonical agent id (case-insensitive).
     pub fn resolve_agent_id(&self, slug_or_id: &str) -> Result<String, StoreError> {
         let trimmed = slug_or_id.trim();

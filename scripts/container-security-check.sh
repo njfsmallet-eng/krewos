@@ -236,6 +236,11 @@ check "nginx worker runs as uid ${NGINX_UID}" container_pgrep -u "$NGINX_UID" ng
 check "agent cannot access X11 display :99" agent_cannot 'DISPLAY=:99 xprop -root'
 check "agent cannot connect to raw CDP :9222" agent_cannot 'curl -fsS -m 2 http://127.0.0.1:9222/json/version'
 check "agent cannot call browser MCP :8931 without internal token" agent_cannot 'curl -fsS -m 2 http://127.0.0.1:8931/mcp'
+check "/tmp/krewos-ipc is a real 0:0 755 directory" test "$(docker exec "$container" stat -c '%F %u:%g %a' /tmp/krewos-ipc 2>/dev/null)" = "directory 0:0 755"
+check "/tmp/krewos-ipc/browser-mcp.sock is a 666 socket" test "$(docker exec "$container" stat -c '%F %a' /tmp/krewos-ipc/browser-mcp.sock 2>/dev/null)" = "socket 666"
+for svc_uid in "$MCP_UID" "$BROWSER_UID" "$BREW_UID" "$NGINX_UID"; do
+  check "service uid ${svc_uid} is rejected on /tmp/krewos-ipc/browser-mcp.sock" test -z "$(as_uid "$svc_uid" /tmp 'printf "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}\n" | /usr/local/bin/krewos --browser-mcp 2>/dev/null || true')"
+done
 if container_pgrep -u "$BROWSER_UID" Xorg; then
   check "browser Xorg (dummy) runs as uid ${BROWSER_UID}" container_pgrep -u "$BROWSER_UID" Xorg
   check "browser stream daemon runs as uid ${BROWSER_UID}" container_pgrep -u "$BROWSER_UID" -f 'krewos --browser-stream'

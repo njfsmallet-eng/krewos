@@ -1952,6 +1952,15 @@ impl TerminalSessionManager {
         }
     }
 
+    /// Collect root shell PIDs for all currently open interactive PTY tabs belonging to `agent_id`.
+    pub fn active_pty_pids_for_agent(&self, agent_id: &str) -> Vec<u32> {
+        let guard = lock_ok(&self.by_agent);
+        let Some(state) = guard.get(agent_id) else {
+            return Vec::new();
+        };
+        state.tabs.iter().filter_map(|tab| tab.child_pid).collect()
+    }
+
     /// Register a new live `shell_exec` execution and return hooks for stdout/stderr streaming
     /// and external termination.
     pub fn begin_exec_run(

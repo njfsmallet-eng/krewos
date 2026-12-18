@@ -27,6 +27,15 @@ fn main() {
         if first == "--browser-stream" {
             std::process::exit(krewos_runtime::browser_stream::run_browser_stream_daemon());
         }
+        if first == "--browser-mcp" {
+            let mut forwarded: Vec<String> = raw_args.collect();
+            if forwarded.first().map(String::as_str) == Some("--") {
+                forwarded.remove(0);
+            }
+            std::process::exit(krewos_runtime::browser_mcp_bridge::run_browser_mcp_client(
+                forwarded,
+            ));
+        }
     }
 
     // Optional gitignored `.env` for local LLM (`KREWOS_LLM_*`); never required in CI/tests.
@@ -142,6 +151,8 @@ async fn async_main() {
         }
         krewos_runtime::shell_exec::spawn_brew_proxy_server();
     }
+    #[cfg(unix)]
+    krewos_runtime::browser_mcp_bridge::spawn_browser_mcp_bridge_server(api_state.clone());
     let sqlite_service = match api_state.sqlite_service() {
         Ok(service) => service,
         Err(error) => {

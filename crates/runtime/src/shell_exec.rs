@@ -1494,7 +1494,7 @@ pub(crate) fn acquire_pty_brew_lease(identity: SandboxIdentity) -> (String, Brew
 }
 
 #[cfg(target_os = "linux")]
-fn pid_is_self_or_descendant_of(mut cur_pid: i32, ancestor_pid: u32) -> bool {
+pub(crate) fn pid_is_self_or_descendant_of(mut cur_pid: i32, ancestor_pid: u32) -> bool {
     let Ok(target) = i32::try_from(ancestor_pid) else {
         return false;
     };
