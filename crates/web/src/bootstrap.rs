@@ -4,7 +4,7 @@
 //! provides it as Leptos context; every region of the page renders from it alone. Nothing here
 //! performs I/O, so SSR tests build bootstraps by hand.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use krewos_events::Presence;
 
@@ -423,20 +423,14 @@ pub struct ShellBootstrap {
     pub older_cursor: Option<String>,
     /// Discovered skills available in the composer `/` autocomplete for the current view.
     pub skills: Vec<ComposerSkillView>,
-    /// Number of scheduled (`active`) routines in the store at snapshot time.
-    pub active_routines_count: usize,
-    /// Number of routines actively executing a wake at snapshot time.
-    pub running_routines_count: usize,
-    /// Optional sigil hue of the primary active/running routine target.
-    pub routines_hue: Option<crate::persona::Hue>,
+    /// Agent IDs with a currently running routine at snapshot time.
+    pub running_routine_agent_ids: BTreeSet<String>,
     /// Pending `request_secret` cards for the selected conversation view (DM or Circle).
     pub pending_secret_requests: Vec<VaultSecretRequestView>,
     /// Total number of encrypted secrets stored in the Vault at snapshot time.
     pub vault_secrets_count: usize,
-    /// Total number of pending secret requests across all threads at snapshot time.
-    pub pending_vault_requests_count: usize,
-    /// Optional sigil hue of the primary agent associated with a pending request or stored secret.
-    pub vault_hue: Option<crate::persona::Hue>,
+    /// Agent IDs with at least one pending secret request across any thread at snapshot time.
+    pub pending_vault_request_agent_ids: BTreeSet<String>,
     /// Canonical thread id of the active DM or Circle view (or `"dm:<agent_id>"` before first turn).
     pub active_thread_id: Option<String>,
     /// Pending write-permission approval cards for the active conversation view.
@@ -537,53 +531,64 @@ impl ShellBootstrap {
             .or_else(|| self.agents.first())
     }
 
-    /// Sigil hue of the first agent currently executing a native workspace file tool, if any.
+    /// Active 1:1 agent ID when viewing `CosmosView::Intimate`, `None` in Field or Circle views.
+    pub fn intimate_agent_id(&self) -> Option<&str> {
+        match &self.view {
+            CosmosView::Intimate(id) => Some(id.as_str()),
+            CosmosView::Field | CosmosView::Circle(_) => None,
+        }
+    }
+
+    /// Sigil hue of the focused 1:1 agent if it is executing a native workspace file tool.
     ///
     /// Raw `shell_exec` commands do not light up the Meridian Explorer station.
     pub fn workspace_tool_hue(&self) -> Option<u16> {
         self.tool_hue_matching(Self::is_workspace_tool_name)
     }
 
-    /// Sigil hue of the first agent currently executing the interactive `terminal` PTY tool, if any.
+    /// Sigil hue of the focused 1:1 agent if it is executing `terminal` or `shell_exec`.
     pub fn terminal_tool_hue(&self) -> Option<u16> {
-        self.tool_hue_matching(|name| name == "terminal")
+        self.tool_hue_matching(Self::is_terminal_console_tool_name)
     }
 
-    /// Sigil hue of the first agent currently executing a `browser_*` tool, if any.
+    /// Sigil hue of the focused 1:1 agent if it is executing a `browser_*` tool.
     pub fn browser_tool_hue(&self) -> Option<u16> {
         self.tool_hue_matching(Self::is_browser_tool_name)
     }
 
-    /// Meridian activity state (`"busy"` or `"scheduled"`) and optional `--sigil-hue` for Routines.
+    /// Meridian activity state (`"busy"`) and `--sigil-hue` for Routines, strictly scoped to
+    /// the focused 1:1 agent (`None` in Field/Circle views or when only scheduled at rest).
     pub fn routines_tool_activity(&self) -> (Option<&'static str>, Option<u16>) {
-        if let Some(hue) = self.tool_hue_matching(|name| name.starts_with("routine_")) {
-            return (Some("busy"), Some(hue));
+        let Some(agent_id) = self.intimate_agent_id() else {
+            return (None, None);
+        };
+        let busy = self.is_agent_running_tool(agent_id, |name| name.starts_with("routine_"))
+            || self.running_routine_agent_ids.contains(agent_id);
+        if busy {
+            (Some("busy"), Some(self.agent_hue_or_default(agent_id)))
+        } else {
+            (None, None)
         }
-        if self.running_routines_count > 0 {
-            return (Some("busy"), self.routines_hue.map(|h| h.get()));
-        }
-        if self.active_routines_count > 0 {
-            return (Some("scheduled"), self.routines_hue.map(|h| h.get()));
-        }
-        (None, None)
     }
 
-    /// Meridian activity state (`"busy"` when awaiting a secret or running `request_secret`)
-    /// and optional `--sigil-hue` for Vault. Stored secrets at rest keep the station quiet.
+    /// Meridian activity state (`"busy"` when the focused 1:1 agent is awaiting a secret or
+    /// running `request_secret`) and `--sigil-hue` for Vault. Stored secrets at rest and non-focused
+    /// views stay quiet.
     pub fn vault_tool_activity(&self) -> (Option<&'static str>, Option<u16>) {
-        if let Some(hue) = self.tool_hue_matching(|name| name == "request_secret") {
-            return (Some("busy"), Some(hue));
-        }
-        if self.pending_vault_requests_count > 0 || !self.pending_secret_requests.is_empty() {
-            let hue = self
+        let Some(agent_id) = self.intimate_agent_id() else {
+            return (None, None);
+        };
+        let busy = self.is_agent_running_tool(agent_id, |name| name == "request_secret")
+            || self.pending_vault_request_agent_ids.contains(agent_id)
+            || self
                 .pending_secret_requests
-                .first()
-                .and_then(|req| self.agent(&req.agent_id))
-                .map(|a| a.persona.hue().get())
-                .or_else(|| self.vault_hue.map(|h| h.get()));
-            return (Some("busy"), hue);
+                .iter()
+                .any(|req| req.agent_id == agent_id);
+        if busy {
+            (Some("busy"), Some(self.agent_hue_or_default(agent_id)))
+        } else {
+            (None, None)
         }
-        (None, None)
     }
 
     /// Meridian activity state for Permissions (always quiet at rest; approvals surface directly
@@ -592,22 +597,17 @@ impl ShellBootstrap {
         (None, None)
     }
 
+    fn agent_hue_or_default(&self, agent_id: &str) -> u16 {
+        self.agent(agent_id).map_or(200, |a| a.persona.hue().get())
+    }
+
     fn tool_hue_matching(&self, predicate: impl Fn(&str) -> bool) -> Option<u16> {
-        for agent in &self.agents {
-            if let Some(p) = self.presence.get(&agent.id)
-                && p.presence == Presence::Tool
-                && p.tool_name.as_deref().is_some_and(&predicate)
-            {
-                return Some(agent.persona.hue().get());
-            }
+        let agent_id = self.intimate_agent_id()?;
+        if self.is_agent_running_tool(agent_id, predicate) {
+            Some(self.agent_hue_or_default(agent_id))
+        } else {
+            None
         }
-        for (agent_id, p) in &self.presence {
-            if p.presence == Presence::Tool && p.tool_name.as_deref().is_some_and(&predicate) {
-                let hue = self.agent(agent_id).map_or(200, |a| a.persona.hue().get());
-                return Some(hue);
-            }
-        }
-        None
     }
 
     /// The first agent of the roster is the crew's sun; every other one, known or not, orbits it.

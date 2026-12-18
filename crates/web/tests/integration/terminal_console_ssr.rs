@@ -104,13 +104,35 @@ fn cosmos_renders_terminal_meridian_station_and_modal_dialog() {
     );
     assert_eq!(
         bootstrap.terminal_tool_hue(),
-        None,
-        "shell_exec must not light up the Meridian Terminal station"
+        Some(nyx_hue),
+        "shell_exec must light up the Meridian Terminal station in Nyx's intimate view"
     );
     assert_eq!(
         bootstrap.workspace_tool_hue(),
         None,
         "shell_exec must not light up the Meridian Explorer station"
+    );
+
+    let mut field_bootstrap = bootstrap.clone();
+    field_bootstrap.view = CosmosView::Field;
+    assert_eq!(
+        field_bootstrap.terminal_tool_hue(),
+        None,
+        "Cosmos (field) view must never light up the Meridian Terminal station"
+    );
+    let mut circle_bootstrap = bootstrap.clone();
+    circle_bootstrap.view = CosmosView::Circle("t1".into());
+    assert_eq!(
+        circle_bootstrap.terminal_tool_hue(),
+        None,
+        "Circle view must never light up the Meridian Terminal station"
+    );
+    let mut other_bootstrap = bootstrap.clone();
+    other_bootstrap.view = CosmosView::Intimate("helios".into());
+    assert_eq!(
+        other_bootstrap.terminal_tool_hue(),
+        None,
+        "Helios intimate view must not show Nyx's Terminal activity"
     );
 
     let circles_js = SHELL_JS_MODULES
@@ -119,8 +141,9 @@ fn cosmos_renders_terminal_meridian_station_and_modal_dialog() {
         .map(|(_, src)| *src)
         .expect("90_circles.js module");
     assert!(
-        !circles_js.contains("shell_exec") && circles_js.contains("entry.name === \"terminal\""),
-        "90_circles.js must only light up the Terminal meridian station on the interactive `terminal` tool, never on `shell_exec`"
+        circles_js.contains("isTerminalToolName")
+            && circles_js.contains("name === \"terminal\" || name === \"shell_exec\""),
+        "90_circles.js must light up the Terminal meridian station on both `terminal` and `shell_exec`"
     );
 }
 

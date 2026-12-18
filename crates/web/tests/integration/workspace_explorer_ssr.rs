@@ -368,11 +368,10 @@ fn workspace_file_tools_light_meridian_explorer_pill_and_refresh_on_mutation() {
         tool_name: Some("edit_file".into()),
     });
 
-    let nyx_hue = bootstrap.agent("nyx").expect("nyx").persona.hue().get();
     assert_eq!(
         bootstrap.workspace_tool_hue(),
-        Some(nyx_hue),
-        "Meridian Explorer station must take the sigil hue of the agent executing a workspace file tool"
+        None,
+        "Cosmos (field) view must keep Meridian Explorer station quiet even when Nyx edits a file"
     );
 
     let model = WorkspaceConsoleModel::from_bootstrap(&bootstrap);
@@ -386,9 +385,23 @@ fn workspace_file_tools_light_meridian_explorer_pill_and_refresh_on_mutation() {
         "Explorer agent pill must mark the active file-editing agent with `data-lit`: {console_html}"
     );
 
+    let mut intimate_helios = sample_bootstrap(CosmosView::Intimate("helios".into()));
+    intimate_helios.presence = bootstrap.presence.clone();
+    assert_eq!(
+        intimate_helios.workspace_tool_hue(),
+        None,
+        "Helios intimate view must not show Nyx's Explorer activity"
+    );
+
+    let nyx_hue = bootstrap.agent("nyx").expect("nyx").persona.hue().get();
     let mut intimate_nyx = sample_bootstrap(CosmosView::Intimate("nyx".into()));
     intimate_nyx.presence = bootstrap.presence.clone();
     intimate_nyx.live = bootstrap.live.clone();
+    assert_eq!(
+        intimate_nyx.workspace_tool_hue(),
+        Some(nyx_hue),
+        "Meridian Explorer station must take Nyx's sigil hue in Nyx's intimate view"
+    );
     let cosmos = cosmos_html(&intimate_nyx);
     assert!(
         cosmos.contains("data-tool-console=\"workspace\""),
@@ -408,8 +421,8 @@ fn workspace_file_tools_light_meridian_explorer_pill_and_refresh_on_mutation() {
 
     assert!(
         circles_js.contains("isWorkspaceToolName")
-            && circles_js.contains("workspaceTool ? \"busy\" : \"\""),
-        "90_circles.js must light `[data-circles-workspace]` when a workspace file tool is active"
+            && circles_js.contains("isWorkspaceToolName(toolName) ? \"busy\" : \"\""),
+        "90_circles.js must light `[data-circles-workspace]` when the active intimate agent runs a workspace file tool"
     );
     assert!(
         ws_js.contains("data-tool-console")
@@ -455,14 +468,12 @@ fn meridian_consoles_prefer_lit_agent_outside_intimate_view_and_sync_pill_lit_on
         );
     }
 
-    // 2. Live `presence.changed` events must toggle `data-lit` on Workspace, Browser, and Terminal agent pills,
-    //    while keeping `90_circles.js` strictly free of `"shell_exec"`.
+    // 2. Live `presence.changed` events must toggle `data-lit` on Workspace, Browser, and Terminal agent pills.
     assert!(
-        !circles_js.contains("shell_exec")
-            && circles_js.contains("data-workspace-agent")
+        circles_js.contains("data-workspace-agent")
             && circles_js.contains("data-browser-agent")
             && circles_js.contains("toggleAttribute(\"data-lit\""),
-        "90_circles.js must sync `data-lit` on workspace and browser agent pills on presence.changed without spelling shell_exec"
+        "90_circles.js must sync `data-lit` on workspace and browser agent pills on presence.changed"
     );
     assert!(
         term_js.contains("onEvent(\"presence.changed\"")

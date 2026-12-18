@@ -784,8 +784,48 @@
     );
   }
 
+  function isTerminalToolName(name) {
+    return name === "terminal" || name === "shell_exec";
+  }
+
   function isBrowserToolName(name) {
     return name.startsWith("browser_") && name !== "browser_tabs";
+  }
+
+  function activeIntimateAgentId() {
+    return typeof cosmosData === "function" && cosmosData("data-view") === "intimate"
+      ? cosmosData("data-view-id") || ""
+      : "";
+  }
+
+  function domAgentListHas(el, attr, agentId) {
+    if (!el || !agentId) return false;
+    const raw = el.getAttribute(attr) || "";
+    return raw ? raw.split(/\s+/).includes(agentId) : false;
+  }
+
+  function hydrateVisibleAgentTools() {
+    activeAgentTools.clear();
+    for (const star of $$("[data-constellation] [data-agent-id]")) {
+      const agentId = star.getAttribute("data-agent-id") || "";
+      if (agentId) seenAgentPresence.add(agentId);
+    }
+    const toolsGroup = $("[data-circles-tools]");
+    const raw = toolsGroup ? toolsGroup.getAttribute("data-active-agent-tools") || "" : "";
+    if (!raw) return;
+    try {
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== "object") return;
+      for (const [agentId, toolName] of Object.entries(parsed)) {
+        if (typeof toolName === "string" && toolName.trim()) {
+          seenAgentPresence.add(agentId);
+          activeAgentTools.set(agentId, {
+            name: toolName.trim(),
+            hue: agentSigilHue(agentId),
+          });
+        }
+      }
+    } catch (_) {}
   }
 
   function syncConsoleAgentPills(agentId, toolName) {
@@ -801,68 +841,54 @@
   }
 
   function syncMeridianToolStations() {
-    let workspaceTool = null;
-    let terminalTool = null;
-    let browserTool = null;
-    let routineTool = null;
-    let vaultTool = null;
-    for (const entry of activeAgentTools.values()) {
-      if (!workspaceTool && isWorkspaceToolName(entry.name)) {
-        workspaceTool = entry;
-      }
-      if (!terminalTool && entry.name === "terminal") {
-        terminalTool = entry;
-      }
-      if (!browserTool && isBrowserToolName(entry.name)) {
-        browserTool = entry;
-      }
-      if (!routineTool && entry.name.startsWith("routine_")) routineTool = entry;
-      if (!vaultTool && entry.name === "request_secret") vaultTool = entry;
-    }
-
     for (const agentId of seenAgentPresence) {
       const active = activeAgentTools.get(agentId);
       syncConsoleAgentPills(agentId, active ? active.name : "");
     }
 
+    const focusedAgentId = activeIntimateAgentId();
+    if (!focusedAgentId) {
+      setMeridianToolStation($("[data-circles-workspace]"), "", "");
+      setMeridianToolStation($("[data-circles-terminal]"), "", "");
+      setMeridianToolStation($("[data-circles-browser]"), "", "");
+      setMeridianToolStation($("[data-circles-routines]"), "", "");
+      setMeridianToolStation($("[data-circles-vault]"), "", "");
+      setMeridianToolStation($("[data-circles-permissions]"), "", "");
+      syncMeridianShortcutCue();
+      return;
+    }
+
+    const active = activeAgentTools.get(focusedAgentId);
+    const toolName = active ? active.name : "";
+    const hue = agentSigilHue(focusedAgentId);
+
     setMeridianToolStation(
       $("[data-circles-workspace]"),
-      workspaceTool ? "busy" : "",
-      workspaceTool ? workspaceTool.hue : "",
+      isWorkspaceToolName(toolName) ? "busy" : "",
+      hue,
     );
     setMeridianToolStation(
       $("[data-circles-terminal]"),
-      terminalTool ? "busy" : "",
-      terminalTool ? terminalTool.hue : "",
+      isTerminalToolName(toolName) ? "busy" : "",
+      hue,
     );
     setMeridianToolStation(
       $("[data-circles-browser]"),
-      browserTool ? "busy" : "",
-      browserTool ? browserTool.hue : "",
+      isBrowserToolName(toolName) ? "busy" : "",
+      hue,
     );
 
-    const routinesStation = $("[data-circles-routines]");
-    if (routineTool) {
-      setMeridianToolStation(routinesStation, "busy", routineTool.hue);
-    } else {
-      const consoleEl = $("[data-routines-console]");
-      const state = consoleEl ? consoleEl.getAttribute("data-routines-meridian-state") || "" : "";
-      const hue = consoleEl ? consoleEl.getAttribute("data-routines-meridian-hue") || "" : "";
-      setMeridianToolStation(routinesStation, state, hue);
-    }
+    const routinesBusy =
+      toolName.startsWith("routine_") ||
+      domAgentListHas($("[data-routines-console]"), "data-routines-running-agents", focusedAgentId);
+    setMeridianToolStation($("[data-circles-routines]"), routinesBusy ? "busy" : "", hue);
 
-    const vaultStation = $("[data-circles-vault]");
-    if (vaultTool) {
-      setMeridianToolStation(vaultStation, "busy", vaultTool.hue);
-    } else {
-      const consoleEl = $("[data-vault-console]");
-      const state = consoleEl ? consoleEl.getAttribute("data-vault-meridian-state") || "" : "";
-      const hue = consoleEl ? consoleEl.getAttribute("data-vault-meridian-hue") || "" : "";
-      setMeridianToolStation(vaultStation, state, hue);
-    }
+    const vaultBusy =
+      toolName === "request_secret" ||
+      domAgentListHas($("[data-vault-console]"), "data-vault-pending-agents", focusedAgentId);
+    setMeridianToolStation($("[data-circles-vault]"), vaultBusy ? "busy" : "", hue);
 
-    const permissionsStation = $("[data-circles-permissions]");
-    setMeridianToolStation(permissionsStation, "", "");
+    setMeridianToolStation($("[data-circles-permissions]"), "", "");
     syncMeridianShortcutCue();
   }
 
@@ -964,7 +990,8 @@
 
   function wireCircles() {
     lastMeridianToolPanel = loadRememberedMeridianToolPanel();
-    syncMeridianShortcutCue();
+    hydrateVisibleAgentTools();
+    syncMeridianToolStations();
     clearLegacyCircleOrder();
     syncCirclesList();
     document.addEventListener("pointermove", syncMeridianBackdropHover);

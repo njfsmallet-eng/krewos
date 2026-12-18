@@ -33,7 +33,6 @@ fn sample_bootstrap(view: CosmosView) -> ShellBootstrap {
 fn cosmos_renders_vault_station_under_routines_and_modal_dialog() {
     let mut bootstrap = sample_bootstrap(CosmosView::Field);
     bootstrap.vault_secrets_count = 2;
-    bootstrap.vault_hue = Hue::try_from(42).ok();
     let html = cosmos_html(&bootstrap);
 
     let routines_pos = html
@@ -72,15 +71,49 @@ fn cosmos_renders_vault_station_under_routines_and_modal_dialog() {
         "stored secrets at rest must not highlight the Vault station"
     );
     assert!(
-        !html.contains("data-vault-meridian-state"),
-        "Vault console must not carry a meridian highlight state when no secret request is pending"
+        !html.contains("data-vault-meridian-state") && !html.contains("data-vault-pending-agents"),
+        "Vault console must not carry a pending-agents attribute or legacy meridian-state when no secret request is pending"
     );
 
-    bootstrap.pending_vault_requests_count = 1;
+    let mut field_pending = sample_bootstrap(CosmosView::Field);
+    field_pending
+        .pending_vault_request_agent_ids
+        .insert("helios".into());
     assert_eq!(
-        bootstrap.vault_tool_activity(),
-        (Some("busy"), Some(42)),
-        "pending secret request must highlight the Vault station as busy"
+        field_pending.vault_tool_activity(),
+        (None, None),
+        "Field view must keep Vault station quiet even when an agent has a pending secret request"
+    );
+    let field_pending_html = cosmos_html(&field_pending);
+    assert!(
+        field_pending_html.contains("data-vault-pending-agents=\"helios\""),
+        "Vault console must expose pending secret request agent IDs on data-vault-pending-agents"
+    );
+
+    let mut intimate_helios = sample_bootstrap(CosmosView::Intimate("helios".into()));
+    intimate_helios
+        .pending_vault_request_agent_ids
+        .insert("helios".into());
+    let helios_hue = intimate_helios
+        .agent("helios")
+        .expect("helios")
+        .persona
+        .hue()
+        .get();
+    assert_eq!(
+        intimate_helios.vault_tool_activity(),
+        (Some("busy"), Some(helios_hue)),
+        "pending secret request for Helios must highlight Vault in Helios intimate view"
+    );
+
+    let mut intimate_nyx = sample_bootstrap(CosmosView::Intimate("nyx".into()));
+    intimate_nyx
+        .pending_vault_request_agent_ids
+        .insert("helios".into());
+    assert_eq!(
+        intimate_nyx.vault_tool_activity(),
+        (None, None),
+        "pending secret request for Helios must NOT highlight Vault in Nyx intimate view"
     );
 }
 

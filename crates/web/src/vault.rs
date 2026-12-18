@@ -198,12 +198,21 @@ pub fn vault_console(
         })
         .collect_view();
 
-    let (boot_state, boot_hue) = bootstrap.vault_tool_activity();
-    let meridian_state = boot_state.unwrap_or("");
-    let meridian_hue = boot_hue
-        .or_else(|| bootstrap.vault_hue.map(|h| h.get()))
-        .map(|h| h.to_string())
-        .unwrap_or_default();
+    let pending_agents: String = bootstrap
+        .pending_vault_request_agent_ids
+        .iter()
+        .map(String::as_str)
+        .chain(
+            bootstrap
+                .pending_secret_requests
+                .iter()
+                .map(|req| req.agent_id.as_str()),
+        )
+        .filter(|id| !id.is_empty())
+        .collect::<std::collections::BTreeSet<&str>>()
+        .into_iter()
+        .collect::<Vec<&str>>()
+        .join(" ");
 
     let list_empty = model.secrets.is_empty();
     let rows = model
@@ -233,8 +242,7 @@ pub fn vault_console(
             data-vault-console
             data-vault-filter=active_filter
             data-vault-api-path=VAULT_API_PATH
-            data-vault-meridian-state=(!meridian_state.is_empty()).then_some(meridian_state)
-            data-vault-meridian-hue=(!meridian_hue.is_empty()).then_some(meridian_hue)
+            data-vault-pending-agents=(!pending_agents.is_empty()).then_some(pending_agents)
             style=console_style
         >
             <header class="genesis__header routines__header vault__header">

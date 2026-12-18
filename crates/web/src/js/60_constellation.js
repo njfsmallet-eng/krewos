@@ -470,6 +470,7 @@
     ) {
       $("[data-circles-create] > summary", root)?.setAttribute("data-tool-open", "");
     }
+    if (typeof hydrateVisibleAgentTools === "function") hydrateVisibleAgentTools();
     if (typeof syncMeridianToolStations === "function") syncMeridianToolStations();
     activeLitCircleId = null;
     clearLitRings();

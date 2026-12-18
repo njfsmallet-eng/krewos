@@ -3,7 +3,7 @@
 //! Store failures degrade to an empty field instead of an error page: the shell must always
 //! render. View targets that do not exist fall back to the field.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use krewos_events::Presence;
 use krewos_web::agents_model::AgentListItem;
@@ -361,43 +361,23 @@ fn load_from_store(
 
     let event_cursor = store.latest_outbox_seq().unwrap_or(0);
     let routines_list = store.list_routines().unwrap_or_default();
-    let active_routines_count = routines_list
+    let running_routine_agent_ids: BTreeSet<String> = routines_list
         .iter()
-        .filter(|r| r.status == crate::routines::RoutineStatus::Active)
-        .count();
-    let running_routines_count = routines_list.iter().filter(|r| r.running).count();
-    let routines_hue = routines_list
-        .iter()
-        .find(|r| r.running)
-        .or_else(|| {
-            routines_list
-                .iter()
-                .find(|r| r.status == crate::routines::RoutineStatus::Active)
+        .filter(|r| r.running)
+        .map(|r| match r.target_kind {
+            crate::routines::RoutineTargetKind::Agent => r.target_id.clone(),
         })
-        .and_then(|r| match r.target_kind {
-            crate::routines::RoutineTargetKind::Agent => agents
-                .iter()
-                .find(|a| a.id == r.target_id)
-                .map(|a| a.persona.hue()),
-        });
+        .collect();
 
     let vault_secrets_list = store.list_vault_secrets(None).unwrap_or_default();
     let vault_secrets_count = vault_secrets_list.len();
     let all_pending_vault_reqs = store
         .list_pending_vault_secret_requests(None)
         .unwrap_or_default();
-    let pending_vault_requests_count = all_pending_vault_reqs.len();
-    let vault_hue = all_pending_vault_reqs
-        .first()
-        .and_then(|req| agents.iter().find(|a| a.id == req.agent_id))
-        .map(|a| a.persona.hue())
-        .or_else(|| {
-            vault_secrets_list.first().and_then(|s| match &s.scope {
-                crate::vault::VaultScope::Agent(id) => {
-                    agents.iter().find(|a| a.id == *id).map(|a| a.persona.hue())
-                }
-            })
-        });
+    let pending_vault_request_agent_ids: BTreeSet<String> = all_pending_vault_reqs
+        .iter()
+        .map(|req| req.agent_id.clone())
+        .collect();
 
     let pending_secret_requests: Vec<VaultSecretRequestView> = match active_thread_id.as_deref() {
         Some(tid) => all_pending_vault_reqs
@@ -600,13 +580,10 @@ fn load_from_store(
             event_cursor,
             older_cursor,
             skills: Vec::new(),
-            active_routines_count,
-            running_routines_count,
-            routines_hue,
+            running_routine_agent_ids,
             pending_secret_requests,
             vault_secrets_count,
-            pending_vault_requests_count,
-            vault_hue,
+            pending_vault_request_agent_ids,
             active_thread_id,
             pending_approval_requests,
             pending_approvals_count,

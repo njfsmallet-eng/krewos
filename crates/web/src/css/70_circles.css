@@ -1326,99 +1326,28 @@
   filter: drop-shadow(0 0 6px rgb(232 235 247 / 0.55));
 }
 
-.circles__tools .meridian__station[data-tool-state] {
+.circles__tools .meridian__station[data-tool-state="busy"] {
   --tool-glow: hsl(var(--sigil-hue, 200) 78% 68%);
 }
 
-.circles__tools .meridian__station[data-tool-state="scheduled"] {
-  color: color-mix(in oklab, var(--tool-glow) 42%, var(--ink));
-}
-
-.circles__tools .meridian__station[data-tool-state="scheduled"] .meridian__glyph {
-  color: color-mix(in oklab, var(--tool-glow) 68%, var(--ink));
-  filter: drop-shadow(0 0 5px hsl(var(--sigil-hue, 200) 78% 64% / 0.42));
-}
-
-.circles__tools .meridian__station[data-tool-state="busy"] {
-  color: var(--ink);
-}
-
-.circles__tools .meridian__station[data-tool-state="busy"] .meridian__glyph {
-  color: var(--tool-glow);
-  filter: drop-shadow(0 0 8px hsl(var(--sigil-hue, 200) 82% 66% / 0.72));
-}
-
-.circles__tools .meridian__station[data-tool-state]::after {
+.circles__tools .meridian__station[data-tool-state="busy"]::after {
   content: "";
+  order: 1;
   flex: 0 0 auto;
-  width: 0.38rem;
-  height: 0.38rem;
-  margin-left: 0.15rem;
+  width: 0.36rem;
+  height: 0.36rem;
+  margin-left: -0.25rem;
   border-radius: 50%;
   background: var(--tool-glow, var(--glow));
-  box-shadow: 0 0 7px var(--tool-glow, var(--glow));
-  opacity: 0.78;
+  box-shadow: 0 0 6px var(--tool-glow, var(--glow));
   pointer-events: none;
-}
-
-.circles__tools .meridian__station[data-tool-state="busy"]::after {
-  opacity: 1;
   animation: mc-tool-bead-pulse 1.8s ease-in-out infinite;
-}
-
-.circles__tools .meridian__station[data-tool-state="attention"] {
-  --tool-glow: hsl(var(--sigil-hue, 38) 88% 68%);
-  color: var(--ink);
-}
-
-.circles__tools .meridian__station[data-tool-state="attention"] .meridian__glyph {
-  color: var(--tool-glow);
-  filter: drop-shadow(0 0 8px hsl(var(--sigil-hue, 38) 88% 64% / 0.78));
-}
-
-.circles__tools .meridian__station[data-tool-state="attention"]::after {
-  opacity: 1;
-  animation: mc-tool-bead-pulse 1.5s ease-in-out infinite;
-}
-
-.circles__workspace[data-tool-state="busy"] .meridian__glyph--workspace .glyph__ray {
-  transform-origin: 8px 8px;
-  animation: mc-tool-core-pulse 1.8s ease-in-out infinite;
-}
-
-.circles__workspace[data-tool-state="busy"] .meridian__glyph--workspace .glyph__halo {
-  opacity: 0.9;
-}
-
-.circles__terminal[data-tool-state="busy"] .meridian__glyph--terminal .glyph__horizon {
-  animation: mc-tool-bead-pulse 1.4s ease-in-out infinite;
-}
-
-.circles__terminal[data-tool-state="busy"] .meridian__glyph--terminal .glyph__halo {
-  opacity: 0.92;
-}
-
-.circles__browser[data-tool-state="busy"] .meridian__glyph--browser .glyph__ray {
-  transform-origin: 8px 8px;
-  animation: mc-browser-compass 2.4s ease-in-out infinite;
-}
-
-.circles__browser[data-tool-state="busy"] .meridian__glyph--browser .orbit__path {
-  opacity: 0.95;
-}
-
-.circles__routines[data-tool-state="scheduled"] .meridian__glyph--routines .orbit__path {
-  opacity: 0.85;
-}
-
-.circles__routines[data-tool-state="busy"] .meridian__glyph--routines .orbit__path {
-  opacity: 1;
-  animation: mc-orbit-flow 4s linear infinite;
 }
 
 /* Recessed obsidian micro-keycap signaling the active or remembered Ctrl+J / ⌘J target. */
 .meridian__shortcut {
   display: none;
+  order: 2;
   flex: 0 0 auto;
   margin-left: auto;
   padding: 0.08rem 0.34rem;
@@ -1499,27 +1428,5 @@
   50% {
     transform: scale(1.22);
     opacity: 1;
-  }
-}
-
-@keyframes mc-tool-core-pulse {
-  0%,
-  100% {
-    transform: scale(0.92) rotate(0deg);
-    opacity: 0.82;
-  }
-  50% {
-    transform: scale(1.16) rotate(45deg);
-    opacity: 1;
-  }
-}
-
-@keyframes mc-browser-compass {
-  0%,
-  100% {
-    transform: rotate(-16deg);
-  }
-  50% {
-    transform: rotate(22deg);
   }
 }

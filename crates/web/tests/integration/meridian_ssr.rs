@@ -269,73 +269,177 @@ fn meridian_expands_on_hover_and_anchors_sign_out_at_bottom_in_obsidian_palette(
     );
 }
 
+fn station_tag<'a>(nav_html: &'a str, attr: &str) -> &'a str {
+    let at = nav_html
+        .find(attr)
+        .unwrap_or_else(|| panic!("missing {attr}"));
+    let start = nav_html[..at].rfind('<').expect("tag start");
+    let end = at + nav_html[at..].find('>').expect("tag end");
+    &nav_html[start..=end]
+}
+
 #[test]
 fn meridian_tools_reflect_live_tool_and_routine_activity_states() {
     use krewos_events::Presence;
     use krewos_web::bootstrap::PresenceView;
 
-    let mut bootstrap = crew(CosmosView::Field);
-    bootstrap.active_routines_count = 2;
-    bootstrap.routines_hue = Some(Persona::derived_from_seed("nova").hue());
-    bootstrap.presence.insert(
+    let mut field = crew(CosmosView::Field);
+    field.running_routine_agent_ids.insert("rook".into());
+    field.pending_vault_request_agent_ids.insert("rook".into());
+    field.presence.insert(
         "rook".into(),
         PresenceView {
             presence: Presence::Tool,
             tool_name: Some("browser_navigate".into()),
         },
     );
-    bootstrap.presence.insert(
+    field.presence.insert(
         "iris".into(),
         PresenceView {
             presence: Presence::Tool,
             tool_name: Some("shell_exec".into()),
         },
     );
-
-    let html = cosmos_html(&bootstrap);
-    let nav = nav(&html);
-
-    let ws_at = nav.find("data-circles-workspace").expect("workspace");
-    let ws_tag = &nav[nav[..ws_at].rfind('<').unwrap()..ws_at + nav[ws_at..].find('>').unwrap()];
-    assert!(
-        !ws_tag.contains("data-tool-state"),
-        "Explorer station must stay quiet during shell_exec: {ws_tag}"
+    field.presence.insert(
+        "nova".into(),
+        PresenceView {
+            presence: Presence::Tool,
+            tool_name: Some("edit_file".into()),
+        },
     );
 
-    let term_at = nav.find("data-circles-terminal").expect("terminal");
-    let term_tag =
-        &nav[nav[..term_at].rfind('<').unwrap()..term_at + nav[term_at..].find('>').unwrap()];
+    let field_nav = nav(&cosmos_html(&field)).to_string();
+    for attr in [
+        "data-circles-browser",
+        "data-circles-workspace",
+        "data-circles-permissions",
+        "data-circles-routines",
+        "data-circles-terminal",
+        "data-circles-vault",
+    ] {
+        let tag = station_tag(&field_nav, attr);
+        assert!(
+            !tag.contains("data-tool-state"),
+            "Cosmos (field) view must never show notification badges on {attr}: {tag}"
+        );
+    }
+
+    let mut circle = crew(CosmosView::Circle("t1".into()));
+    circle.presence = field.presence.clone();
+    circle.running_routine_agent_ids = field.running_routine_agent_ids.clone();
+    circle.pending_vault_request_agent_ids = field.pending_vault_request_agent_ids.clone();
+    let circle_nav = nav(&cosmos_html(&circle)).to_string();
+    for attr in [
+        "data-circles-browser",
+        "data-circles-workspace",
+        "data-circles-permissions",
+        "data-circles-routines",
+        "data-circles-terminal",
+        "data-circles-vault",
+    ] {
+        let tag = station_tag(&circle_nav, attr);
+        assert!(
+            !tag.contains("data-tool-state"),
+            "Circle view must never show notification badges on {attr}: {tag}"
+        );
+    }
+
+    let mut intimate_iris = crew(CosmosView::Intimate("iris".into()));
+    intimate_iris.presence = field.presence.clone();
+    intimate_iris.running_routine_agent_ids = field.running_routine_agent_ids.clone();
+    intimate_iris.pending_vault_request_agent_ids = field.pending_vault_request_agent_ids.clone();
+    let iris_nav = nav(&cosmos_html(&intimate_iris)).to_string();
+
+    for quiet_attr in [
+        "data-circles-browser",
+        "data-circles-workspace",
+        "data-circles-permissions",
+        "data-circles-routines",
+        "data-circles-vault",
+    ] {
+        let tag = station_tag(&iris_nav, quiet_attr);
+        assert!(
+            !tag.contains("data-tool-state"),
+            "Iris intimate view must ignore Rook/Nova activity on {quiet_attr}: {tag}"
+        );
+    }
+    let iris_term = station_tag(&iris_nav, "data-circles-terminal");
     assert!(
-        !term_tag.contains("data-tool-state"),
-        "Terminal station must stay quiet during shell_exec: {term_tag}"
+        iris_term.contains("data-tool-state=\"busy\""),
+        "Iris running shell_exec must light Terminal in Iris view: {iris_term}"
+    );
+    assert!(
+        iris_term.contains(&format!("--sigil-hue:{}", hue_of("iris"))),
+        "{iris_term}"
     );
 
-    let br_at = nav.find("data-circles-browser").expect("browser");
-    let br_tag = &nav[nav[..br_at].rfind('<').unwrap()..br_at + nav[br_at..].find('>').unwrap()];
+    let mut intimate_rook = crew(CosmosView::Intimate("rook".into()));
+    intimate_rook.presence = field.presence.clone();
+    intimate_rook.running_routine_agent_ids = field.running_routine_agent_ids.clone();
+    intimate_rook.pending_vault_request_agent_ids = field.pending_vault_request_agent_ids.clone();
+    let rook_html = cosmos_html(&intimate_rook);
+    let rook_nav = nav(&rook_html);
+
+    let br_tag = station_tag(rook_nav, "data-circles-browser");
     assert!(br_tag.contains("data-tool-state=\"busy\""), "{br_tag}");
     assert!(
         br_tag.contains(&format!("--sigil-hue:{}", hue_of("rook"))),
         "{br_tag}"
     );
-
-    let rt_at = nav.find("data-circles-routines").expect("routines");
-    let rt_tag = &nav[nav[..rt_at].rfind('<').unwrap()..rt_at + nav[rt_at..].find('>').unwrap()];
-    assert!(rt_tag.contains("data-tool-state=\"scheduled\""), "{rt_tag}");
+    let rt_tag = station_tag(rook_nav, "data-circles-routines");
+    assert!(rt_tag.contains("data-tool-state=\"busy\""), "{rt_tag}");
     assert!(
-        rt_tag.contains(&format!("--sigil-hue:{}", hue_of("nova"))),
+        rt_tag.contains(&format!("--sigil-hue:{}", hue_of("rook"))),
         "{rt_tag}"
     );
+    let vt_tag = station_tag(rook_nav, "data-circles-vault");
+    assert!(vt_tag.contains("data-tool-state=\"busy\""), "{vt_tag}");
+    assert!(
+        vt_tag.contains(&format!("--sigil-hue:{}", hue_of("rook"))),
+        "{vt_tag}"
+    );
+    assert!(
+        !station_tag(rook_nav, "data-circles-terminal").contains("data-tool-state"),
+        "Rook intimate view must not show Iris's shell_exec on Terminal"
+    );
 
-    assert!(
-        APP_CSS.contains(".circles__tools .meridian__station[data-tool-state]::after"),
-        "active tool stations must render a luminous bead via ::after"
+    let mut rook_idle_routines = crew(CosmosView::Intimate("rook".into()));
+    rook_idle_routines.presence.insert(
+        "rook".into(),
+        PresenceView {
+            presence: Presence::Idle,
+            tool_name: None,
+        },
     );
+    let rook_idle_nav = nav(&cosmos_html(&rook_idle_routines)).to_string();
     assert!(
-        APP_CSS.contains("mc-browser-compass")
-            && APP_CSS.contains("mc-tool-core-pulse")
-            && APP_CSS.contains(".circles__routines[data-tool-state=\"busy\"]"),
-        "active tool glyphs must have dedicated micro-animations"
+        !station_tag(&rook_idle_nav, "data-circles-routines").contains("data-tool-state"),
+        "Routines station must stay quiet when Rook has no running routine"
     );
+
+    let busy_after =
+        css_rule("\n.circles__tools .meridian__station[data-tool-state=\"busy\"]::after {");
+    assert!(
+        busy_after.contains("order: 1") && busy_after.contains("mc-tool-bead-pulse"),
+        "busy tool dot must sit immediately after label (order: 1) and pulse: {busy_after}"
+    );
+    let shortcut = css_rule("\n.meridian__shortcut {");
+    assert!(
+        shortcut.contains("order: 2") && shortcut.contains("margin-left: auto"),
+        "shortcut keycap must stay flush right after the dot: {shortcut}"
+    );
+    for forbidden in [
+        "data-tool-state=\"scheduled\"",
+        "data-tool-state=\"attention\"",
+        "mc-tool-core-pulse",
+        "mc-browser-compass",
+        "[data-tool-state=\"busy\"] .meridian__glyph",
+    ] {
+        assert!(
+            !APP_CSS.contains(forbidden),
+            "obsolete tool badge CSS rule must be removed: {forbidden}"
+        );
+    }
 }
 
 #[test]
@@ -630,5 +734,196 @@ fn open_panel_fades_cosmos_background_under_meridian_without_dimming_meridian_to
             && APP_CSS.contains(".genesis__dialog:modal")
             && APP_CSS.contains(".circle-form:is([open], :target)"),
         "opening any modal panel or circle ritual must activate .field::after background fade"
+    );
+}
+
+#[test]
+fn meridian_tool_badges_js_scopes_to_intimate_agent_only_and_clears_field_and_circle() {
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = r##"
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import vm from "node:vm";
+
+const circlesSrc = fs.readFileSync(path.join(process.cwd(), "src/js/90_circles.js"), "utf8");
+
+function makeEl(attrs = {}) {
+  const map = new Map(Object.entries(attrs).map(([k, v]) => [k, String(v)]));
+  return {
+    attrs: map,
+    style: {},
+    children: [],
+    getAttribute(k) { return map.has(k) ? map.get(k) : null; },
+    setAttribute(k, v) { map.set(k, String(v)); },
+    removeAttribute(k) { map.delete(k); },
+    hasAttribute(k) { return map.has(k); },
+    toggleAttribute(k, force) {
+      const on = force === undefined ? !map.has(k) : Boolean(force);
+      if (on) map.set(k, ""); else map.delete(k);
+      return on;
+    },
+    matches() { return false; },
+    closest() { return null; },
+  };
+}
+
+const stars = {
+  alice: makeEl({ "data-agent-id": "alice", "data-agent-state": "idle", "data-in-view": "true", style: "--sigil-hue: 120;" }),
+  bob: makeEl({ "data-agent-id": "bob", "data-agent-state": "idle", "data-in-view": "true", style: "--sigil-hue: 240;" }),
+};
+const stations = {
+  browser: makeEl({ "data-circles-browser": "", "data-meridian-tool": "browser" }),
+  workspace: makeEl({ "data-circles-workspace": "", "data-meridian-tool": "workspace" }),
+  permissions: makeEl({ "data-circles-permissions": "", "data-meridian-tool": "permissions" }),
+  routines: makeEl({ "data-circles-routines": "", "data-meridian-tool": "routines" }),
+  terminal: makeEl({ "data-circles-terminal": "", "data-meridian-tool": "terminal" }),
+  vault: makeEl({ "data-circles-vault": "", "data-meridian-tool": "vault" }),
+};
+const pills = {
+  wsAlice: makeEl({ "data-workspace-agent": "alice" }),
+  brAlice: makeEl({ "data-browser-agent": "alice" }),
+  wsBob: makeEl({ "data-workspace-agent": "bob" }),
+  brBob: makeEl({ "data-browser-agent": "bob" }),
+};
+const routinesConsole = makeEl({ "data-routines-console": "" });
+const vaultConsole = makeEl({ "data-vault-console": "" });
+const toolsGroup = makeEl({ "data-circles-tools": "" });
+
+let viewKind = "field";
+let viewId = "";
+let visibleStars = [stars.alice, stars.bob];
+const eventHandlers = new Map();
+
+const sandbox = {
+  console,
+  Map,
+  Set,
+  URLSearchParams,
+  Element: Object,
+  HTMLDetailsElement: function() {},
+  navigator: { platform: "Win32" },
+  localStorage: { getItem: () => null, removeItem: () => {} },
+  sessionStorage: { getItem: () => null, setItem: () => {} },
+  document: { addEventListener: () => {} },
+  window: { addEventListener: () => {} },
+  cssEscape: (v) => String(v),
+  cosmosData: (attr) => {
+    if (attr === "data-view") return viewKind;
+    if (attr === "data-view-id") return viewId;
+    if (attr === "data-presence-labels") return JSON.stringify({ idle: "idle", tool: "using tool" });
+    return "";
+  },
+  starOf: (id) => visibleStars.find((s) => s.getAttribute("data-agent-id") === id) || null,
+  orreryView: () => ({ setPresence: () => {} }),
+  onEvent: (name, fn) => {
+    if (!eventHandlers.has(name)) eventHandlers.set(name, []);
+    eventHandlers.get(name).push(fn);
+  },
+  $: (sel) => {
+    if (sel === "[data-circles-browser]") return stations.browser;
+    if (sel === "[data-circles-workspace]") return stations.workspace;
+    if (sel === "[data-circles-permissions]") return stations.permissions;
+    if (sel === "[data-circles-routines]") return stations.routines;
+    if (sel === "[data-circles-terminal]") return stations.terminal;
+    if (sel === "[data-circles-vault]") return stations.vault;
+    if (sel === "[data-routines-console]") return routinesConsole;
+    if (sel === "[data-vault-console]") return vaultConsole;
+    if (sel === "[data-circles-tools]") return toolsGroup;
+    return null;
+  },
+  $$: (sel) => {
+    if (sel === "[data-constellation] [data-agent-id]") return visibleStars;
+    if (sel === "[data-meridian-tool]") return Object.values(stations);
+    if (sel.includes('workspace__agent-pill[data-workspace-agent="alice"]')) return [pills.wsAlice];
+    if (sel.includes('browser__agent-pill[data-browser-agent="alice"]')) return [pills.brAlice];
+    if (sel.includes('workspace__agent-pill[data-workspace-agent="bob"]')) return [pills.wsBob];
+    if (sel.includes('browser__agent-pill[data-browser-agent="bob"]')) return [pills.brBob];
+    return [];
+  },
+};
+
+function emit(name, payload) {
+  for (const fn of eventHandlers.get(name) || []) fn(payload);
+}
+
+vm.createContext(sandbox);
+vm.runInContext(
+  `(() => {\n${circlesSrc}\nwireCircles();\nglobalThis.__test = { hydrateVisibleAgentTools, syncMeridianToolStations };\n})();`,
+  sandbox,
+);
+
+// 1. Alice uses browser in Cosmos (field) view: NO Meridian dots, but Alice's browser pill lights up.
+emit("presence.changed", { agent_id: "alice", presence: "tool", tool_name: "browser_navigate" });
+routinesConsole.setAttribute("data-routines-running-agents", "alice");
+vaultConsole.setAttribute("data-vault-pending-agents", "alice");
+sandbox.__test.syncMeridianToolStations();
+for (const [k, st] of Object.entries(stations)) {
+  assert.equal(st.getAttribute("data-tool-state"), null, `field view must keep ${k} quiet`);
+}
+assert.equal(pills.brAlice.hasAttribute("data-lit"), true, "console browser pill for Alice stays lit");
+
+// 2. Circle view: still zero Meridian dots even when Alice is active.
+viewKind = "circle";
+viewId = "c1";
+sandbox.__test.syncMeridianToolStations();
+for (const [k, st] of Object.entries(stations)) {
+  assert.equal(st.getAttribute("data-tool-state"), null, `circle view must keep ${k} quiet`);
+}
+
+// 3. Switch to Bob's 1:1 view (SSR hydration with Alice still running browser): Alice's activity must NOT bleed into Bob's view.
+viewKind = "intimate";
+viewId = "bob";
+visibleStars = [stars.bob];
+toolsGroup.setAttribute("data-active-agent-tools", JSON.stringify({ alice: "browser_navigate" }));
+sandbox.__test.hydrateVisibleAgentTools();
+sandbox.__test.syncMeridianToolStations();
+for (const [k, st] of Object.entries(stations)) {
+  assert.equal(st.getAttribute("data-tool-state"), null, `Bob view must ignore Alice activity on ${k}`);
+}
+
+// 4. Bob runs shell_exec -> Terminal lights up with Bob's hue (240).
+emit("presence.changed", { agent_id: "bob", presence: "tool", tool_name: "shell_exec" });
+assert.equal(stations.terminal.getAttribute("data-tool-state"), "busy");
+assert.equal(stations.terminal.getAttribute("style"), "--sigil-hue: 240;");
+assert.equal(stations.browser.getAttribute("data-tool-state"), null);
+
+// 5. Bob runs edit_file -> Explorer lights up, Terminal turns off.
+emit("presence.changed", { agent_id: "bob", presence: "tool", tool_name: "edit_file" });
+assert.equal(stations.workspace.getAttribute("data-tool-state"), "busy");
+assert.equal(stations.workspace.getAttribute("style"), "--sigil-hue: 240;");
+assert.equal(stations.terminal.getAttribute("data-tool-state"), null);
+
+// 6. Bob returns to idle, but has running routine + pending vault request -> Routines & Vault light up, Permissions stays quiet.
+emit("presence.changed", { agent_id: "bob", presence: "idle" });
+routinesConsole.setAttribute("data-routines-running-agents", "alice bob");
+vaultConsole.setAttribute("data-vault-pending-agents", "bob");
+sandbox.__test.syncMeridianToolStations();
+assert.equal(stations.routines.getAttribute("data-tool-state"), "busy");
+assert.equal(stations.routines.getAttribute("style"), "--sigil-hue: 240;");
+assert.equal(stations.vault.getAttribute("data-tool-state"), "busy");
+assert.equal(stations.vault.getAttribute("style"), "--sigil-hue: 240;");
+assert.equal(stations.permissions.getAttribute("data-tool-state"), null);
+"##;
+
+    let output = match Command::new("node")
+        .arg("--input-type=module")
+        .arg("-e")
+        .arg(script)
+        .current_dir(&manifest)
+        .output()
+    {
+        Ok(out) => out,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+        Err(err) => panic!("failed to run node: {err}"),
+    };
+    assert!(
+        output.status.success(),
+        "meridian tool badges JS harness failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
     );
 }

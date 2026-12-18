@@ -744,6 +744,21 @@ pub fn circles_nav(bootstrap: &ShellBootstrap) -> impl IntoView + use<> {
     let browser_hue = bootstrap.browser_tool_hue();
     let (routines_state, routines_hue) = bootstrap.routines_tool_activity();
     let (vault_state, vault_hue) = bootstrap.vault_tool_activity();
+    let active_tools_map: std::collections::BTreeMap<&str, &str> = bootstrap
+        .presence
+        .iter()
+        .filter_map(|(agent_id, p)| {
+            (p.presence == krewos_events::Presence::Tool)
+                .then_some(p.tool_name.as_deref())
+                .flatten()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(|name| (agent_id.as_str(), name))
+        })
+        .collect();
+    let active_agent_tools = (!active_tools_map.is_empty())
+        .then(|| serde_json::to_string(&active_tools_map).ok())
+        .flatten();
     view! {
         <nav class="circles meridian" data-circles aria-label="Circles">
             <div class="circles__bar">
@@ -905,6 +920,7 @@ pub fn circles_nav(bootstrap: &ShellBootstrap) -> impl IntoView + use<> {
             <div
                 class="circles__tools"
                 data-circles-tools
+                data-active-agent-tools=active_agent_tools
                 data-meridian-shortcut-os="default"
                 role="group"
                 aria-label="Tools"

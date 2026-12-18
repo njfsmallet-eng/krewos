@@ -554,9 +554,7 @@ fn rich_bootstrap() -> ShellBootstrap {
             description: "Configure pod".into(),
             member_names: vec!["Nova".into()],
         }],
-        active_routines_count: 1,
-        running_routines_count: 0,
-        routines_hue: Hue::try_from(42).ok(),
+        running_routine_agent_ids: ["nova".to_string()].into_iter().collect(),
         pending_secret_requests: vec![VaultSecretRequestView {
             id: "vreq_1".into(),
             agent_id: "nova".into(),
@@ -569,8 +567,7 @@ fn rich_bootstrap() -> ShellBootstrap {
             }],
         }],
         vault_secrets_count: 1,
-        pending_vault_requests_count: 1,
-        vault_hue: Hue::try_from(42).ok(),
+        pending_vault_request_agent_ids: ["nova".to_string()].into_iter().collect(),
         active_thread_id: Some("t1".into()),
         pending_approval_requests: vec![PermissionApprovalCardView {
             id: "preq_1".into(),

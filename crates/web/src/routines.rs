@@ -350,31 +350,21 @@ pub fn routines_console(
         })
         .collect_view();
 
-    let active_count = model
-        .routines
+    let running_agents: String = bootstrap
+        .running_routine_agent_ids
         .iter()
-        .filter(|r| r.status == "active")
-        .count();
-    let running_count = model.routines.iter().filter(|r| r.is_running).count();
-    let meridian_state = if running_count > 0 || bootstrap.running_routines_count > 0 {
-        "busy"
-    } else if active_count > 0
-        || (model.routines.is_empty() && bootstrap.active_routines_count > 0)
-        || (!active_filter.is_empty() && bootstrap.active_routines_count > 0)
-    {
-        "scheduled"
-    } else {
-        ""
-    };
-    let meridian_hue = model
-        .routines
-        .iter()
-        .find(|r| r.is_running)
-        .or_else(|| model.routines.iter().find(|r| r.status == "active"))
-        .and_then(|r| r.target_hue)
-        .or(bootstrap.routines_hue)
-        .map(|h| h.get().to_string())
-        .unwrap_or_default();
+        .map(String::as_str)
+        .chain(
+            model
+                .routines
+                .iter()
+                .filter(|r| r.is_running && !r.target_id.is_empty())
+                .map(|r| r.target_id.as_str()),
+        )
+        .collect::<std::collections::BTreeSet<&str>>()
+        .into_iter()
+        .collect::<Vec<&str>>()
+        .join(" ");
 
     let rows = model
         .routines
@@ -464,8 +454,7 @@ pub fn routines_console(
             data-routines-filter=active_filter
             data-routines-selected=selected_id.clone()
             data-routines-api-path=ROUTINES_API_PATH
-            data-routines-meridian-state=(!meridian_state.is_empty()).then_some(meridian_state)
-            data-routines-meridian-hue=(!meridian_hue.is_empty()).then_some(meridian_hue)
+            data-routines-running-agents=(!running_agents.is_empty()).then_some(running_agents)
             style=console_style
         >
             <header class="genesis__header routines__header">
